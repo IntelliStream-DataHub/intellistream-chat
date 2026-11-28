@@ -31,5 +31,13 @@
 <th:block th:fragment="css(bundle)">
     <link th:each="src : ${@assetService.urls(bundle)}" rel="stylesheet" th:href="${src}"/>
 </th:block>
+<!--/* Thymeleaf 3.1 forbids @bean expressions directly inside URI/attribute processors such as
+       th:href / th:content (RESTRICTED mode), so resolve via th:with (NORMAL mode) first. */-->
+<th:block th:fragment="hljsCss(theme)" th:with="href=${@assetService.hljsThemeUrl(theme)}">
+    <link rel="stylesheet" data-hljs-theme="1" th:href="${href}"/>
+</th:block>
+<th:block th:fragment="metaUrl(name, bundle)" th:with="url=${@assetService.url(bundle)}">
+    <meta th:name="${name}" th:content="${url}"/>
+</th:block>
 </body>
 </html>

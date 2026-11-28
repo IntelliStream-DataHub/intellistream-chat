@@ -8,8 +8,8 @@
     <link rel="icon" th:href="${appFaviconUrl}"/>
     <link rel="preload" href="/fonts/figtree-latin.woff2?v=1" as="font" type="font/woff2" crossorigin/>
     <th:block th:replace="~{fragments/assets :: css('app')}"/>
-    <link rel="stylesheet" data-hljs-theme="1" th:href="${@assetService.hljsThemeUrl(me.theme)}"/>
-    <meta name="emoji-data-url" th:content="${@assetService.url('emoji-data')}"/>
+    <th:block th:replace="~{fragments/assets :: hljsCss(${me.theme})}"/>
+    <th:block th:replace="~{fragments/assets :: metaUrl('emoji-data-url', 'emoji-data')}"/>
     <meta name="_csrf" th:content="${_csrf != null ? _csrf.token : ''}"/>
     <meta name="_csrf_header" th:content="${_csrf != null ? _csrf.headerName : ''}"/>
     <th:block th:replace="~{fragments/time-prefs :: metas}"/>
