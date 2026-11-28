@@ -41,4 +41,18 @@ public interface ReminderRepository extends JpaRepository<Reminder, Long> {
              order by r.fireAt asc
             """)
     List<Reminder> findDue(@Param("now") Instant now);
+
+    /** Bounded id-only query for the scheduler loop (avoids eager joins that are discarded). */
+    @Query("select r.id from Reminder r where r.firedAt is null and r.fireAt <= :now order by r.fireAt asc")
+    List<Long> findDueIds(@Param("now") Instant now, org.springframework.data.domain.Pageable pageable);
+
+    /** Single-query fetch with all associations for {@code ReminderScheduler.fireOne}. */
+    @Query("""
+            select r from Reminder r
+              left join fetch r.channel
+              left join fetch r.creator
+              left join fetch r.target
+             where r.id = :id
+            """)
+    java.util.Optional<Reminder> findByIdWithAssociations(@Param("id") Long id);
 }

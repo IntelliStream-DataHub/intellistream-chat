@@ -42,6 +42,10 @@ public interface MessageReactionRepository extends JpaRepository<MessageReaction
 
     void deleteByMessageAndUserAndEmoji(Message message, User user, String emoji);
 
+    @org.springframework.data.jpa.repository.Modifying
+    @org.springframework.data.jpa.repository.Query("delete from MessageReaction r where r.message.id in :messageIds")
+    int deleteByMessageIdIn(@org.springframework.data.repository.query.Param("messageIds") Collection<Long> messageIds);
+
     /** Insert the reaction if absent, ignore the duplicate (N1). */
     @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true)
     @org.springframework.data.jpa.repository.Query(value = "insert into message_reactions (message_id, user_id, emoji) values (:messageId, :userId, :emoji) on conflict (message_id, user_id, emoji) do nothing", nativeQuery = true)

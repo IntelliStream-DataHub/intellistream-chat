@@ -53,15 +53,24 @@ class AssetServiceTest {
         // theme-loader must stay first (it ran before the other scripts as a standalone tag);
         // the rest mirror the manifest's declared order.
         assertEquals("/js/theme-loader.js", sources.getFirst());
-        // Tracks chat.manifest.js — bump it when you add a source there. What the count guards is
-        // that the manifest was parsed at all rather than silently yielding a short list.
-        assertEquals(14, sources.size());
+        // Tracks chat.manifest.js (emoji-data and calls split into on-demand / conditional bundles).
+        assertEquals(11, sources.size());
         assertTrue(sources.contains("/js/chat-kit.js"), sources.toString());
         // time-format.js must precede chat-kit.js: ChatKit's date helpers delegate to window.ChatTime
         // at definition time, so a bundle that ordered them the other way would throw on load.
         assertTrue(sources.indexOf("/js/time-format.js") < sources.indexOf("/js/chat-kit.js"),
                 sources.toString());
         assertTrue(sources.stream().allMatch(s -> s.startsWith("/js/")), sources.toString());
+    }
+
+    @Test
+    void esModuleGraphAndConditionalBundlesAreBuiltAndVersioned() {
+        var prod = new AssetService(false);
+        assertTrue(prod.url("chat-app").matches("/js/chat-app\\.bundle\\.min\\.js\\?v=[0-9a-f]{10}"));
+        assertTrue(prod.url("conversation-app").matches("/js/conversation-app\\.bundle\\.min\\.js\\?v=[0-9a-f]{10}"));
+        assertTrue(prod.url("emoji-data").matches("/js/emoji-data\\.bundle\\.min\\.js\\?v=[0-9a-f]{10}"));
+        assertTrue(prod.url("calls").matches("/js/calls\\.bundle\\.min\\.js\\?v=[0-9a-f]{10}"));
+        assertEquals(3, new AssetService(true).urls("chat-app").size());
     }
 
     @Test

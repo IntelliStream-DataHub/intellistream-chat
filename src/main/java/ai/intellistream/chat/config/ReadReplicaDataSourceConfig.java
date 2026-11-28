@@ -119,6 +119,7 @@ public class ReadReplicaDataSourceConfig {
     @ConfigurationProperties("spring.datasource.hikari")
     public HikariDataSource writerDataSource(DataSourceProperties properties) {
         var writer = properties.initializeDataSourceBuilder().type(HikariDataSource.class).build();
+        writer.addDataSourceProperty("reWriteBatchedInserts", "true");
         namePool(writer, "ichat-writer");
         return writer;
     }

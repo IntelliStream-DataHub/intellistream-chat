@@ -6,7 +6,10 @@
     <meta name="theme-color" content="#1e325c"/>
     <title th:text="(${activeConversation != null ? activeConversation.title : 'Direct messages'}) + ' · ' + ${appTitle}">Direct message · IntelliStream Chat</title>
     <link rel="icon" th:href="${appFaviconUrl}"/>
+    <link rel="preload" href="/fonts/figtree-latin.woff2?v=1" as="font" type="font/woff2" crossorigin/>
     <th:block th:replace="~{fragments/assets :: css('app')}"/>
+    <link rel="stylesheet" data-hljs-theme="1" th:href="${@assetService.hljsThemeUrl(me.theme)}"/>
+    <meta name="emoji-data-url" th:content="${@assetService.url('emoji-data')}"/>
     <meta name="_csrf" th:content="${_csrf != null ? _csrf.token : ''}"/>
     <meta name="_csrf_header" th:content="${_csrf != null ? _csrf.headerName : ''}"/>
     <th:block th:replace="~{fragments/time-prefs :: metas}"/>
@@ -86,7 +89,7 @@
                             aria-controls="group-members-panel"
                             title="Group members" aria-label="Group members">
                         <svg class="icon"><use href="#icon-users"/></svg>
-                        <span id="group-members-count">…</span>
+                        <span id="group-members-count" th:text="${memberCount ?: 0}">0</span>
                     </button>
                     <!--/* Every conversation gets this, not just groups: a 1:1 has a notification
                            setting too, and until now the only DM control in the header was one
@@ -219,6 +222,7 @@
                             th:attr="data-body-markdown=${msg.bodyMarkdown}">
                             <span class="avatar" th:data-author="${msg.authorUsername}">
                                 <img th:if="${msg.authorHasAvatar}" class="avatar-image" alt=""
+                                     loading="lazy" decoding="async"
                                      th:src="@{/api/users/{u}/avatar(u=${msg.authorUsername},v=${msg.authorAvatarVersion})}"/>
                                 <span class="avatar-letter"
                                       th:text="${#strings.toUpperCase(#strings.substring(nameKey, 0, 1))}">U</span>
@@ -362,28 +366,17 @@
     <th:block th:replace="~{fragments/call-panel :: callPanel}"/>
 </th:block>
 
-<!-- Element.setHTML() is not Baseline yet (Safari only got it in 26). search-box.js calls it on
-     the escaped search snippets, so polyfill it rather than feature-test at each call site.
-     GoogleChromeLabs/html-setters-polyfill 0.1.1, Apache-2.0, unmodified. -->
-<script th:src="@{/js/vendor/html-setters-polyfill.min.js}"></script>
-<script th:src="@{/js/vendor/stomp.umd.min.js}"></script>
-<!-- Fenced code blocks get the same highlight.js treatment as the channel page (theme-loader.js
-     is part of the 'conversation' bundle below, which picks the matching light/dark stylesheet). -->
-<script th:src="@{/js/vendor/highlight.min.js}"></script>
-<!-- Bundled page scripts (assets.gradle); dev serves the source files. See ASSETS.md. -->
+<script th:src="@{/js/vendor/stomp.umd.min.js(v='7.5.0')}" defer></script>
+<script th:src="@{/js/vendor/highlight.min.js(v='11.12.0')}" defer></script>
+<!--/* Bundled page scripts (assets.gradle); calls loads only when callsAvailable=true, after
+       conversation so ChatKit/Presence are already initialized (conversation.js also attaches on
+       DOMContentLoaded if STOMP connects before the deferred calls bundle finishes loading). */-->
 <th:block th:replace="~{fragments/assets :: js('conversation')}"/>
-<!-- Avatar dropdown (presence + sign out). ES module, so it loads its own graph;
-     not part of the Closure bundle (like the rest of js/chat/). -->
-<script type="module" th:src="@{/js/chat/presence-menu-boot.js}" defer></script>
-<!-- Sidebar channel search + global message search. Same modules the channel page uses;
-     this page loads them directly because it doesn't load chat/index.js. -->
-<script type="module" th:src="@{/js/chat/conversation-chrome-boot.js}" defer></script>
-<!-- @-mention typeahead. Same module the channel page loads; scoped to this conversation's
-     participants, which it reads from .composer-wrap[data-conversation-id]. -->
-<script type="module" th:src="@{/js/chat/mention-autocomplete-boot.js}" defer></script>
-<!-- Find user browser for the sidebar's new-conversation form. Same module the channel page
-     loads; this page wires it itself because it doesn't load chat/index.js. -->
-<script type="module" th:src="@{/js/chat/new-conversation-picker-boot.js}" defer></script>
+<th:block th:if="${callsAvailable}">
+    <th:block th:replace="~{fragments/assets :: js('calls')}"/>
+</th:block>
+<!--/* ES-module graph bundled by Closure Compiler in prod; native modules in dev. */-->
+<th:block th:replace="~{fragments/assets :: moduleJs('conversation-app')}"/>
 
 </body>
 </html>

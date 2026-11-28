@@ -345,5 +345,5 @@ export function initSearchBox(inputId) {
     close();
   });
   window.addEventListener('resize', repositionSoon);
-  window.addEventListener('scroll', repositionSoon, true);
+  window.addEventListener('scroll', repositionSoon, { capture: true, passive: true });
 }

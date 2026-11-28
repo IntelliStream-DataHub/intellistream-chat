@@ -51,10 +51,18 @@ public class ChannelDestruction {
 
     private final ChannelService channelService;
     private final SimpMessagingTemplate broker;
+    private final ChannelAlertPublisher channelAlerts;
 
-    public ChannelDestruction(ChannelService channelService, SimpMessagingTemplate broker) {
+    @org.springframework.beans.factory.annotation.Autowired
+    public ChannelDestruction(ChannelService channelService, SimpMessagingTemplate broker,
+                              ChannelAlertPublisher channelAlerts) {
         this.channelService = channelService;
         this.broker = broker;
+        this.channelAlerts = channelAlerts;
+    }
+
+    public ChannelDestruction(ChannelService channelService, SimpMessagingTemplate broker) {
+        this(channelService, broker, null);
     }
 
     /**
@@ -67,8 +75,11 @@ public class ChannelDestruction {
             throw new PublicBadRequestException("Type the channel's name exactly to confirm deletion.");
         }
         var id = channel.getId();
+        var members = channelAlerts != null ? channelAlerts.snapshotMembers(id) : null;
         channelService.destroy(channel, me);
-        broker.convertAndSend("/topic/channels/" + id, ChannelEvent.deleted(id));
+        var event = ChannelEvent.deleted(id);
+        broker.convertAndSend("/topic/channels/" + id, event);
+        if (channelAlerts != null) channelAlerts.alertChannelEvent(id, event, members);
         channelService.revokeAllSubscriptions(id);
     }
 

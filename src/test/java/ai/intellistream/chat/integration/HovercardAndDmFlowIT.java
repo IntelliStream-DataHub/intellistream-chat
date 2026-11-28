@@ -382,12 +382,12 @@ class HovercardAndDmFlowIT {
 
         when(currentUser.resolve((Principal) any())).thenReturn(alice);
         var aliceDownload = conversationController.downloadAttachment(
-                conv.getId(), att.getId(), null, mock(Principal.class));
+                conv.getId(), att.getId(), null, null, mock(Principal.class));
         assertThat(aliceDownload.getStatusCode().value()).isEqualTo(200);
 
         when(currentUser.resolve((Principal) any())).thenReturn(bob);
         var bobDownload = conversationController.downloadAttachment(
-                conv.getId(), att.getId(), null, mock(Principal.class));
+                conv.getId(), att.getId(), null, null, mock(Principal.class));
         assertThat(bobDownload.getStatusCode().value()).isEqualTo(200);
     }
 
@@ -404,7 +404,7 @@ class HovercardAndDmFlowIT {
         // Carol is not a participant — must get 404, NOT 403, so existence isn't leaked.
         when(currentUser.resolve((Principal) any())).thenReturn(carol);
         var carolDownload = conversationController.downloadAttachment(
-                conv.getId(), att.getId(), null, mock(Principal.class));
+                conv.getId(), att.getId(), null, null, mock(Principal.class));
 
         assertThat(carolDownload.getStatusCode().value()).isEqualTo(404);
         assertThat(carolDownload.getBody()).isNull();
@@ -418,7 +418,7 @@ class HovercardAndDmFlowIT {
 
         when(currentUser.resolve((Principal) any())).thenReturn(alice);
         var resp = conversationController.downloadAttachment(
-                conv.getId(), 999_999_999L, null, mock(Principal.class));
+                conv.getId(), 999_999_999L, null, null, mock(Principal.class));
 
         assertThat(resp.getStatusCode().value()).isEqualTo(404);
     }
@@ -439,7 +439,7 @@ class HovercardAndDmFlowIT {
         when(currentUser.resolve((Principal) any())).thenReturn(carol);
         // Carol asks for the attachment as though it lived in HER conversation.
         var resp = conversationController.downloadAttachment(
-                convAC.getId(), att.getId(), null, mock(Principal.class));
+                convAC.getId(), att.getId(), null, null, mock(Principal.class));
 
         assertThat(resp.getStatusCode().value()).isEqualTo(404);
     }

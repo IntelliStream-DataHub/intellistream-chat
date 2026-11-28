@@ -97,6 +97,24 @@ public class CurrentUser {
         throw new AccessDeniedException("Authentication required");
     }
 
+    /**
+     * Resolve the domain user for a STOMP {@code @MessageMapping} handler, preferring the
+     * {@link User} already resolved once at handshake/CONNECT and stored on the session
+     * attributes ({@code StompAuthorizationConfig.SESSION_USER_KEY}). Falls back to
+     * {@link #resolve(Principal)} when no session attributes exist (e.g. direct controller calls
+     * in unit/integration tests).
+     */
+    public User resolveFromStomp(Principal principal) {
+        var attributes = org.springframework.messaging.simp.SimpAttributesContextHolder.getAttributes();
+        if (attributes != null
+                && attributes.getAttribute(
+                        ai.intellistream.chat.config.StompAuthorizationConfig.SESSION_USER_KEY)
+                        instanceof User cached) {
+            return cached;
+        }
+        return resolve(principal);
+    }
+
     public User resolve(Authentication auth) {
         if (auth == null || !auth.isAuthenticated()) {
             throw new AccessDeniedException("Authentication required");

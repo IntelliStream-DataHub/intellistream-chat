@@ -18,7 +18,6 @@
 //= require time-format.js
 //= require session-watch.js
 //= require favicon-alert.js
-//= require emoji-data.js
 //= require chat-kit.js
 //= require hovercard.js
 //= require mention-inbox.js
@@ -26,6 +25,4 @@
 //= require connection-status.js
 //= require idle-logout.js
 //= require notifications.js
-//= require call-transport.js
-//= require calls.js
 //= require conversation.js

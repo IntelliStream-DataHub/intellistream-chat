@@ -25,11 +25,14 @@ import ai.intellistream.chat.moderation.StorageQuotaService;
 import ai.intellistream.chat.repository.AttachmentRepository;
 import ai.intellistream.chat.repository.MessageRepository;
 import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.BufferedInputStream;
 import java.io.IOException;
@@ -54,20 +57,34 @@ public class AttachmentService {
     private final Path storageRoot;
 
     private final MessageService messageService;
+    private final TransactionTemplate tx;
 
+    @Autowired
     public AttachmentService(AttachmentRepository attachmentRepository,
                              MessageRepository messageRepository,
                              ChannelService channelService,
                              StorageQuotaService quotas,
                              // @Lazy breaks the AttachmentService <-> MessageService construction cycle.
                              @org.springframework.context.annotation.Lazy MessageService messageService,
+                             PlatformTransactionManager transactionManager,
                              @Value("${ichat.attachments.dir:./data/attachments}") String storageDir) {
         this.attachmentRepository = attachmentRepository;
         this.messageRepository = messageRepository;
         this.channelService = channelService;
         this.quotas = quotas;
         this.messageService = messageService;
+        this.tx = transactionManager == null ? null : new TransactionTemplate(transactionManager);
         this.storageRoot = Path.of(storageDir).toAbsolutePath().normalize();
+    }
+
+    /** Package-private constructor for unit tests without a {@link PlatformTransactionManager}. */
+    AttachmentService(AttachmentRepository attachmentRepository,
+                      MessageRepository messageRepository,
+                      ChannelService channelService,
+                      StorageQuotaService quotas,
+                      MessageService messageService,
+                      String storageDir) {
+        this(attachmentRepository, messageRepository, channelService, quotas, messageService, null, storageDir);
     }
 
     @PostConstruct
@@ -96,7 +113,6 @@ public class AttachmentService {
      * is opened; all three are re-checked byte by byte while streaming, since the only honest
      * measure of an upload's size is the one taken as it arrives.
      */
-    @Transactional
     public Attachment upload(Channel channel, User uploader,
                              String originalFilename, String contentType,
                              long declaredSize, long maxBytes,
@@ -121,47 +137,38 @@ public class AttachmentService {
         var storageKey = UUID.randomUUID().toString();
         var target = storageRoot.resolve(storageKey);
 
-        // Sniff the leading bytes to defend against a client that lies about the content type
-        // (e.g. uploads HTML claiming to be image/png). We pick the sniffed MIME when it
-        // disagrees with the declared one, so downloads are served with the truthful header.
-        var buffered = new BufferedInputStream(in);
-        // Filename hint helps Tika disambiguate ZIP-based formats (docx vs xlsx vs odt).
+        // Network + disk streaming happens OUTSIDE any database transaction so slow or large
+        // uploads never hold a Hikari connection open or pin Postgres VACUUM.
+        var buffered = new BufferedInputStream(in, 64 * 1024);
         var resolvedType = AttachmentBytes.sniffContentType(buffered, safeType, safeName);
-
-        // No local cleanup on failure: streamToFile removes the partial file on every failure
-        // path itself (over-cap, over-quota, full disk, client hang-up), which is also the only
-        // place that can delete it after the output stream has closed rather than racing the
-        // final flush. Doing it again here risked the delete's own IOException replacing the real
-        // reason the upload failed.
         long bytesWritten = AttachmentBytes.streamToFile(buffered, target, maxBytes, allowance);
 
-        // Orphan guard: if the surrounding tx rolls back AFTER the file is on disk
-        // (a constraint violation in the message/attachment save, or a controller-level
-        // exception that triggers rollback later), the file would otherwise be stranded
-        // forever. Wire a rollback-only cleanup hook before any further DB activity.
-        deleteOnRollback(target);
+        try {
+            return runInTx(() -> {
+                // Re-verify write access inside the write transaction in case the channel was
+                // archived or membership revoked while the file was streaming.
+                channelService.requireWriteAccess(channel, uploader);
+                deleteOnRollback(target);
 
-        // A non-empty caption goes through MessageService.post so it gets the SAME treatment as a
-        // normal message: @mention rows synced (so mentions in a caption actually notify) and the
-        // body indexed for search. A blank caption (file only) keeps the bare save — there is no
-        // body to mention anything or to index. (post re-checks write access, harmless; it doesn't
-        // broadcast, so no double-send.)
-        Message message = (captionText == null || captionText.isBlank())
-                ? messageRepository.save(new Message(channel, uploader, captionText))
-                : messageService.post(channel, uploader, captionText);
-        var saved = attachmentRepository.save(
-                new Attachment(message, safeName, resolvedType, bytesWritten, storageKey));
-        // The document is written before the filename exists — post() above indexed a message that
-        // had no attachment yet, and the caption-less branch indexed nothing at all — so the file's
-        // name only becomes searchable if the document is rewritten here, now that the row exists.
-        // Registered after post()'s own hook, so on the caption path this one runs second and its
-        // document (body + filename) is the one that survives.
-        messageService.reindexAfterAttachmentChange(message);
-        // Charged only now, and with the bytes actually written rather than the declared length.
-        // Inside this transaction on purpose: if the row above had failed, the file would have been
-        // removed by the rollback hook and usage must roll back with it.
-        quotas.recordUpload(uploader, bytesWritten);
-        return saved;
+                Message message = captionText.isBlank()
+                        ? messageRepository.save(new Message(channel, uploader, captionText))
+                        : messageService.post(channel, uploader, captionText);
+                var saved = attachmentRepository.save(
+                        new Attachment(message, safeName, resolvedType, bytesWritten, storageKey));
+                messageService.reindexAfterAttachmentChange(message);
+                quotas.recordUpload(uploader, bytesWritten);
+                return saved;
+            });
+        } catch (RuntimeException e) {
+            // If no transaction synchronization was active (or tx never started), ensure the
+            // freshly streamed file is not left orphaned on disk.
+            try { Files.deleteIfExists(target); } catch (IOException ignored) { /* orphan; cleanup later */ }
+            throw e;
+        }
+    }
+
+    private <T> T runInTx(java.util.function.Supplier<T> work) {
+        return tx == null ? work.get() : tx.execute(status -> work.get());
     }
 
     private static void deleteOnRollback(Path file) {
@@ -205,7 +212,7 @@ public class AttachmentService {
      */
     @Transactional(readOnly = true)
     public Attachment requireForDownload(Long attachmentId, User viewer) {
-        var attachment = attachmentRepository.findById(attachmentId)
+        var attachment = attachmentRepository.findByIdWithMessageAndChannel(attachmentId)
                 .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("Attachment not found: " + attachmentId));
         var message = attachment.getMessage();
         // 404, not 403: to everyone outside moderation a removed message does not exist, and the

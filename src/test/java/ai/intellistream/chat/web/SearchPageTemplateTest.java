@@ -78,10 +78,22 @@ class SearchPageTemplateTest {
         engine.setTemplateResolver(resolver);
     }
 
-    /** Stands in for {@code AssetService}; only the one method the fragment calls is needed. */
+    /** Stands in for {@code AssetService}; mirrors the methods fragments/assets.html calls. */
     public static final class StubAssets {
         public List<String> urls(String bundle) {
             return List.of("/js/" + bundle + ".bundle.min.js");
+        }
+
+        public boolean isUnbundled() {
+            return false;
+        }
+
+        public String url(String bundle) {
+            return "/js/" + bundle + ".bundle.min.js";
+        }
+
+        public String hljsThemeUrl(String theme) {
+            return "/css/vendor/highlight-github.min.css?v=11.12.0";
         }
     }
 

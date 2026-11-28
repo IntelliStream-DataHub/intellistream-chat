@@ -21,11 +21,16 @@ import ai.intellistream.chat.domain.ChannelCreationPolicy;
 import ai.intellistream.chat.repository.AppSettingsRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Reads / writes the singleton {@link AppSettings} row holding admin-editable branding
  * (topbar title and uploaded logo metadata). The Flyway V12 migration seeds the row, so
  * {@link #current()} always returns a non-null value once the schema is in place.
+ *
+ * <p>Reads are served from an in-memory volatile snapshot populated lazily and refreshed
+ * after every mutating transaction commits, avoiding per-request DB round trips.
  */
 @Service
 public class AppSettingsService {
@@ -33,16 +38,48 @@ public class AppSettingsService {
     static final int MAX_TITLE_LEN = 120;
 
     private final AppSettingsRepository repo;
+    private volatile AppSettings cached;
+    /** Bumped on every admin write so a racing cold-start load can never pin a stale snapshot. */
+    private final java.util.concurrent.atomic.AtomicLong writeVersion =
+            new java.util.concurrent.atomic.AtomicLong();
 
     public AppSettingsService(AppSettingsRepository repo) {
         this.repo = repo;
     }
 
-    @Transactional(readOnly = true)
     public AppSettings current() {
+        var snapshot = cached;
+        if (snapshot != null) {
+            return snapshot;
+        }
+        long ver = writeVersion.get();
+        var loaded = AppSettings.copyOf(loadManaged());
+        if (writeVersion.get() == ver) {
+            cached = loaded;
+        }
+        return loaded;
+    }
+
+    private AppSettings loadManaged() {
         return repo.findById(AppSettings.SINGLETON_ID)
                 .orElseThrow(() -> new IllegalStateException(
                         "app_settings singleton row missing — Flyway V12 not applied?"));
+    }
+
+    private void publishAfterCommit(AppSettings updated) {
+        writeVersion.incrementAndGet();
+        var snapshot = AppSettings.copyOf(updated);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    writeVersion.incrementAndGet();
+                    cached = snapshot;
+                }
+            });
+        } else {
+            cached = snapshot;
+        }
     }
 
     @Transactional
@@ -54,34 +91,41 @@ public class AppSettingsService {
         if (trimmed.length() > MAX_TITLE_LEN) {
             throw new IllegalArgumentException("Title too long (max " + MAX_TITLE_LEN + " chars)");
         }
-        var s = current();
+        var s = loadManaged();
         s.setTitle(trimmed);
-        return s;
+        var saved = repo.save(s);
+        publishAfterCommit(saved);
+        return saved;
     }
 
     @Transactional
     public AppSettings setLogo(String filename, String contentType) {
-        var s = current();
+        var s = loadManaged();
         s.setLogo(filename, contentType);
-        return s;
+        var saved = repo.save(s);
+        publishAfterCommit(saved);
+        return saved;
     }
 
     @Transactional
     public AppSettings clearLogo() {
-        var s = current();
+        var s = loadManaged();
         s.clearLogo();
-        return s;
+        var saved = repo.save(s);
+        publishAfterCommit(saved);
+        return saved;
     }
 
     @Transactional
     public AppSettings setExposeUserEmails(boolean expose) {
-        var s = current();
+        var s = loadManaged();
         s.setExposeUserEmails(expose);
-        return s;
+        var saved = repo.save(s);
+        publishAfterCommit(saved);
+        return saved;
     }
 
     /** Whether one-time secrets may be opened without an account; see {@code SecretShareService}. */
-    @Transactional(readOnly = true)
     public boolean publicSecretsAllowed() {
         return current().isAllowPublicSecrets();
     }
@@ -89,16 +133,17 @@ public class AppSettingsService {
     /** Admin action. */
     @Transactional
     public AppSettings setAllowPublicSecrets(boolean allow) {
-        var s = current();
+        var s = loadManaged();
         s.setAllowPublicSecrets(allow);
-        return repo.save(s);
+        var saved = repo.save(s);
+        publishAfterCommit(saved);
+        return saved;
     }
 
     /**
      * Who may create channels. Read on every create, so it goes through the same cached settings
      * lookup the branding does rather than a query per attempt.
      */
-    @Transactional(readOnly = true)
     public ChannelCreationPolicy channelCreationPolicy() {
         return current().getChannelCreation();
     }
@@ -106,8 +151,10 @@ public class AppSettingsService {
     /** Admin action. Null or unrecognised input falls back to the permissive default. */
     @Transactional
     public ChannelCreationPolicy setChannelCreationPolicy(ChannelCreationPolicy policy) {
-        var settings = current();
+        var settings = loadManaged();
         settings.setChannelCreation(policy);
-        return repo.save(settings).getChannelCreation();
+        var saved = repo.save(settings);
+        publishAfterCommit(saved);
+        return saved.getChannelCreation();
     }
 }

@@ -97,7 +97,13 @@ public class DomainHandleHandshakeHandler extends DefaultHandshakeHandler {
             return principal;
         }
         try {
-            var handle = currentUser.getObject().resolve(auth).getUsername();
+            var user = currentUser.getObject().resolve(auth);
+            if (attributes != null) {
+                // Stash the resolved User so StompAuthorizationConfig's CONNECT frame reuses it
+                // instead of hitting CurrentUser.resolve() a second time milliseconds later.
+                attributes.put(StompAuthorizationConfig.SESSION_USER_KEY, user);
+            }
+            var handle = user.getUsername();
             return handle.equals(auth.getName()) ? auth : new HandleNamed(auth, handle);
         } catch (RuntimeException e) {
             // A suspended account, or a principal type CurrentUser does not know. Leave the

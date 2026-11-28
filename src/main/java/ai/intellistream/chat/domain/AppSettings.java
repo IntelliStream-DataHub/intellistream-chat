@@ -122,5 +122,24 @@ public class AppSettings {
 
     public void setChannelCreation(ChannelCreationPolicy policy) {
         this.channelCreation = policy == null ? ChannelCreationPolicy.EVERYONE : policy;
+        this.updatedAt = Instant.now();
+    }
+
+    /**
+     * Detached snapshot for the in-memory cache in {@code AppSettingsService}. Callers reading
+     * settings never hold a JPA-managed entity, and mutators always load a fresh managed row.
+     */
+    public static AppSettings copyOf(AppSettings src) {
+        var copy = new AppSettings();
+        copy.id = src.id;
+        copy.title = src.title;
+        copy.logoPath = src.logoPath;
+        copy.logoContentType = src.logoContentType;
+        copy.logoUpdatedAt = src.logoUpdatedAt;
+        copy.exposeUserEmails = src.exposeUserEmails;
+        copy.channelCreation = src.channelCreation;
+        copy.allowPublicSecrets = src.allowPublicSecrets;
+        copy.updatedAt = src.updatedAt;
+        return copy;
     }
 }

@@ -93,6 +93,7 @@ public class ConversationAlertPublisher {
 
     /** Long enough to recognise the message, short enough not to leak a wall of text into a toast. */
     private static final int PREVIEW_CHARS = 200;
+    private static final java.util.regex.Pattern WHITESPACE = java.util.regex.Pattern.compile("\\s+");
 
     private final ConversationService conversations;
     private final NotificationPreferenceService preferences;
@@ -128,7 +129,10 @@ public class ConversationAlertPublisher {
             String authorName = author.getDisplayName() != null && !author.getDisplayName().isBlank()
                     ? author.getDisplayName()
                     : author.getUsername();
-            var levels = preferences.effectiveLevelsFor(conversation);
+            // Load conversation members ONCE and derive both the recipient list and their
+            // effective notification levels from that single query.
+            var memberList = conversations.members(conversation);
+            var levels = preferences.effectiveLevelsFor(memberList);
             var handles = lowercased(mentions.extractHandles(message.getBodyMarkdown()));
             // @channel / @here / @everyone name the room, so they name everyone in it. A
             // conversation needs no `message_mentions` equivalent to answer "who is everyone here":
@@ -136,7 +140,7 @@ public class ConversationAlertPublisher {
             boolean broadcastHandle = handles.stream().anyMatch(h -> MentionService.broadcastFor(h) != null);
             var inThread = lowercased(threadParticipants);
 
-            for (var member : conversations.members(conversation)) {
+            for (var member : memberList) {
                 User recipient = member.getUser();
                 if (recipient.getId().equals(author.getId())) continue;
 
@@ -185,7 +189,7 @@ public class ConversationAlertPublisher {
 
     private static String preview(String body) {
         if (body == null) return "";
-        String flat = body.replaceAll("\\s+", " ").trim();
+        String flat = WHITESPACE.matcher(body).replaceAll(" ").trim();
         return flat.length() > PREVIEW_CHARS ? flat.substring(0, PREVIEW_CHARS - 1) + "…" : flat;
     }
 }

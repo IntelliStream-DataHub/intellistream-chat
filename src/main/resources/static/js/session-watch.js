@@ -93,6 +93,7 @@ window.ChatSession = (function () {
     button.addEventListener('click', () => window.location.reload());
 
     bar.append(text, button);
+    document.body.classList.add('has-session-lost');
     document.body.appendChild(bar);
     // Focus the one thing there is to do. The bar is an alert, so a screen reader announces it
     // regardless; this is for everybody else who just alt-tabbed back.

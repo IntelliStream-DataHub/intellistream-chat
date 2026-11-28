@@ -94,7 +94,10 @@ public class AvatarRestController {
      * server-supplied {@code avatarVersion}; we don't validate it.
      */
     @GetMapping("/api/users/{username}/avatar")
-    public ResponseEntity<Resource> get(@PathVariable String username, Principal principal) throws IOException {
+    public ResponseEntity<Resource> get(@PathVariable String username,
+                                        @org.springframework.web.bind.annotation.RequestParam(value = "v", required = false) Long versionParam,
+                                        org.springframework.web.context.request.WebRequest webRequest,
+                                        Principal principal) throws IOException {
         var me = currentUser.resolve(principal);
         // Hot path during chat rendering — be permissive but bounded so a single signed-in
         // attacker can't saturate disk I/O / bandwidth by hammering this endpoint.
@@ -114,13 +117,25 @@ public class AvatarRestController {
         if (path == null || !Files.isRegularFile(path)) {
             return ResponseEntity.notFound().build();
         }
+        var version = user.avatarVersion();
+        var etag = "\"" + user.getAvatarStorageKey() + "\"";
+        var cacheControl = (versionParam != null && version > 0 && versionParam.longValue() == version)
+                ? "private, max-age=86400, immutable"
+                : "private, max-age=300";
+        if (webRequest != null && webRequest.checkNotModified(etag)) {
+            return ResponseEntity.status(304)
+                    .eTag(etag)
+                    .header(HttpHeaders.CACHE_CONTROL, cacheControl)
+                    .build();
+        }
         var contentType = user.getAvatarContentType() == null
                 ? "application/octet-stream" : user.getAvatarContentType();
         var resource = new FileSystemResource(path);
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType(contentType))
                 .contentLength(Files.size(path))
-                .header(HttpHeaders.CACHE_CONTROL, "private, max-age=300")
+                .eTag(etag)
+                .header(HttpHeaders.CACHE_CONTROL, cacheControl)
                 .header("X-Content-Type-Options", "nosniff")
                 .body(resource);
     }

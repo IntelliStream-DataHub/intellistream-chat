@@ -439,7 +439,7 @@ export function attachMentionAutocomplete(input) {
     close();
   });
   window.addEventListener('resize', repositionSoon);
-  window.addEventListener('scroll', repositionSoon, true);
+  window.addEventListener('scroll', repositionSoon, { capture: true, passive: true });
 }
 
 /** Attach to every composer on the page that exists. */

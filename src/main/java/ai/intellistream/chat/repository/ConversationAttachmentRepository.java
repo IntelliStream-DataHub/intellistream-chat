@@ -73,8 +73,28 @@ public interface ConversationAttachmentRepository extends JpaRepository<Conversa
             """)
     List<ConversationAttachment> findByMessageIdWithAuthor(Long messageId);
 
-    /** Every DM attachment storage key — part of the live set for the orphan sweep (CLEAN-1). */
-    @org.springframework.data.jpa.repository.Query("select a.storageKey from ConversationAttachment a")
+    /** Batch counterpart of {@link #findByMessageIdWithAuthor} for deleting a thread parent + replies. */
+    @org.springframework.data.jpa.repository.Query("""
+            select a from ConversationAttachment a
+            join fetch a.message m
+            join fetch m.author
+            where m.id in :messageIds
+            """)
+    List<ConversationAttachment> findByMessageIdsWithAuthor(
+            @org.springframework.data.repository.query.Param("messageIds") Collection<Long> messageIds);
+
+    /** Single-query download lookup: loads the carrying message and its conversation in one round trip. */
+    @org.springframework.data.jpa.repository.Query("""
+            select a from ConversationAttachment a
+            join fetch a.message m
+            join fetch m.conversation
+            where a.id = :id
+            """)
+    java.util.Optional<ConversationAttachment> findByIdWithMessageAndConversation(
+            @org.springframework.data.repository.query.Param("id") Long id);
+
+    /** Every live DM attachment storage key — tombstoned rows have already had their files deleted. */
+    @org.springframework.data.jpa.repository.Query("select a.storageKey from ConversationAttachment a where a.deletedAt is null")
     java.util.List<String> findAllStorageKeys();
 
     // ------------------------------------------------------------------ file manager (GET /files)

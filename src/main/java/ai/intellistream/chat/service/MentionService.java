@@ -43,6 +43,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -243,12 +244,15 @@ public class MentionService {
         }
         var handles = extractHandles(message.getBodyMarkdown());
         if (handles.isEmpty()) return Set.of();
-        var resolved = new LinkedHashSet<User>();
+        var nonBroadcast = new java.util.ArrayList<String>(handles.size());
         for (var h : handles) {
-            // Reserved: @channel / @here / @everyone address the room, and must not be looked up as
-            // a person even if somebody owns the name.
-            if (broadcastFor(h) != null) continue;
-            userRepo.findByUsernameIgnoreCase(h).ifPresent(resolved::add);
+            if (broadcastFor(h) == null) {
+                nonBroadcast.add(h.toLowerCase(Locale.ROOT));
+            }
+        }
+        var resolved = new LinkedHashSet<User>();
+        if (!nonBroadcast.isEmpty()) {
+            resolved.addAll(userRepo.findAllByUsernameLowerIn(nonBroadcast));
         }
         // N2: never create a mention row (which the inbox/bell surface with the body snippet and
         // channel name) for a user who can't read the channel — a PRIVATE-channel mention must not
@@ -260,8 +264,12 @@ public class MentionService {
             var members = new HashSet<>(memberRepo.findMemberUserIds(channel, ids));
             resolved.removeIf(u -> !members.contains(u.getId()));
         }
-        for (var u : resolved) {
-            mentionRepo.save(new MessageMention(message, u));
+        if (!resolved.isEmpty()) {
+            var rows = new ArrayList<MessageMention>(resolved.size());
+            for (var u : resolved) {
+                rows.add(new MessageMention(message, u));
+            }
+            mentionRepo.saveAll(rows);
         }
         var broadcast = broadcastAmong(handles);
         if (broadcast == null || channel == null) {
@@ -337,17 +345,38 @@ public class MentionService {
     }
 
     /** Lower-cased usernames that exist (used by the renderer to highlight known handles). */
+    @Transactional(readOnly = true)
     public Set<String> resolvedUsernames(String body) {
         var handles = extractHandles(body);
         if (handles.isEmpty()) return Set.of();
-        var out = new HashSet<String>();
+        var candidates = new java.util.ArrayList<String>(handles.size());
         for (var h : handles) {
-            // Reserved handles are decorated by the renderer as broadcasts, so they must not also
-            // arrive here as "a known username" — see the note on the Broadcast enum.
-            if (broadcastFor(h) != null) continue;
-            userRepo.findByUsernameIgnoreCase(h).ifPresent(u -> out.add(u.getUsername().toLowerCase()));
+            if (broadcastFor(h) == null) {
+                candidates.add(h.toLowerCase(Locale.ROOT));
+            }
         }
-        return out;
+        if (candidates.isEmpty()) return Set.of();
+        return new HashSet<>(userRepo.findLowerUsernamesIn(candidates));
+    }
+
+    /**
+     * Batch counterpart of {@link #resolvedUsernames(String)}: scans all {@code bodies} on a page
+     * and resolves every distinct non-broadcast {@code @handle} in one index-only SQL query.
+     */
+    @Transactional(readOnly = true)
+    public Set<String> resolveUsernamesBatch(java.util.Collection<String> bodies) {
+        if (bodies == null || bodies.isEmpty()) return Set.of();
+        var candidates = new HashSet<String>();
+        for (var body : bodies) {
+            if (body == null || body.indexOf('@') < 0) continue;
+            for (var h : extractHandles(body)) {
+                if (broadcastFor(h) == null) {
+                    candidates.add(h.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        if (candidates.isEmpty()) return Set.of();
+        return new HashSet<>(userRepo.findLowerUsernamesIn(candidates));
     }
 
     /** Total unread mentions for the topbar bell badge. */

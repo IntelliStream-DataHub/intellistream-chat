@@ -24,11 +24,14 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.StorageQuotaService;
 import ai.intellistream.chat.repository.ConversationAttachmentRepository;
 import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.BufferedInputStream;
 import java.io.IOException;
@@ -58,18 +61,30 @@ public class ConversationAttachmentService {
     private final ai.intellistream.chat.repository.ConversationMessageRepository messages;
     private final ConversationService conversations;
     private final StorageQuotaService quotas;
+    private final TransactionTemplate tx;
     private final Path storageRoot;
 
+    @Autowired
     public ConversationAttachmentService(ConversationAttachmentRepository repo,
                                          ai.intellistream.chat.repository.ConversationMessageRepository messages,
                                          ConversationService conversations,
                                          StorageQuotaService quotas,
+                                         PlatformTransactionManager transactionManager,
                                          @Value("${ichat.attachments.dir:./data/attachments}") String storageDir) {
         this.repo = repo;
         this.messages = messages;
         this.conversations = conversations;
         this.quotas = quotas;
+        this.tx = transactionManager == null ? null : new TransactionTemplate(transactionManager);
         this.storageRoot = Path.of(storageDir).toAbsolutePath().normalize();
+    }
+
+    ConversationAttachmentService(ConversationAttachmentRepository repo,
+                                  ai.intellistream.chat.repository.ConversationMessageRepository messages,
+                                  ConversationService conversations,
+                                  StorageQuotaService quotas,
+                                  String storageDir) {
+        this(repo, messages, conversations, quotas, null, storageDir);
     }
 
     @PostConstruct
@@ -94,6 +109,12 @@ public class ConversationAttachmentService {
     @Transactional(readOnly = true)
     public List<ConversationAttachment> forMessage(Long messageId) {
         return repo.findByMessageIdWithAuthor(messageId);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ConversationAttachment> forMessages(Collection<Long> messageIds) {
+        if (messageIds == null || messageIds.isEmpty()) return List.of();
+        return repo.findByMessageIdsWithAuthor(messageIds);
     }
 
     /**
@@ -146,7 +167,6 @@ public class ConversationAttachmentService {
      * {@link AttachmentBytes#UNLIMITED} for admins. Storage quota and free-space checks are
      * identical too — a DM is not a way around either of them.
      */
-    @Transactional
     public ConversationAttachment upload(Conversation conversation, User uploader,
                                          String originalFilename, String contentType,
                                          long declaredSize, long maxBytes, String caption,
@@ -171,37 +191,33 @@ public class ConversationAttachmentService {
         var storageKey = UUID.randomUUID().toString();
         var target = storageRoot.resolve(storageKey);
 
-        var buffered = new BufferedInputStream(in);
+        // Stream outside any database transaction so slow/large uploads never pin a Hikari connection.
+        var buffered = new BufferedInputStream(in, 64 * 1024);
         var resolvedType = AttachmentBytes.sniffContentType(buffered, safeType, safeName);
-
-        // streamToFile removes the partial file on every failure path itself — see its javadoc.
         long bytesWritten = AttachmentBytes.streamToFile(buffered, target, maxBytes, allowance);
 
-        // Orphan guard: rollback after the file is on disk would otherwise strand it.
-        deleteOnRollback(target);
+        try {
+            return runInTx(() -> {
+                conversations.requireMember(conversation, uploader);
+                deleteOnRollback(target);
+                var savedMessage = captionText.isEmpty()
+                        ? messages.save(new ai.intellistream.chat.domain.ConversationMessage(
+                                conversation, uploader, ""))
+                        : conversations.post(conversation, uploader, captionText);
+                var saved = repo.save(new ConversationAttachment(
+                        savedMessage, safeName, resolvedType, bytesWritten, storageKey));
+                conversations.reindexAfterAttachmentChange(savedMessage);
+                quotas.recordUpload(uploader, bytesWritten);
+                return saved;
+            });
+        } catch (RuntimeException e) {
+            try { Files.deleteIfExists(target); } catch (IOException ignored) { /* orphan; cleanup later */ }
+            throw e;
+        }
+    }
 
-        // A file with no caption posts an EMPTY message, exactly as the channel path does — the
-        // attachment is the content, and the clients already skip the body element when there is
-        // nothing in it. This used to substitute the literal text "(attachment)", which is why a
-        // DM upload read differently from the same upload in a channel.
-        //
-        // Saved through the repository rather than conversations.post(), which rejects a blank
-        // body. That guard is right for typing a message and wrong for posting a file, and it is
-        // the same reason AttachmentService bypasses MessageService for the no-caption case.
-        var savedMessage = captionText.isEmpty()
-                ? messages.save(new ai.intellistream.chat.domain.ConversationMessage(
-                        conversation, uploader, ""))
-                : conversations.post(conversation, uploader, captionText);
-        var saved = repo.save(new ConversationAttachment(
-                savedMessage, safeName, resolvedType, bytesWritten, storageKey));
-        // [attachment-filename search] The message's index document was written before this row
-        // existed (or, for a caption-less upload, not written at all), so the filename only becomes
-        // searchable if the document is rewritten now. See ConversationService for the method.
-        conversations.reindexAfterAttachmentChange(savedMessage);
-        // Charged with the bytes actually written, inside this transaction so a rollback takes the
-        // usage with it.
-        quotas.recordUpload(uploader, bytesWritten);
-        return saved;
+    private <T> T runInTx(java.util.function.Supplier<T> work) {
+        return tx == null ? work.get() : tx.execute(status -> work.get());
     }
 
     private static void deleteOnRollback(Path file) {
@@ -234,7 +250,7 @@ public class ConversationAttachmentService {
      */
     @Transactional(readOnly = true)
     public ConversationAttachment requireForDownload(Long conversationId, Long attachmentId, User viewer) {
-        var attachment = repo.findById(attachmentId).orElseThrow(NoSuchElementException::new);
+        var attachment = repo.findByIdWithMessageAndConversation(attachmentId).orElseThrow(NoSuchElementException::new);
         var owningConversation = attachment.getMessage().getConversation();
         if (!owningConversation.getId().equals(conversationId)) {
             throw new NoSuchElementException();

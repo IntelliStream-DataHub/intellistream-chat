@@ -63,11 +63,20 @@ final class MarkdownEmitter {
             "object", "embed", "svg", "canvas", "video", "audio", "source", "track",
             "button", "input", "select", "textarea", "template", "map", "area");
 
-    private static final String BLOCK_SELECTOR =
-            "p, div, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, pre, table, section, "
-                    + "article, header, footer, main, aside, figure, dl, hr, address";
+    private static final Set<String> BLOCK_CHILD_TAGS = Set.of(
+            "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "blockquote", "pre",
+            "table", "section", "article", "header", "footer", "main", "aside", "figure",
+            "dl", "hr", "address");
+
+    private static final Pattern FENCE_LANG = Pattern.compile("[a-z0-9+#-]{1,30}");
+    private static final Pattern INLINE_WS = Pattern.compile("[ \\t\\r\\n\\f]+");
+
+    private Set<Element> elementsWithBlockChild = java.util.Collections.emptySet();
 
     Output emit(Element body) {
+        // Compute has-block-child once bottom-up in O(N) instead of calling el.selectFirst(...)
+        // recursively at every level (which was O(N²) on deeply nested div/span paste HTML).
+        this.elementsWithBlockChild = computeBlockParents(body);
         var blocks = blocksOf(body, Style.PLAIN);
         var rendered = new ArrayList<String>(blocks.size());
         for (var block : blocks) {
@@ -77,6 +86,21 @@ final class MarkdownEmitter {
         }
         var markdown = String.join("\n\n", rendered);
         return new Output(markdown, signals + (sawPlainText ? monoSignals : 0));
+    }
+
+    private static Set<Element> computeBlockParents(Element root) {
+        var parents = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Element, Boolean>());
+        for (var el : root.getAllElements()) {
+            if (el == root) continue;
+            if (BLOCK_CHILD_TAGS.contains(el.normalName())) {
+                // Mark every ancestor up to root; stop early when an ancestor is already marked
+                // so each node is visited O(1) times across the entire tree.
+                for (var p = el.parent(); p != null; p = p.parent()) {
+                    if (!parents.add(p) || p == root) break;
+                }
+            }
+        }
+        return parents;
     }
 
     // ---------- block level ----------
@@ -135,8 +159,8 @@ final class MarkdownEmitter {
         }
     }
 
-    private static boolean hasBlockChild(Element el) {
-        return el.selectFirst(BLOCK_SELECTOR) != null;
+    private boolean hasBlockChild(Element el) {
+        return elementsWithBlockChild.contains(el);
     }
 
     private void flushInline(List<Node> inline, Style inherited, List<List<String>> blocks) {
@@ -211,7 +235,7 @@ final class MarkdownEmitter {
         for (var cls : code.classNames()) {
             if (cls.startsWith("language-")) {
                 var lang = cls.substring("language-".length()).toLowerCase();
-                if (lang.matches("[a-z0-9+#-]{1,30}")) return lang;
+                if (FENCE_LANG.matcher(lang).matches()) return lang;
             }
         }
         return null;
@@ -423,21 +447,30 @@ final class MarkdownEmitter {
     }
 
     private String renderRuns(List<Run> runs) {
-        // Merge adjacent equal-style text runs first: Docs splits a single bold word across
-        // spans, and without the merge "Hel" + "lo" would come out as **Hel****lo**.
-        var merged = new ArrayList<Run>(runs.size());
-        for (var run : runs) {
-            if (run instanceof TextRun t && !merged.isEmpty()
-                    && merged.get(merged.size() - 1) instanceof TextRun prev
-                    && prev.style().equals(t.style())) {
-                merged.set(merged.size() - 1, new TextRun(prev.text() + t.text(), t.style()));
-            } else {
-                merged.add(run);
-            }
-        }
-
+        // Merge adjacent equal-style text runs with a StringBuilder in O(K) instead of O(K²)
+        // repeated string concatenation on span-per-word Word/Docs HTML.
         var sb = new StringBuilder();
-        for (var run : merged) {
+        var pendingText = new StringBuilder();
+        Style pendingStyle = null;
+        for (var run : runs) {
+            if (run instanceof TextRun t) {
+                if (pendingStyle != null && pendingStyle.equals(t.style())) {
+                    pendingText.append(t.text());
+                } else {
+                    if (pendingStyle != null) {
+                        appendTextRun(sb, new TextRun(pendingText.toString(), pendingStyle));
+                        pendingText.setLength(0);
+                    }
+                    pendingStyle = t.style();
+                    pendingText.append(t.text());
+                }
+                continue;
+            }
+            if (pendingStyle != null) {
+                appendTextRun(sb, new TextRun(pendingText.toString(), pendingStyle));
+                pendingText.setLength(0);
+                pendingStyle = null;
+            }
             if (run instanceof BreakRun) {
                 while (!sb.isEmpty() && sb.charAt(sb.length() - 1) == ' ') {
                     sb.deleteCharAt(sb.length() - 1);
@@ -449,15 +482,16 @@ final class MarkdownEmitter {
                 }
             } else if (run instanceof RawRun raw) {
                 sb.append(raw.markdown());
-            } else if (run instanceof TextRun t) {
-                appendTextRun(sb, t);
             }
+        }
+        if (pendingStyle != null) {
+            appendTextRun(sb, new TextRun(pendingText.toString(), pendingStyle));
         }
         return sb.toString();
     }
 
     private void appendTextRun(StringBuilder sb, TextRun run) {
-        var text = run.text().replace('\u00A0', ' ').replaceAll("[ \\t\\r\\n\\f]+", " ");
+        var text = INLINE_WS.matcher(run.text().replace('\u00A0', ' ')).replaceAll(" ");
         if (text.isBlank()) {
             if (!sb.isEmpty() && !endsWithWhitespace(sb)) sb.append(' ');
             return;

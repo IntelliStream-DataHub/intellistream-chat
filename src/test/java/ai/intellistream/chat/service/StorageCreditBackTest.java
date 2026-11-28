@@ -102,7 +102,7 @@ class StorageCreditBackTest {
     @Test
     void aMessageWithNoAttachmentsCreditsNothing() {
         var fixture = new MessageFixture();
-        when(fixture.attachmentRepository.findByMessageOrderByCreatedAtAsc(any()))
+        when(fixture.attachmentRepository.findByMessageIdsIncludingReplies(anyList()))
                 .thenReturn(List.of());
 
         fixture.service.delete(100L, alice);
@@ -127,10 +127,10 @@ class StorageCreditBackTest {
             var reply = message(101L, channel, bob);
             when(messageRepository.findByIdWithChannelAndAuthor(100L)).thenReturn(Optional.of(message));
             when(messageRepository.findRepliesIncludingDeleted(message)).thenReturn(List.of(reply));
-            when(attachmentRepository.findByMessageOrderByCreatedAtAsc(message))
-                    .thenReturn(List.of(attachment(message, "own-key", 300L)));
-            when(attachmentRepository.findByMessageOrderByCreatedAtAsc(reply))
-                    .thenReturn(List.of(attachment(reply, "reply-key", 700L)));
+            when(attachmentRepository.findByMessageIdsIncludingReplies(List.of(100L)))
+                    .thenReturn(List.of(
+                            attachment(message, "own-key", 300L),
+                            attachment(reply, "reply-key", 700L)));
             // Two instances, the inner standing in for the Spring transactional proxy: the credit
             // goes through `self` so it lands in a REQUIRES_NEW transaction rather than joining the
             // already-committed one. Same shape as MessageModerationRetentionPurgeTest.

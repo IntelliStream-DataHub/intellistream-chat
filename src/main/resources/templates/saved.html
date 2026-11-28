@@ -6,7 +6,9 @@
     <meta name="theme-color" content="#1e325c"/>
     <title th:text="'Saved · ' + ${appTitle}">Saved · IntelliStream Chat</title>
     <link rel="icon" th:href="${appFaviconUrl}"/>
+    <link rel="preload" href="/fonts/figtree-latin.woff2?v=1" as="font" type="font/woff2" crossorigin/>
     <th:block th:replace="~{fragments/assets :: css('app')}"/>
+    <link rel="stylesheet" data-hljs-theme="1" th:href="${@assetService.hljsThemeUrl(me.theme)}"/>
     <meta name="_csrf" th:content="${_csrf != null ? _csrf.token : ''}"/>
     <meta name="_csrf_header" th:content="${_csrf != null ? _csrf.headerName : ''}"/>
     <th:block th:replace="~{fragments/time-prefs :: metas}"/>
@@ -82,11 +84,10 @@
 <!-- A saved item is a whole message body, fenced code included, and it is built by the same
      ChatKit.buildMessageBodyEl the feeds use — so this page needs the highlighter the feeds have.
      theme-loader.js (in the 'saved' bundle) picks the matching light/dark stylesheet. -->
-<script th:src="@{/js/vendor/highlight.min.js}"></script>
-<!-- Bundled page scripts (assets.gradle); dev serves the source files. See ASSETS.md. -->
+<script th:src="@{/js/vendor/highlight.min.js(v='11.12.0')}" defer></script>
+<!--/* Bundled page scripts (assets.gradle); dev serves the source files. See ASSETS.md. */-->
 <th:block th:replace="~{fragments/assets :: js('saved')}"/>
-<!-- Avatar dropdown (presence + sign out); ES module, outside the Closure bundle. -->
-<script type="module" th:src="@{/js/chat/presence-menu-boot.js}" defer></script>
+<th:block th:replace="~{fragments/assets :: moduleJs('presence-menu')}"/>
 
 </body>
 </html>

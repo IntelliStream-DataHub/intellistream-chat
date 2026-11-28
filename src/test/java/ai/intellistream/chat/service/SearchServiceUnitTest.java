@@ -91,7 +91,7 @@ class SearchServiceUnitTest {
         // The failure mode being prevented is an empty id set degrading into "no filter",
         // which would search every channel and every private conversation in the workspace.
         var service = newService();
-        when(members.findChannelsForUser(org.mockito.ArgumentMatchers.any())).thenReturn(List.of());
+        when(members.findChannelIdsForUser(org.mockito.ArgumentMatchers.any())).thenReturn(List.of());
         when(conversationMembers.findConversationIdsForUser(org.mockito.ArgumentMatchers.any()))
                 .thenReturn(List.of());
         var user = new User("sub", "u", "u@e", "U");
@@ -113,11 +113,7 @@ class SearchServiceUnitTest {
         // assertion fails if either is dropped rather than passing on the union by accident.
         var service = newService();
         var user = new User("sub", "u", "u@e", "U");
-        // Channel is deliberately immutable (no id setter — see ChannelImmutabilityTest), so a
-        // stub stands in for one that has been persisted.
-        var joined = mock(Channel.class);
-        when(joined.getId()).thenReturn(7L);
-        when(members.findChannelsForUser(user)).thenReturn(List.of(joined));
+        when(members.findChannelIdsForUser(user)).thenReturn(List.of(7L));
         when(channelRepository.findIdsByType(ChannelType.PUBLIC)).thenReturn(List.of(8L, 9L));
         when(conversationMembers.findConversationIdsForUser(user)).thenReturn(List.of(11L, 12L));
         when(index.searchAccessiblePage(List.of(7L, 8L, 9L), List.of(11L, 12L), "hello",
@@ -142,7 +138,7 @@ class SearchServiceUnitTest {
         // and only PUBLIC; a private room the viewer is not in has no route into the query at all.
         var service = newService();
         var user = new User("sub", "u", "u@e", "U");
-        when(members.findChannelsForUser(user)).thenReturn(List.of());
+        when(members.findChannelIdsForUser(user)).thenReturn(List.of());
         when(channelRepository.findIdsByType(ChannelType.PUBLIC)).thenReturn(List.of(8L));
         when(conversationMembers.findConversationIdsForUser(user)).thenReturn(List.of());
         when(index.searchAccessiblePage(List.of(8L), List.of(), "hello", Set.of(), Set.of(), 0, 10))

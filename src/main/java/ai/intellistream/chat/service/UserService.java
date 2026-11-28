@@ -414,6 +414,19 @@ public class UserService {
                 .orElseThrow(() -> new IllegalArgumentException("Unknown user: " + username));
     }
 
+    /** Batch case-insensitive username lookup (1 SQL IN query instead of N lookups). */
+    @Transactional(readOnly = true)
+    public List<User> findAllByUsernamesIgnoreCase(java.util.Collection<String> usernames) {
+        if (usernames == null || usernames.isEmpty()) return List.of();
+        var lower = usernames.stream()
+                .filter(s -> s != null && !s.isBlank())
+                .map(s -> s.trim().toLowerCase(java.util.Locale.ROOT))
+                .distinct()
+                .toList();
+        if (lower.isEmpty()) return List.of();
+        return userRepository.findAllByUsernameLowerIn(lower);
+    }
+
     /**
      * Accounts not already in {@code channelId}, for the channel settings "Find user" browser —
      * a deliberate, bounded exception to the "no unscoped user directory" stance documented on
@@ -524,16 +537,32 @@ public class UserService {
      * {@link ai.intellistream.chat.service.PresenceTracker}'s in-memory activity stamp instead. Do
      * not reconnect the two.
      */
-    @Transactional
     public void touchActiveThrottled(User user) {
         if (user == null || user.getId() == null) return;
         var now = Instant.now();
-        var prev = lastBumpByUser.get(user.getId());
+        var userId = user.getId();
+        var prev = lastBumpByUser.get(userId);
         if (prev != null && Duration.between(prev, now).compareTo(ACTIVE_BUMP_INTERVAL) < 0) {
             return;
         }
-        lastBumpByUser.put(user.getId(), now);
-        userRepository.findById(user.getId()).ifPresent(managed -> managed.touchActive(now));
+        // Atomic check-and-update outside any transaction so the common throttled path never
+        // acquires a Hikari connection or starts a JPA transaction.
+        var shouldWrite = new boolean[1];
+        lastBumpByUser.compute(userId, (id, existing) -> {
+            if (existing != null && Duration.between(existing, now).compareTo(ACTIVE_BUMP_INTERVAL) < 0) {
+                return existing;
+            }
+            shouldWrite[0] = true;
+            return now;
+        });
+        if (!shouldWrite[0]) {
+            return;
+        }
+        if (lastBumpByUser.size() > 50_000) {
+            var cutoff = now.minus(ACTIVE_BUMP_INTERVAL);
+            lastBumpByUser.entrySet().removeIf(e -> e.getValue().isBefore(cutoff));
+        }
+        userRepository.touchActiveAt(userId, now);
     }
 
     @Transactional

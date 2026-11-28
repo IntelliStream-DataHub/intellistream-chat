@@ -207,6 +207,9 @@ public class StorageQuotaService {
 
     // ------------------------------------------------------------------ the disk itself
 
+    private final java.util.concurrent.ConcurrentHashMap<Path, java.nio.file.FileStore> fileStoreCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     /**
      * Refuse the upload if the attachments volume is nearly out of space, before anything is
      * written.
@@ -224,12 +227,32 @@ public class StorageQuotaService {
      */
     public void requireHeadroom(Path attachmentsDir) {
         if (minFreeBytes <= 0) return;
-        var usable = AttachmentBytes.usableSpaceBytes(attachmentsDir);
+        var usable = cachedUsableSpaceBytes(attachmentsDir);
         if (usable < 0 || usable >= minFreeBytes) return;
         log.error("Refusing uploads: only {} bytes free at {}, below the {}-byte floor "
                         + "(ichat.attachments.min-free-bytes). Free space or raise the dataset quota.",
                 usable, attachmentsDir, minFreeBytes);
         throw new StorageUnavailableException("The server is low on storage space. Please try again later.");
+    }
+
+    private long cachedUsableSpaceBytes(Path dir) {
+        if (dir == null) return -1L;
+        var normalized = dir.toAbsolutePath().normalize();
+        var store = fileStoreCache.get(normalized);
+        if (store != null) {
+            try {
+                return store.getUsableSpace();
+            } catch (java.io.IOException e) {
+                fileStoreCache.remove(normalized, store);
+            }
+        }
+        try {
+            var resolved = java.nio.file.Files.getFileStore(normalized);
+            fileStoreCache.put(normalized, resolved);
+            return resolved.getUsableSpace();
+        } catch (java.io.IOException e) {
+            return AttachmentBytes.usableSpaceBytes(dir);
+        }
     }
 
     // ------------------------------------------------------------------ admin read API
@@ -265,6 +288,26 @@ public class StorageQuotaService {
         return new Usage(user.getId(), user.getUsername(), user.getDisplayName(),
                 row.map(UserStorage::getBytesUsed).orElse(0L),
                 quota, quota == null ? defaultQuotaBytes : quota);
+    }
+
+    /** Batched counterpart of {@link #usageFor(User)} for the admin user table (1 query instead of N). */
+    @Transactional(readOnly = true)
+    public Map<Long, Usage> usageForAll(java.util.Collection<User> users) {
+        if (users == null || users.isEmpty()) return Map.of();
+        var ids = users.stream().map(User::getId).toList();
+        var rowsById = new java.util.HashMap<Long, UserStorage>();
+        for (var row : storage.findAllById(ids)) {
+            rowsById.put(row.getUserId(), row);
+        }
+        var out = new java.util.HashMap<Long, Usage>(users.size());
+        for (var u : users) {
+            var row = rowsById.get(u.getId());
+            Long quota = row == null ? null : row.getQuotaBytes();
+            long used = row == null ? 0L : row.getBytesUsed();
+            out.put(u.getId(), new Usage(u.getId(), u.getUsername(), u.getDisplayName(),
+                    used, quota, quota == null ? defaultQuotaBytes : quota));
+        }
+        return out;
     }
 
     /**

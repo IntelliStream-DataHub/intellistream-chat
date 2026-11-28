@@ -17,8 +17,11 @@
 package ai.intellistream.chat.repository;
 
 import ai.intellistream.chat.domain.LinkPreview;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
 import java.util.Collection;
@@ -40,4 +43,12 @@ public interface LinkPreviewRepository extends JpaRepository<LinkPreview, Long> 
 
     /** Rows nobody has posted since {@code before}, for retention. */
     List<LinkPreview> findAllByLastSeenAtBefore(Instant before);
+
+    /** Bounded page of stale previews for batched retention deletion. */
+    @Query("select p from LinkPreview p where p.lastSeenAt < :before order by p.lastSeenAt asc")
+    List<LinkPreview> findStaleBefore(@Param("before") Instant before, Pageable pageable);
+
+    @Modifying
+    @Query("delete from LinkPreview p where p.id in :ids")
+    int deleteByIdIn(@Param("ids") Collection<Long> ids);
 }

@@ -93,7 +93,7 @@ class ConversationDeleteCreditTest {
         // Same read for both: a second query could see a different set if an upload landed between
         // them, leaving a file either reaped uncredited or credited unreaped.
         var ordered = inOrder(attachments, conversations, quotas);
-        ordered.verify(attachments).forMessage(5L);
+        ordered.verify(attachments).forMessages(List.of(5L));
         ordered.verify(conversations).deleteMessage(5L, alice);
         ordered.verify(quotas).releaseAll(any());
     }
@@ -125,7 +125,7 @@ class ConversationDeleteCreditTest {
             rows.add(new ConversationAttachment(message, "f" + i + ".bin",
                     "application/octet-stream", sizes[i], "key-" + i));
         }
-        when(attachments.forMessage(5L)).thenReturn(rows);
+        when(attachments.forMessages(List.of(5L))).thenReturn(rows);
         when(conversations.deleteMessage(5L, alice)).thenReturn(message);
     }
 

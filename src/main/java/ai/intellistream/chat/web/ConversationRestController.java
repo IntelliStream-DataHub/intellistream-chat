@@ -111,8 +111,15 @@ public class ConversationRestController {
     @GetMapping
     public List<ConversationDto> list(Principal principal) {
         var me = currentUser.resolve(principal);
-        return conversations.listForUser(me).stream()
-                .map(c -> ConversationDto.of(c, otherParticipant(c, me)))
+        var convs = conversations.listForUser(me);
+        var directIds = convs.stream()
+                .filter(c -> c.getType() == ConversationType.DIRECT)
+                .map(ai.intellistream.chat.domain.Conversation::getId)
+                .toList();
+        var counterparts = conversations.counterpartUsersFor(directIds, me);
+        return convs.stream()
+                .map(c -> ConversationDto.of(c,
+                        c.getType() == ConversationType.DIRECT ? counterparts.get(c.getId()) : null))
                 .toList();
     }
 
@@ -152,16 +159,12 @@ public class ConversationRestController {
             throw new ai.intellistream.chat.security.PublicBadRequestException(
                     "A group can be seeded with at most 50 members at once.");
         }
-        var seed = new java.util.ArrayList<User>();
-        boolean anyUnknown = false;
-        for (var name : memberNames) {
-            try {
-                seed.add(userService.requireByUsername(name));
-            } catch (IllegalArgumentException ex) {
-                anyUnknown = true;
-            }
-        }
-        if (anyUnknown) {
+        var distinctLower = memberNames.stream()
+                .map(n -> n.toLowerCase(java.util.Locale.ROOT))
+                .distinct()
+                .toList();
+        var seed = userService.findAllByUsernamesIgnoreCase(distinctLower);
+        if (seed.size() != distinctLower.size()) {
             throw new ai.intellistream.chat.security.PublicBadRequestException(
                     "One or more of those members could not be found.");
         }
@@ -253,8 +256,11 @@ public class ConversationRestController {
         var parent = conversations.requireMessageById(messageId);
         conversations.requireMember(parent.getConversation(), me);
         var replies = conversations.threadReplies(messageId, me);
-        var parentDto = renderAll(List.of(parent), me).get(0);
-        return new ConversationThreadDto(parentDto, renderAll(replies, me));
+        var all = new java.util.ArrayList<ai.intellistream.chat.domain.ConversationMessage>(1 + replies.size());
+        all.add(parent);
+        all.addAll(replies);
+        var hydrated = renderAll(all, me, (long) replies.size());
+        return new ConversationThreadDto(hydrated.getFirst(), hydrated.subList(1, hydrated.size()));
     }
 
     /**
@@ -284,13 +290,22 @@ public class ConversationRestController {
     /** Hydrate a batch of conversation messages: markdown, attachments, reactions, reply counts. */
     private List<ConversationMessageDto> renderAll(
             List<ai.intellistream.chat.domain.ConversationMessage> rows, User viewer) {
+        return renderAll(rows, viewer, null);
+    }
+
+    private List<ConversationMessageDto> renderAll(
+            List<ai.intellistream.chat.domain.ConversationMessage> rows, User viewer, Long knownFirstReplyCount) {
         if (rows.isEmpty()) return List.of();
         var attachmentMap = attachments.findForMessages(rows);
         var reactionMap = reactions.groupingsFor(rows, viewer);
-        var replyCounts = conversations.threadReplyCounts(rows);
+        var replyCounts = knownFirstReplyCount != null
+                ? java.util.Map.of(rows.getFirst().getId(), knownFirstReplyCount)
+                : conversations.threadReplyCounts(rows);
+        var knownMentions = markdown.resolveMentionUsernames(
+                rows.stream().map(ai.intellistream.chat.domain.ConversationMessage::getBodyMarkdown).toList());
         return linkPreviews.decorateConversation(rows.stream()
                 .map(m -> ConversationMessageDto.from(m,
-                        markdown.renderInConversation(m.getBodyMarkdown()),
+                        markdown.renderInConversation(m.getBodyMarkdown(), knownMentions),
                         attachmentMap.getOrDefault(m.getId(), List.of()),
                         reactionMap.getOrDefault(m.getId(), List.of()),
                         replyCounts.getOrDefault(m.getId(), 0L),
@@ -346,10 +361,11 @@ public class ConversationRestController {
         // The thread goes with its parent, so the replies' attachments are gathered here too.
         // Missing them would leave their files on disk with no row naming them and their bytes
         // charged to an uploader forever — the rows are the only record of either.
-        var doomed = new java.util.ArrayList<>(attachments.forMessage(messageId));
-        for (var replyId : conversations.replyIdsOf(messageId)) {
-            doomed.addAll(attachments.forMessage(replyId));
-        }
+        var replyIds = conversations.replyIdsOf(messageId);
+        var allIds = new java.util.ArrayList<Long>(1 + replyIds.size());
+        allIds.add(messageId);
+        allIds.addAll(replyIds);
+        var doomed = attachments.forMessages(allIds);
         var keys = doomed.stream().map(ConversationAttachment::getStorageKey).toList();
         // Live rows only: one the uploader already deleted from the file manager was credited then.
         var credits = ConversationAttachmentService.creditsForLive(doomed);
@@ -507,6 +523,7 @@ public class ConversationRestController {
     public ResponseEntity<Resource> downloadAttachment(@PathVariable Long conversationId,
                                                        @PathVariable Long attachmentId,
                                                        @RequestParam(value = "disposition", required = false) String dispositionParam,
+                                                       org.springframework.web.context.request.WebRequest webRequest,
                                                        Principal principal) throws IOException {
         var me = currentUser.resolve(principal);
         if (!rateLimiter.tryAcquire(me.getUsername(), "dm-attachment-download", 200, java.time.Duration.ofMinutes(1))) {
@@ -522,8 +539,15 @@ public class ConversationRestController {
         if (!Files.isRegularFile(path)) {
             return ResponseEntity.notFound().build();
         }
+        var etag = "\"" + attachment.getStorageKey() + "\"";
+        if (webRequest != null && webRequest.checkNotModified(etag)) {
+            return ResponseEntity.status(304)
+                    .eTag(etag)
+                    .header(org.springframework.http.HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
+                    .build();
+        }
         return UploadParts.fileResponse(new FileSystemResource(path),
-                attachment.getFilename(), attachment.getContentType(), dispositionParam);
+                attachment.getFilename(), attachment.getContentType(), dispositionParam, etag);
     }
 
     /**

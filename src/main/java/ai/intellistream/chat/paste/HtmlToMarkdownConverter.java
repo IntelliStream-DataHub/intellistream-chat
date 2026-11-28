@@ -102,8 +102,11 @@ public class HtmlToMarkdownConverter {
                 || html.contains("supportLists");
     }
 
+    private static final java.util.regex.Pattern THREE_OR_MORE_NEWLINES =
+            java.util.regex.Pattern.compile("\n{3,}");
+
     private static String tidy(String markdown) {
-        var md = markdown.replaceAll("\n{3,}", "\n\n").strip();
+        var md = THREE_OR_MORE_NEWLINES.matcher(markdown).replaceAll("\n\n").strip();
         if (md.length() > MAX_MARKDOWN_CHARS) {
             // Cut at a line boundary so we never leave half a table row or list marker;
             // a single line longer than the cap falls back to a hard cut.

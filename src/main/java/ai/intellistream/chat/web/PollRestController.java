@@ -70,12 +70,9 @@ public class PollRestController {
     @GetMapping("/{pollId}")
     public PollDto get(@PathVariable Long pollId, Principal principal) {
         var me = currentUser.resolve(principal);
-        requireMembership(pollId, me);
-        // findByIdWithOptions join-fetches message + channel; plain findById returns a poll
-        // whose message is lazy, and with open-in-view off the .getMessage() below would
-        // throw LazyInitializationException once the Spring-Data tx closes.
-        return pollService.pollFor(
-                pollRepository.findByIdWithOptions(pollId).orElseThrow().getMessage(), me);
+        var poll = loadPoll(pollId);
+        channelService.requireMember(poll.getMessage().getChannel(), me);
+        return pollService.pollFor(poll.getMessage(), me);
     }
 
     @PostMapping("/{pollId}/vote")
@@ -87,10 +84,12 @@ public class PollRestController {
         if (!rateLimiter.tryAcquire(me.getUsername(), "poll-vote", 30, java.time.Duration.ofMinutes(1))) {
             throw new ai.intellistream.chat.security.RateLimitExceededException("vote rate exceeded");
         }
-        var hostChannelId = requireVoteAccess(pollId, me);
+        var poll = loadPoll(pollId);
+        var hostChannel = poll.getMessage().getChannel();
+        channelService.requireWriteAccess(hostChannel, me);
         var dto = pollService.castVote(pollId, body.optionId(), me);
-        broker.convertAndSend("/topic/channels/" + hostChannelId,
-                MessageEvent.pollVote(messageIdOf(pollId), hostChannelId, dto));
+        broker.convertAndSend("/topic/channels/" + hostChannel.getId(),
+                MessageEvent.pollVote(poll.getMessage().getId(), hostChannel.getId(), dto));
         return dto;
     }
 
@@ -100,44 +99,17 @@ public class PollRestController {
         if (!rateLimiter.tryAcquire(me.getUsername(), "poll-vote", 30, java.time.Duration.ofMinutes(1))) {
             throw new ai.intellistream.chat.security.RateLimitExceededException("vote rate exceeded");
         }
-        var hostChannelId = requireVoteAccess(pollId, me);
+        var poll = loadPoll(pollId);
+        var hostChannel = poll.getMessage().getChannel();
+        channelService.requireWriteAccess(hostChannel, me);
         var dto = pollService.removeVote(pollId, me);
-        broker.convertAndSend("/topic/channels/" + hostChannelId,
-                MessageEvent.pollVote(messageIdOf(pollId), hostChannelId, dto));
+        broker.convertAndSend("/topic/channels/" + hostChannel.getId(),
+                MessageEvent.pollVote(poll.getMessage().getId(), hostChannel.getId(), dto));
         return dto;
     }
 
-    /**
-     * Read access to the host channel (for {@code GET}): short-circuits for PUBLIC channels so
-     * anyone authenticated can view a poll; PRIVATE requires membership. The query join-fetches
-     * the host message + channel so the lazy proxies don't blow up after the repo call returns.
-     */
-    private Long requireMembership(Long pollId, ai.intellistream.chat.domain.User me) {
-        var channel = hostChannel(pollId);
-        channelService.requireMember(channel, me);
-        return channel.getId();
-    }
-
-    /**
-     * Write access to the host channel (for casting/withdrawing a vote — both persist rows).
-     * Unlike {@link #requireMembership}, this always requires actual membership, so a non-member
-     * cannot mutate poll tallies in a PUBLIC channel. Mirrors ReactionService.addReaction.
-     */
-    private Long requireVoteAccess(Long pollId, ai.intellistream.chat.domain.User me) {
-        var channel = hostChannel(pollId);
-        channelService.requireWriteAccess(channel, me);
-        return channel.getId();
-    }
-
-    private ai.intellistream.chat.domain.Channel hostChannel(Long pollId) {
-        var poll = pollRepository.findByIdWithOptions(pollId)
-                .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("Poll not found: " + pollId));
-        return poll.getMessage().getChannel();
-    }
-
-    private Long messageIdOf(Long pollId) {
+    private ai.intellistream.chat.domain.Poll loadPoll(Long pollId) {
         return pollRepository.findByIdWithOptions(pollId)
-                .map(p -> p.getMessage().getId())
-                .orElseThrow();
+                .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("Poll not found: " + pollId));
     }
 }

@@ -16,6 +16,18 @@
     <script th:each="src : ${@assetService.urls(bundle)}"
             type="text/javascript" th:src="${src}" defer></script>
 </th:block>
+<th:block th:fragment="moduleJs(bundle)">
+    <!--/* In prod, serves the single Closure-compiled minified bundle (hash-versioned, immutable).
+           In dev (ichat.assets.unbundled=true), serves the native ES-module entrypoints directly. */-->
+    <th:block th:if="${@assetService.isUnbundled()}">
+        <script th:each="src : ${@assetService.urls(bundle)}"
+                type="module" th:src="${src}" defer></script>
+    </th:block>
+    <th:block th:unless="${@assetService.isUnbundled()}">
+        <script th:each="src : ${@assetService.urls(bundle)}"
+                type="text/javascript" th:src="${src}" defer></script>
+    </th:block>
+</th:block>
 <th:block th:fragment="css(bundle)">
     <link th:each="src : ${@assetService.urls(bundle)}" rel="stylesheet" th:href="${src}"/>
 </th:block>
