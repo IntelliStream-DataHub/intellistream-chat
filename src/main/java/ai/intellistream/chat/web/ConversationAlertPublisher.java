@@ -24,6 +24,7 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.MentionService;
 import ai.intellistream.chat.service.NotificationPreferenceService;
+import ai.intellistream.chat.web.dto.ConversationDto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
@@ -176,6 +177,34 @@ public class ConversationAlertPublisher {
             }
         } catch (RuntimeException e) {
             log.warn("Could not publish conversation alerts for conversation {}",
+                    conversation.getId(), e);
+        }
+    }
+
+    /**
+     * Alert the owner of a self-direct conversation when an automated agent (e.g. via MCP) posts
+     * a message on their behalf. Interactive self-DMs use {@link #alert} which skips the author to
+     * avoid self-chime noise, whereas an agent notifying the API-key owner explicitly wants a live
+     * toast/badge/sound on their open tabs (same payload shape as {@code DirectNoticeService}).
+     */
+    public void alertSelf(Conversation conversation, ConversationMessage message) {
+        try {
+            User author = message.getAuthor();
+            String authorName = author.getDisplayName() != null && !author.getDisplayName().isBlank()
+                    ? author.getDisplayName()
+                    : author.getUsername();
+            broker.convertAndSendToUser(author.getUsername(), "/queue/conversation-alerts",
+                    Map.of(
+                            "conversationId", conversation.getId(),
+                            "type", ConversationType.DIRECT.name(),
+                            "title", ConversationDto.SELF_TITLE,
+                            "author", authorName,
+                            "authorUsername", author.getUsername(),
+                            "messageId", message.getId(),
+                            "mention", true,
+                            "preview", preview(message.getBodyMarkdown())));
+        } catch (RuntimeException e) {
+            log.warn("Could not publish self-DM alert for conversation {}",
                     conversation.getId(), e);
         }
     }

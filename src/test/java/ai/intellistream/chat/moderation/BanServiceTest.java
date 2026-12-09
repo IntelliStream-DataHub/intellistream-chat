@@ -210,4 +210,17 @@ class BanServiceTest {
         verifyNoInteractions(audit, keycloak);
         verify(users, never()).save(any());
     }
+
+    @Test
+    void suspendPermanentlyRevokesAllActiveApiKeysForTheTarget() {
+        var apiKeys = mock(ai.intellistream.chat.repository.ApiKeyRepository.class);
+        var beanFactory = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        beanFactory.addBean("apiKeys", apiKeys);
+        var wired = new BanService(users, audit, registry, evictor, keycloak,
+                beanFactory.getBeanProvider(ai.intellistream.chat.repository.ApiKeyRepository.class));
+
+        wired.suspend(admin, target, "compromised token");
+
+        verify(apiKeys).revokeAllForUser(eq(2L), any(java.time.Instant.class));
+    }
 }

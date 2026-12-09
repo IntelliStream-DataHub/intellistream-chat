@@ -304,6 +304,16 @@ ichat:
     read-timeout-ms: ${ICHAT_MAIL_READ_TIMEOUT_MS:10000}
     write-timeout-ms: ${ICHAT_MAIL_WRITE_TIMEOUT_MS:10000}
 
+  # Personal API keys (created by users on /profile with 1, 7, or 30 day lifetimes) and the
+  # Streamable HTTP Model Context Protocol server at POST /mcp so AI agents and scripts can
+  # read context and notify users via channels or direct messages.
+  api-keys:
+    enabled: ${ICHAT_API_KEYS_ENABLED:true}
+    max-active-per-user: ${ICHAT_API_KEYS_MAX_ACTIVE_PER_USER:10}
+
+  mcp:
+    enabled: ${ICHAT_MCP_ENABLED:true}
+
   # Optional Vault / OpenBao secret backend. Off by default — the env-var → application.yml
   # default chain handles credentials. When enabled=true, VaultEnvironmentPostProcessor reads
   # the KV-v2 record at ${path} (<mount>/<key>, or a bare key under secret/) and overrides

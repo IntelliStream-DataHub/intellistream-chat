@@ -752,4 +752,223 @@
       });
     }
   }
+
+  // ---------- Personal API keys & MCP ----------
+  const apiKeyForm = document.getElementById('api-key-create-form');
+  const apiKeyList = document.getElementById('api-key-list');
+  const apiKeyEmpty = document.getElementById('api-key-empty');
+  const apiKeyFeedback = document.getElementById('api-key-feedback');
+  const apiKeyCreatedBox = document.getElementById('api-key-created-box');
+  const apiKeyCreatedToken = document.getElementById('api-key-created-token');
+  const apiKeyCopyTokenBtn = document.getElementById('api-key-copy-token');
+  const apiKeyMcpBlock = document.getElementById('api-key-mcp-block');
+  const apiKeyMcpSnippet = document.getElementById('api-key-mcp-snippet');
+  const apiKeyCopyMcpBtn = document.getElementById('api-key-copy-mcp');
+
+  let apiKeyFeedbackTimer = null;
+  const setApiKeyFeedback = (msg, isError) => {
+    if (!apiKeyFeedback) return;
+    clearTimeout(apiKeyFeedbackTimer);
+    apiKeyFeedback.textContent = msg;
+    apiKeyFeedback.className = 'profile-help' + (isError ? ' error' : '');
+    apiKeyFeedback.hidden = !msg;
+    if (msg && !isError) {
+      apiKeyFeedbackTimer = setTimeout(() => { apiKeyFeedback.hidden = true; }, 3000);
+    }
+  };
+
+  const copyTimers = new WeakMap();
+  const copyText = async (text, btn, label) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (!btn.dataset.copyLabel) btn.dataset.copyLabel = btn.textContent;
+      clearTimeout(copyTimers.get(btn));
+      btn.textContent = 'Copied!';
+      copyTimers.set(btn, setTimeout(() => { btn.textContent = btn.dataset.copyLabel; }, 1800));
+    } catch (_) {
+      window.prompt('Copy ' + label + ':', text);
+    }
+  };
+
+  const formatApiKeyIso = (iso) => {
+    if (!iso) return '';
+    if (window.ChatTime && typeof window.ChatTime.formatDateTime === 'function') {
+      const formatted = window.ChatTime.formatDateTime(iso);
+      if (formatted) return formatted;
+    }
+    try {
+      return new Date(iso).toLocaleString();
+    } catch (_) {
+      return iso;
+    }
+  };
+
+  const makeTimeEl = (iso) => {
+    const t = document.createElement('time');
+    t.setAttribute('datetime', iso);
+    t.dataset.timeFormat = 'datetime';
+    t.textContent = formatApiKeyIso(iso);
+    return t;
+  };
+
+  const buildApiKeyRow = (k) => {
+    const li = document.createElement('li');
+    li.className = 'api-key-row';
+    li.dataset.keyId = String(k.id);
+
+    const main = document.createElement('div');
+    main.className = 'api-key-row-main';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'api-key-row-name';
+    nameSpan.textContent = k.name;
+    const prefixCode = document.createElement('code');
+    prefixCode.className = 'api-key-row-prefix';
+    prefixCode.textContent = (k.keyPrefix || '') + '…';
+    const badge = document.createElement('span');
+    badge.className = 'api-key-status is-' + String(k.status || 'ACTIVE').toLowerCase();
+    badge.textContent = k.status || 'ACTIVE';
+    main.append(nameSpan, prefixCode, badge);
+
+    const meta = document.createElement('div');
+    meta.className = 'api-key-row-meta';
+    const createdSpan = document.createElement('span');
+    createdSpan.append('Created ', makeTimeEl(k.createdAt));
+    const expiresSpan = document.createElement('span');
+    expiresSpan.append('Expires ', makeTimeEl(k.expiresAt));
+    const usedSpan = document.createElement('span');
+    if (k.lastUsedAt) {
+      usedSpan.append('Last used ', makeTimeEl(k.lastUsedAt));
+    } else {
+      usedSpan.textContent = 'Never used';
+    }
+    meta.append(createdSpan, expiresSpan, usedSpan);
+
+    li.append(main, meta);
+    if (k.status === 'ACTIVE') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'api-key-revoke-btn';
+      btn.dataset.keyId = String(k.id);
+      btn.textContent = 'Revoke';
+      li.append(btn);
+    }
+    if (window.ChatTime && typeof window.ChatTime.rewriteAll === 'function') {
+      window.ChatTime.rewriteAll(li);
+    }
+    return li;
+  };
+
+  let createdKeyId = null;
+
+  if (apiKeyForm) {
+    const nameInput = document.getElementById('api-key-name');
+    const expirySelect = document.getElementById('api-key-expiry-days');
+    const createBtn = document.getElementById('api-key-create-btn');
+    const mcpEnabled = apiKeyForm.dataset.mcpEnabled === 'true';
+
+    apiKeyForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = (nameInput?.value || '').trim();
+      const expiryDays = Number(expirySelect?.value || 7);
+      if (!name) {
+        setApiKeyFeedback('Please enter a name for the API key.', true);
+        return;
+      }
+      if (createBtn) createBtn.disabled = true;
+      setApiKeyFeedback('Creating API key…', false);
+      try {
+        const res = await fetch('/api/profile/api-keys', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: csrfHeaders(),
+          body: JSON.stringify({ name, expiryDays }),
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(payload.message || payload.error || 'Could not create API key.');
+        }
+        if (nameInput) nameInput.value = '';
+        createdKeyId = payload.key ? String(payload.key.id) : null;
+        if (apiKeyCreatedToken) apiKeyCreatedToken.textContent = payload.token || '';
+        if (apiKeyMcpBlock && apiKeyMcpSnippet && mcpEnabled && payload.token) {
+          const mcpConfig = {
+            mcpServers: {
+              'intellistream-chat': {
+                url: window.location.origin + '/mcp',
+                headers: {
+                  Authorization: 'Bearer ' + payload.token,
+                },
+              },
+            },
+          };
+          apiKeyMcpSnippet.textContent = JSON.stringify(mcpConfig, null, 2);
+          apiKeyMcpBlock.hidden = false;
+        } else if (apiKeyMcpBlock) {
+          apiKeyMcpBlock.hidden = true;
+        }
+        if (apiKeyCreatedBox) apiKeyCreatedBox.hidden = false;
+        if (apiKeyList && payload.key) {
+          apiKeyList.prepend(buildApiKeyRow(payload.key));
+          apiKeyList.hidden = false;
+        }
+        if (apiKeyEmpty) apiKeyEmpty.hidden = true;
+        setApiKeyFeedback('API key created.', false);
+      } catch (err) {
+        setApiKeyFeedback(err.message || 'Could not create API key.', true);
+      } finally {
+        if (createBtn) createBtn.disabled = false;
+      }
+    });
+  }
+
+  apiKeyCopyTokenBtn?.addEventListener('click', () => {
+    const token = apiKeyCreatedToken?.textContent || '';
+    if (token) copyText(token, apiKeyCopyTokenBtn, 'API key');
+  });
+
+  apiKeyCopyMcpBtn?.addEventListener('click', () => {
+    const snippet = apiKeyMcpSnippet?.textContent || '';
+    if (snippet) copyText(snippet, apiKeyCopyMcpBtn, 'MCP config');
+  });
+
+  apiKeyList?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('.api-key-revoke-btn');
+    if (!btn) return;
+    const id = btn.dataset.keyId;
+    if (!id) return;
+    if (!window.confirm('Revoke this API key? Agents using it will immediately lose access.')) {
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const res = await fetch('/api/profile/api-keys/' + encodeURIComponent(id), {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: csrfHeaders(),
+      });
+      if (!res.ok && res.status !== 204) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.message || err.error || 'Could not revoke API key.');
+      }
+      const row = btn.closest('.api-key-row');
+      if (row) {
+        const badge = row.querySelector('.api-key-status');
+        if (badge) {
+          badge.className = 'api-key-status is-revoked';
+          badge.textContent = 'REVOKED';
+        }
+      }
+      if (createdKeyId && createdKeyId === String(id)) {
+        createdKeyId = null;
+        if (apiKeyCreatedToken) apiKeyCreatedToken.textContent = '';
+        if (apiKeyMcpSnippet) apiKeyMcpSnippet.textContent = '';
+        if (apiKeyCreatedBox) apiKeyCreatedBox.hidden = true;
+      }
+      btn.remove();
+      setApiKeyFeedback('API key revoked.', false);
+    } catch (err) {
+      btn.disabled = false;
+      setApiKeyFeedback(err.message || 'Could not revoke API key.', true);
+    }
+  });
 })();

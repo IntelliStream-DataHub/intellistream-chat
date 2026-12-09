@@ -99,9 +99,36 @@ class ChannelCreationPolicyTest {
 
     @Test
     void adminsOnlyStillAllowsAnAdmin() {
-        var channel = service(ChannelCreationPolicy.ADMINS_ONLY)
-                .create("Incidents", null, ChannelType.PRIVATE, admin("root"));
-        assertThat(channel.getSlug()).isEqualTo("incidents");
+        var prev = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        try {
+            var ctx = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+            ctx.setAuthentication(new org.springframework.security.authentication.TestingAuthenticationToken(
+                    "root", "n/a", "ROLE_ADMIN"));
+            org.springframework.security.core.context.SecurityContextHolder.setContext(ctx);
+
+            var channel = service(ChannelCreationPolicy.ADMINS_ONLY)
+                    .create("Incidents", null, ChannelType.PRIVATE, admin("root"));
+            assertThat(channel.getSlug()).isEqualTo("incidents");
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.setContext(prev);
+        }
+    }
+
+    @Test
+    void adminsOnlyRefusesAnAdminsApiKeyWithoutLiveRoleAdmin() {
+        var prev = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        try {
+            var ctx = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+            ctx.setAuthentication(new ai.intellistream.chat.security.ApiKeyAuthenticationToken(
+                    1L, "sub-root", "root", 42L));
+            org.springframework.security.core.context.SecurityContextHolder.setContext(ctx);
+
+            var svc = service(ChannelCreationPolicy.ADMINS_ONLY);
+            assertThatThrownBy(() -> svc.create("Incidents", null, ChannelType.PRIVATE, admin("root")))
+                    .isInstanceOf(AccessDeniedException.class);
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.setContext(prev);
+        }
     }
 
     @Test

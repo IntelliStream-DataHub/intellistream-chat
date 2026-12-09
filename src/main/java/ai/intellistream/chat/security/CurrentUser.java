@@ -125,7 +125,10 @@ public class CurrentUser {
         }
         var principal = auth.getPrincipal();
         User user;
-        if (auth instanceof ai.intellistream.chat.config.DomainHandleHandshakeHandler.StompPrincipal sp) {
+        if (auth instanceof ApiKeyAuthenticationToken apiKeyAuth) {
+            user = users.findById(apiKeyAuth.userId())
+                    .orElseThrow(() -> new AccessDeniedException("Unknown user"));
+        } else if (auth instanceof ai.intellistream.chat.config.DomainHandleHandshakeHandler.StompPrincipal sp) {
             user = sp.subject() != null
                     ? users.findBySubject(sp.subject())
                             .orElseThrow(() -> new AccessDeniedException("Unknown user"))
@@ -222,6 +225,9 @@ public class CurrentUser {
      */
     public static String subjectOf(Authentication auth) {
         if (auth == null) return null;
+        if (auth instanceof ApiKeyAuthenticationToken apiKeyAuth) {
+            return apiKeyAuth.subject();
+        }
         if (auth instanceof ai.intellistream.chat.config.DomainHandleHandshakeHandler.StompPrincipal sp) {
             return sp.subject();
         }
@@ -255,6 +261,12 @@ public class CurrentUser {
     public long uploadCapBytes(Principal principal) {
         if (!(principal instanceof Authentication auth) || auth.getPrincipal() == null) {
             return AttachmentBytes.UNLIMITED;
+        }
+        // Personal API keys carry neither ROLE_ADMIN nor a Keycloak chat_max_upload_bytes claim.
+        // Returning a finite cap (50 MiB) keeps programmatic uploads bounded per file AND ensures
+        // StorageQuotaService enforces the account's total storage quota (UNLIMITED bypasses it).
+        if (auth instanceof ApiKeyAuthenticationToken) {
+            return AttachmentBytes.DEFAULT_MAX_BYTES;
         }
         if (hasAdminAuthority(auth.getAuthorities())) {
             return AttachmentBytes.UNLIMITED;

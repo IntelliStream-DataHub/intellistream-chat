@@ -22,9 +22,13 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.i18n.TimeFormats;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.service.ApiKeyService;
 import ai.intellistream.chat.service.NotificationPreferenceService;
 import ai.intellistream.chat.service.UserService;
+import ai.intellistream.chat.web.dto.ApiKeyDto;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
@@ -47,25 +51,31 @@ public class ProfileController {
     /** Resolves the viewer's zone, locale and clock conventions — see {@link TimeFormats}. */
     private final TimeFormats timeFormats;
     private final NotificationPreferenceService notificationPreferences;
+    private final ApiKeyService apiKeyService;
+    private final boolean mcpEnabled;
 
     @Autowired
     public ProfileController(CurrentUser currentUser,
                              UserService userService,
                              UserRepository users,
                              TimeFormats timeFormats,
-                             NotificationPreferenceService notificationPreferences) {
+                             NotificationPreferenceService notificationPreferences,
+                             ObjectProvider<ApiKeyService> apiKeyServiceProvider,
+                             @Value("${ichat.mcp.enabled:true}") boolean mcpEnabled) {
         this.currentUser = currentUser;
         this.userService = userService;
         this.users = users;
         this.timeFormats = timeFormats;
         this.notificationPreferences = notificationPreferences;
+        this.apiKeyService = apiKeyServiceProvider == null ? null : apiKeyServiceProvider.getIfAvailable();
+        this.mcpEnabled = mcpEnabled;
     }
 
     public ProfileController(CurrentUser currentUser,
                              UserService userService,
                              UserRepository users,
                              TimeFormats timeFormats) {
-        this(currentUser, userService, users, timeFormats, null);
+        this(currentUser, userService, users, timeFormats, null, null, true);
     }
 
     @GetMapping("/profile")
@@ -93,6 +103,14 @@ public class ProfileController {
         model.addAttribute("sampleNow", Instant.now());
         if (notificationPreferences != null) {
             model.addAttribute("emailNotifyDefault", notificationPreferences.accountEmailDefault(me));
+        }
+        if (apiKeyService != null) {
+            var now = Instant.now();
+            model.addAttribute("apiKeysEnabled", apiKeyService.isEnabled());
+            model.addAttribute("mcpEnabled", mcpEnabled);
+            model.addAttribute("apiKeys", apiKeyService.listForUser(me).stream()
+                    .map(k -> ApiKeyDto.from(k, now))
+                    .toList());
         }
         return "profile";
     }

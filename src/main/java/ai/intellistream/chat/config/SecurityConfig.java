@@ -17,7 +17,9 @@
 package ai.intellistream.chat.config;
 
 import ai.intellistream.chat.moderation.SuspensionEnforcementFilter;
+import ai.intellistream.chat.security.ApiKeyAuthenticationFilter;
 import ai.intellistream.chat.security.KeycloakRolesConverter;
+import ai.intellistream.chat.service.ApiKeyService;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -40,6 +42,7 @@ import org.springframework.security.oauth2.client.registration.ClientRegistratio
 import org.springframework.security.oauth2.core.oidc.user.OidcUserAuthority;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.intercept.AuthorizationFilter;
+import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
 import org.springframework.security.web.authentication.AuthenticationSuccessHandler;
 import org.springframework.security.web.authentication.SimpleUrlAuthenticationSuccessHandler;
 import org.springframework.security.web.authentication.logout.LogoutSuccessHandler;
@@ -115,12 +118,70 @@ public class SecurityConfig {
      */
 
     /**
-     * API + WebSocket handshake for programmatic clients carrying a bearer JWT issued by Keycloak.
-     * Browser sessions (no {@code Authorization} header) fall through to {@link #webFilterChain}
-     * and authenticate via the OIDC session cookie — {@code CurrentUser.resolve} accepts both.
+     * Personal API key authentication for {@code /api/**} and {@code /mcp} (and unauthenticated
+     * {@code /mcp} requests so they receive a 401 JSON error rather than an HTML OIDC redirect).
+     *
+     * <p>API keys carry {@code ROLE_API_KEY} (never {@code ROLE_ADMIN}), are explicitly refused on
+     * {@code /api/profile/api-keys/**} (so a leaked key cannot mint or revoke keys) and on
+     * {@code /ws/**}, and pass through {@link SuspensionEnforcementFilter}.
      */
     @Bean
     @Order(1)
+    public SecurityFilterChain apiKeyFilterChain(
+            HttpSecurity http,
+            org.springframework.beans.factory.ObjectProvider<ApiKeyAuthenticationFilter> apiKeyFilterProvider,
+            SuspensionEnforcementFilter suspensionFilter) throws Exception {
+        var apiKeyFilter = apiKeyFilterProvider.getIfAvailable();
+        http
+                .securityMatcher(SecurityConfig::isApiKeyOrUnauthMcp)
+                .csrf(csrf -> csrf.disable())
+                .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .headers(h -> h
+                        .contentTypeOptions(Customizer.withDefaults())
+                        .frameOptions(f -> f.deny())
+                        .referrerPolicy(rp -> rp.policy(ReferrerPolicyHeaderWriter.ReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN)))
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers("/ws", "/ws/**").denyAll()
+                        .requestMatchers("/admin", "/admin/**").denyAll()
+                        .requestMatchers("/api/profile/api-keys", "/api/profile/api-keys/**").denyAll()
+                        .anyRequest().authenticated())
+                .exceptionHandling(eh -> eh
+                        .authenticationEntryPoint((req, res, ex) -> {
+                            res.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+                            res.setCharacterEncoding(java.nio.charset.StandardCharsets.UTF_8.name());
+                            res.setContentType(org.springframework.http.MediaType.APPLICATION_JSON_VALUE);
+                            res.setHeader("WWW-Authenticate", "Bearer realm=\"intellistream-chat\"");
+                            res.setHeader("Cache-Control", "no-store");
+                            res.getWriter().write(
+                                    "{\"code\":\"unauthorized\",\"message\":\"Authentication required. Provide Authorization: Bearer ichat_...\",\"error\":\"Authentication required\"}");
+                        })
+                        .accessDeniedHandler((req, res, ex) -> {
+                            res.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                            res.setCharacterEncoding(java.nio.charset.StandardCharsets.UTF_8.name());
+                            res.setContentType(org.springframework.http.MediaType.APPLICATION_JSON_VALUE);
+                            res.setHeader("Cache-Control", "no-store");
+                            res.getWriter().write(
+                                    "{\"code\":\"forbidden\",\"message\":\"API keys are not permitted on this endpoint.\",\"error\":\"API keys are not permitted on this endpoint.\"}");
+                        }));
+        if (apiKeyFilter != null) {
+            // Register BEFORE AnonymousAuthenticationFilter (which runs BEFORE
+            // ExceptionTranslationFilter), so an AccessDeniedException from AuthorizationFilter
+            // sees an authenticated ApiKeyAuthenticationToken and triggers accessDeniedHandler (403)
+            // rather than authenticationEntryPoint (401).
+            http.addFilterBefore(apiKeyFilter, AnonymousAuthenticationFilter.class);
+        }
+        http.addFilterAfter(suspensionFilter, AuthorizationFilter.class);
+        return http.build();
+    }
+
+    /**
+     * API + MCP + WebSocket handshake for programmatic clients carrying a bearer JWT issued by Keycloak.
+     * Personal API keys ({@code ichat_...}) are handled by {@link #apiKeyFilterChain} first.
+     * Browser sessions (no {@code Authorization} header) fall through to {@link #webFilterChain}
+     * and authenticate via the OIDC session cookie — {@code CurrentUser.resolve} accepts all three.
+     */
+    @Bean
+    @Order(2)
     public SecurityFilterChain apiFilterChain(HttpSecurity http,
                                               SuspensionEnforcementFilter suspensionFilter) throws Exception {
         http
@@ -134,8 +195,8 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
                 .oauth2ResourceServer(rs -> rs.jwt(jwt -> jwt.jwtAuthenticationConverter(new KeycloakRolesConverter())))
                 // After AuthorizationFilter, i.e. last: the authentication is resolved by then, and
-                // nothing reaches a handler without passing it. Both chains get it — a suspended
-                // account must be refused whether it arrives with a bearer token or a session
+                // nothing reaches a handler without passing it. All chains get it — a suspended
+                // account must be refused whether it arrives with an API key, bearer JWT, or a session
                 // cookie, and the /ws handshake lands here too, so a client that reconnects after
                 // being hung up on is turned away at the handshake rather than at CONNECT.
                 .addFilterAfter(suspensionFilter, AuthorizationFilter.class);
@@ -146,7 +207,7 @@ public class SecurityConfig {
      * Browser pages: redirect to Keycloak login.
      */
     @Bean
-    @Order(2)
+    @Order(3)
     public SecurityFilterChain webFilterChain(
             HttpSecurity http,
             ClientRegistrationRepository clientRegistrationRepository,
@@ -434,6 +495,16 @@ public class SecurityConfig {
         return registration;
     }
 
+    /** Same guard for {@link ApiKeyAuthenticationFilter}: run only inside {@link #apiKeyFilterChain}. */
+    @Bean
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnBean(ApiKeyAuthenticationFilter.class)
+    public FilterRegistrationBean<ApiKeyAuthenticationFilter> apiKeyFilterServletRegistration(
+            ApiKeyAuthenticationFilter filter) {
+        var registration = new FilterRegistrationBean<>(filter);
+        registration.setEnabled(false);
+        return registration;
+    }
+
     /**
      * Apply {@code SameSite=Strict} to the JSESSIONID cookie. Spring Security's CSRF cookie
      * is configured separately in {@link #webFilterChain}; this supplier covers the session
@@ -490,7 +561,22 @@ public class SecurityConfig {
         return path;
     }
 
-    private static boolean isBearerApiOrWs(HttpServletRequest request) {
+    public static boolean isApiKeyOrUnauthMcp(HttpServletRequest request) {
+        var path = pathWithinApplication(request);
+        boolean isApi = path.startsWith("/api/") || path.equals("/api");
+        boolean isMcp = path.equals("/mcp") || path.startsWith("/mcp/");
+        boolean isWs = path.equals("/ws") || path.startsWith("/ws/");
+        boolean isAdmin = path.equals("/admin") || path.startsWith("/admin/");
+        var bearer = ApiKeyAuthenticationFilter.extractBearer(request);
+        if (bearer != null && bearer.startsWith(ApiKeyService.TOKEN_PREFIX)) {
+            return isApi || isMcp || isWs || isAdmin;
+        }
+        // Unauthenticated /mcp requests (or non-Bearer / blank Bearer headers on /mcp) land here so
+        // MCP clients receive a clean 401 JSON + WWW-Authenticate header instead of a 302 login page.
+        return isMcp && (bearer == null || bearer.isEmpty());
+    }
+
+    public static boolean isBearerApiOrWs(HttpServletRequest request) {
         var path = pathWithinApplication(request);
         // "/ws" exactly, not just "/ws/": the STOMP endpoint is registered at "/ws" with no
         // trailing slash, so a startsWith("/ws/") test never matched the handshake itself. A
@@ -498,10 +584,16 @@ public class SecurityConfig {
         // with a 302 to the login page, which looks like a broken token rather than a routing
         // bug. Browsers never hit it because they authenticate with the session cookie.
         boolean isApi = path.startsWith("/api/") || path.equals("/api");
+        boolean isMcp = path.equals("/mcp") || path.startsWith("/mcp/");
         boolean isWs = path.equals("/ws") || path.startsWith("/ws/");
-        if (!(isApi || isWs)) return false;
-        var auth = request.getHeader("Authorization");
-        return auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7);
+        if (!(isApi || isMcp || isWs)) return false;
+        var bearer = ApiKeyAuthenticationFilter.extractBearer(request);
+        if (bearer == null || bearer.startsWith(ApiKeyService.TOKEN_PREFIX)) {
+            return false;
+        }
+        // Blank "Authorization: Bearer " on /mcp is handled by apiKeyFilterChain (401 JSON);
+        // on /api/** and /ws it stays on the JWT resource-server chain (401) rather than 302.
+        return !isMcp || !bearer.isEmpty();
     }
 
     /**

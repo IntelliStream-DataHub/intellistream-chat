@@ -49,7 +49,18 @@ public class RateLimiter {
         }
 
         boolean tryAcquire(long now, int limit, long winNanos) {
+            return check(now, limit, winNanos, true);
+        }
+
+        boolean isOverLimit(long now, int limit, long winNanos) {
+            return !check(now, limit, winNanos, false);
+        }
+
+        private boolean check(long now, int limit, long winNanos, boolean consume) {
             if (winNanos != this.windowNanos) {
+                if (!consume) {
+                    return true;
+                }
                 this.windowNanos = winNanos;
                 this.windowStart = now;
                 this.prevCount = 0;
@@ -57,25 +68,39 @@ public class RateLimiter {
             }
             long elapsed = now - windowStart;
             if (elapsed >= winNanos * 2) {
+                if (!consume) {
+                    return true;
+                }
                 windowStart = now;
                 prevCount = 0;
                 currCount = 0;
                 elapsed = 0;
             } else if (elapsed >= winNanos) {
                 long steps = elapsed / winNanos;
-                windowStart += steps * winNanos;
-                prevCount = steps == 1 ? currCount : 0;
-                currCount = 0;
-                elapsed = now - windowStart;
+                if (consume) {
+                    windowStart += steps * winNanos;
+                    prevCount = steps == 1 ? currCount : 0;
+                    currCount = 0;
+                    elapsed = now - windowStart;
+                } else {
+                    int projectedPrev = steps == 1 ? currCount : 0;
+                    long projectedElapsed = elapsed - steps * winNanos;
+                    double weight = (double) (winNanos - projectedElapsed) / (double) winNanos;
+                    return projectedPrev * weight < limit;
+                }
             }
             // Weighted sliding-window estimate: currCount + prevCount * remaining fraction of prior window.
             double weight = (double) (winNanos - elapsed) / (double) winNanos;
             double effective = currCount + prevCount * weight;
-            lastSeenNanos = now;
+            if (consume) {
+                lastSeenNanos = now;
+            }
             if (effective >= limit) {
                 return false;
             }
-            currCount++;
+            if (consume) {
+                currCount++;
+            }
             return true;
         }
 
@@ -107,6 +132,27 @@ public class RateLimiter {
             return bucket;
         });
         return allowed[0];
+    }
+
+    /**
+     * Read-only check for whether {@code (key, action)} has already exhausted its budget without
+     * consuming a token or allocating a bucket. Useful for blocking repeated invalid-credential
+     * floods before hitting the database while leaving valid requests unmetered by the failure bucket.
+     */
+    public boolean isOverLimit(String key, String action, int limit, Duration window) {
+        if (!enabled) return false;
+        var bucketKey = key + "|" + action;
+        if (!windows.containsKey(bucketKey)) {
+            return false;
+        }
+        var now = System.nanoTime();
+        var winNanos = Math.max(1L, window.toNanos());
+        var over = new boolean[1];
+        windows.computeIfPresent(bucketKey, (k, bucket) -> {
+            over[0] = bucket.isOverLimit(now, limit, winNanos);
+            return bucket;
+        });
+        return over[0];
     }
 
     /** Drop buckets idle for at least two full windows of their own duration. */

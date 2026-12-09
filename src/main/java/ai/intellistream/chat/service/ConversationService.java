@@ -360,7 +360,7 @@ public class ConversationService {
         var message = requireMessageById(messageId);
         requireMember(message.getConversation(), actor);
         boolean isAuthor = message.getAuthor().getId().equals(actor.getId());
-        if (!isAuthor && !actor.isAdmin()) {
+        if (!isAuthor && !isWorkspaceAdmin()) {
             throw new AccessDeniedException("You can only delete your own messages.");
         }
         // Replies go with the parent. The FK cascades the rows; the index does not cascade, so the
@@ -376,6 +376,21 @@ public class ConversationService {
         var doomedSnapshot = List.copyOf(doomed);
         afterCommit(() -> messageIndex.deleteAllConversationMessages(doomedSnapshot));
         return message;
+    }
+
+    /**
+     * Checks live Spring Security {@code ROLE_ADMIN} authority rather than the login-time cached
+     * {@code User.isAdmin()} column so personal API keys (which never carry {@code ROLE_ADMIN})
+     * and demoted sessions cannot inherit admin moderation powers.
+     */
+    private static boolean isWorkspaceAdmin() {
+        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext()
+                .getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) {
+            return false;
+        }
+        return auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
     }
 
     private void indexAfterCommit(Long messageId, Long conversationId, String author, String body,

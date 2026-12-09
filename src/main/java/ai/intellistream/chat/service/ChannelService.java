@@ -120,7 +120,7 @@ public class ChannelService {
      * about something they were never permitted to do.
      */
     private void requireMayCreateChannel(User creator) {
-        if (appSettings.channelCreationPolicy() == ChannelCreationPolicy.ADMINS_ONLY && !creator.isAdmin()) {
+        if (appSettings.channelCreationPolicy() == ChannelCreationPolicy.ADMINS_ONLY && !isWorkspaceAdmin()) {
             throw new AccessDeniedException(
                     "Only workspace administrators may create channels in this workspace.");
         }
