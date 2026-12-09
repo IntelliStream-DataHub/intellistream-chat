@@ -20,7 +20,10 @@ import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.NotificationPreferenceService;
+import ai.intellistream.chat.web.dto.EmailNotifyDto;
 import ai.intellistream.chat.web.dto.NotifyLevelDto;
+import ai.intellistream.chat.web.dto.SetAccountEmailNotifyRequest;
+import ai.intellistream.chat.web.dto.SetChannelEmailNotifyRequest;
 import ai.intellistream.chat.web.dto.SetNotifyLevelRequest;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -148,5 +151,34 @@ public class NotificationPreferenceRestController {
                                               Principal principal) {
         var me = currentUser.resolve(principal);
         return NotifyLevelDto.of(preferences.setAccountDmDefault(me, body.level()));
+    }
+
+    @GetMapping("/api/channels/{id}/email-notify")
+    public EmailNotifyDto channelEmailNotify(@PathVariable Long id, Principal principal) {
+        var me = currentUser.resolve(principal);
+        var channel = channelService.requireById(id);
+        return preferences.emailFor(channel, me);
+    }
+
+    @PutMapping("/api/channels/{id}/email-notify")
+    public EmailNotifyDto setChannelEmailNotify(@PathVariable Long id,
+                                                @RequestBody @Valid SetChannelEmailNotifyRequest body,
+                                                Principal principal) {
+        var me = currentUser.resolve(principal);
+        var channel = channelService.requireById(id);
+        return preferences.setEmailFor(channel, me, body.enabled(), body.delayMinutes(), body.repeatMinutes());
+    }
+
+    @GetMapping("/api/profile/email-notify-default")
+    public EmailNotifyDto accountEmailDefault(Principal principal) {
+        var me = currentUser.resolve(principal);
+        return preferences.accountEmailDefault(me);
+    }
+
+    @PutMapping("/api/profile/email-notify-default")
+    public EmailNotifyDto setAccountEmailDefault(@RequestBody @Valid SetAccountEmailNotifyRequest body,
+                                                 Principal principal) {
+        var me = currentUser.resolve(principal);
+        return preferences.setAccountEmailDefault(me, body.enabled(), body.delayMinutes(), body.repeatMinutes());
     }
 }

@@ -1,0 +1,208 @@
+/*
+ * Copyright 2026 IntelliStream AS
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.intellistream.chat.mail;
+
+import org.springframework.web.util.HtmlUtils;
+
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.regex.Pattern;
+
+/**
+ * Renders the subject, plain-text body, and HTML body for unread channel notification emails.
+ *
+ * <p>All header-bound text (subject, workspace title, channel name) strips CR/LF and control
+ * characters to prevent SMTP header injection, and all user-supplied content in the HTML part is
+ * strictly escaped via {@link HtmlUtils#htmlEscape}.
+ */
+public final class EmailNotificationFormatter {
+
+    private static final int SNIPPET_MAX_CHARS = 220;
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    private static final Pattern HEADER_UNSAFE = Pattern.compile("[\\r\\n\\u0000-\\u001F\\u007F]+");
+    private static final Pattern PLACEHOLDER = Pattern.compile("\\{(app|channel|count|unit)}");
+    private static final DateTimeFormatter SNIPPET_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+
+    private EmailNotificationFormatter() {}
+
+    public record Snippet(String authorDisplayName, String authorUsername, String bodyMarkdown, Instant createdAt) {}
+
+    public record FormattedEmail(String subject, String textBody, String htmlBody) {}
+
+    public static FormattedEmail format(String subjectTemplate,
+                                        String appTitle,
+                                        Long channelId,
+                                        String channelName,
+                                        long unreadCount,
+                                        boolean mentionsOnly,
+                                        List<Snippet> snippets,
+                                        ZoneId recipientZone,
+                                        String baseUrl) {
+        var sanitizedApp = sanitizeHeader(appTitle);
+        var safeApp = sanitizedApp.isEmpty() ? "IntelliStream Chat" : sanitizedApp;
+        var sanitizedChannel = sanitizeHeader(channelName);
+        var safeChannel = sanitizedChannel.isEmpty() ? "channel" : sanitizedChannel;
+        var unit = mentionsOnly
+                ? (unreadCount == 1 ? "mention" : "mentions")
+                : (unreadCount == 1 ? "message" : "messages");
+        var sanitizedTemplate = sanitizeHeader(subjectTemplate);
+        var template = sanitizedTemplate.isEmpty() ? MailProperties.DEFAULT_SUBJECT : sanitizedTemplate;
+        var subject = sanitizeHeader(replacePlaceholders(template, safeApp, safeChannel, unreadCount, unit));
+
+        var channelUrl = buildChannelUrl(baseUrl, channelId);
+        var zone = recipientZone != null ? recipientZone : ZoneId.of("UTC");
+
+        var text = buildPlainText(safeApp, safeChannel, unreadCount, unit, snippets, zone, channelUrl);
+        var html = buildHtml(safeApp, safeChannel, unreadCount, unit, snippets, zone, channelUrl);
+        return new FormattedEmail(subject, text, html);
+    }
+
+    private static String buildPlainText(String app, String channel, long unreadCount, String unit,
+                                         List<Snippet> snippets, ZoneId zone, String channelUrl) {
+        var sb = new StringBuilder();
+        sb.append("You have ").append(unreadCount).append(" unread ").append(unit)
+                .append(" in #").append(channel).append(" on ").append(app).append(".\n\n");
+        if (snippets != null && !snippets.isEmpty()) {
+            for (var s : snippets) {
+                var who = authorLabel(s);
+                var when = s.createdAt() != null ? SNIPPET_TIME.format(s.createdAt().atZone(zone)) : "";
+                sb.append("- ").append(who);
+                if (!when.isEmpty()) sb.append(" (").append(when).append(")");
+                sb.append(": ").append(truncateSnippet(s.bodyMarkdown())).append('\n');
+            }
+            if (unreadCount > snippets.size()) {
+                sb.append("... and ").append(unreadCount - snippets.size()).append(" more.\n");
+            }
+            sb.append('\n');
+        }
+        if (channelUrl != null) {
+            sb.append("Open #").append(channel).append(": ").append(channelUrl).append("\n\n");
+        }
+        sb.append("You can adjust the delay or disable email notifications in Channel settings (or your Profile).\n");
+        return sb.toString();
+    }
+
+    private static String buildHtml(String app, String channel, long unreadCount, String unit,
+                                    List<Snippet> snippets, ZoneId zone, String channelUrl) {
+        var eApp = HtmlUtils.htmlEscape(app);
+        var eChannel = HtmlUtils.htmlEscape(channel);
+        var sb = new StringBuilder();
+        sb.append("<!DOCTYPE html><html><body style=\"font-family:system-ui,-apple-system,sans-serif;color:#1f2937;line-height:1.5;max-width:600px;margin:0 auto;padding:16px;\">");
+        sb.append("<h2 style=\"margin:0 0 12px;font-size:18px;\">")
+                .append(unreadCount).append(" unread ").append(HtmlUtils.htmlEscape(unit))
+                .append(" in #").append(eChannel).append("</h2>");
+        if (snippets != null && !snippets.isEmpty()) {
+            sb.append("<ul style=\"list-style:none;padding:0;margin:0 0 16px;border-top:1px solid #e5e7eb;\">");
+            for (var s : snippets) {
+                var who = HtmlUtils.htmlEscape(authorLabel(s));
+                var when = s.createdAt() != null
+                        ? HtmlUtils.htmlEscape(SNIPPET_TIME.format(s.createdAt().atZone(zone)))
+                        : "";
+                var preview = HtmlUtils.htmlEscape(truncateSnippet(s.bodyMarkdown()));
+                sb.append("<li style=\"padding:10px 0;border-bottom:1px solid #e5e7eb;\">")
+                        .append("<div style=\"font-size:13px;color:#4b5563;margin-bottom:4px;\"><strong>")
+                        .append(who).append("</strong>");
+                if (!when.isEmpty()) {
+                    sb.append(" &middot; ").append(when);
+                }
+                sb.append("</div><div style=\"font-size:14px;color:#111827;\">")
+                        .append(preview).append("</div></li>");
+            }
+            sb.append("</ul>");
+            if (unreadCount > snippets.size()) {
+                sb.append("<p style=\"font-size:13px;color:#6b7280;margin:0 0 16px;\">&hellip; and ")
+                        .append(unreadCount - snippets.size()).append(" more.</p>");
+            }
+        }
+        if (channelUrl != null) {
+            var eUrl = HtmlUtils.htmlEscape(channelUrl);
+            sb.append("<p style=\"margin:0 0 20px;\"><a href=\"").append(eUrl)
+                    .append("\" style=\"display:inline-block;padding:10px 16px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;\">Open #")
+                    .append(eChannel).append("</a></p>");
+        }
+        sb.append("<p style=\"font-size:12px;color:#6b7280;margin:0;\">Sent by ").append(eApp)
+                .append(". You can adjust the notification delay or disable email notifications in Channel settings or Profile.</p>");
+        sb.append("</body></html>");
+        return sb.toString();
+    }
+
+    private static String authorLabel(Snippet s) {
+        if (s.authorDisplayName() != null && !s.authorDisplayName().isBlank()) {
+            return s.authorDisplayName().trim();
+        }
+        return s.authorUsername() != null ? "@" + s.authorUsername() : "Someone";
+    }
+
+    /** Single-pass replacement so a channel name containing {@code {count}} is never expanded. */
+    private static String replacePlaceholders(String template, String app, String channel,
+                                              long count, String unit) {
+        var matcher = PLACEHOLDER.matcher(template);
+        var sb = new StringBuilder(template.length() + 32);
+        while (matcher.find()) {
+            var replacement = switch (matcher.group(1)) {
+                case "app" -> app;
+                case "channel" -> channel;
+                case "count" -> Long.toString(count);
+                case "unit" -> unit;
+                default -> matcher.group(0);
+            };
+            matcher.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static String truncateSnippet(String body) {
+        if (body == null || body.isBlank()) return "(attachment)";
+        var flat = WHITESPACE.matcher(body).replaceAll(" ").trim();
+        if (flat.length() <= SNIPPET_MAX_CHARS) return flat;
+        int end = SNIPPET_MAX_CHARS - 1;
+        // Avoid splitting a UTF-16 surrogate pair (e.g. an emoji right at the cut boundary).
+        if (end > 0 && Character.isHighSurrogate(flat.charAt(end - 1))) {
+            end--;
+        }
+        return flat.substring(0, end) + "…";
+    }
+
+    static String sanitizeHeader(String raw) {
+        if (raw == null) return "";
+        return HEADER_UNSAFE.matcher(raw).replaceAll(" ").trim();
+    }
+
+    static String buildChannelUrl(String baseUrl, Long channelId) {
+        if (baseUrl == null || baseUrl.isBlank() || channelId == null) return null;
+        var trimmed = baseUrl.trim().replaceAll("/+$", "");
+        if (HEADER_UNSAFE.matcher(trimmed).find() || WHITESPACE.matcher(trimmed).find()) {
+            return null;
+        }
+        try {
+            var uri = java.net.URI.create(trimmed);
+            var scheme = uri.getScheme();
+            if (scheme == null || !(scheme.equalsIgnoreCase("https") || scheme.equalsIgnoreCase("http"))) {
+                return null;
+            }
+            if (uri.getHost() == null || uri.getHost().isBlank()) {
+                return null;
+            }
+            return trimmed + "/channels/" + channelId;
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+}

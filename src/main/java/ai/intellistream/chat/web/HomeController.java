@@ -179,6 +179,8 @@ public class HomeController {
         // resolved value would make an inherited MENTIONS indistinguishable from a pinned one.
         model.addAttribute("notifyLevel", member ? notificationPreferences.levelFor(channel, me) : null);
         model.addAttribute("notifyDefault", notificationPreferences.accountDefault(me));
+        model.addAttribute("emailNotify", member ? notificationPreferences.emailFor(channel, me) : null);
+        model.addAttribute("accountEmailDefault", notificationPreferences.accountEmailDefault(me));
         // Tells the template "you're not at the latest" so the JS can render a Jump to latest
         // banner; also drives whether infinite-scroll is enabled in BOTH directions vs. only up.
         model.addAttribute("centeredOnAnchor", centeredOnAnchor);

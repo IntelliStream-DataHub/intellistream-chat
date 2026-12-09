@@ -58,7 +58,9 @@ import static org.mockito.Mockito.mock;
                 // the guard refuses anything a Testcontainers box could reach anyway.
                 "ai.intellistream.chat.linkpreview",
                 // One-time secrets: SecretShareService, its properties and sweeper. Service-layer.
-                "ai.intellistream.chat.secretshare"
+                "ai.intellistream.chat.secretshare",
+                // Unread channel email notifications: MailProperties, MailConfiguration, formatter & service.
+                "ai.intellistream.chat.mail"
         },
         exclude = {
                 SecurityAutoConfiguration.class,

@@ -1067,6 +1067,8 @@ a.me:hover { text-decoration: none; background: var(--sb-bg-2); }
    disagree about either look like they belong to different forms. */
 .channel-rename input,
 .channel-notify select,
+.channel-email-notify select,
+.channel-email-notify input,
 .channel-destroy-confirm input {
   width: 100%;
   font-size: var(--fs-md);
@@ -1074,6 +1076,7 @@ a.me:hover { text-decoration: none; background: var(--sb-bg-2); }
 /* Caption above a field. The rename block is a grid and spaces its own rows, so it only needs
    the type; the other two are ordinary flow and have to make the line themselves. */
 .channel-notify label,
+.channel-email-notify label,
 .channel-destroy-confirm label {
   display: block;
   margin-bottom: 0.25rem;
@@ -1108,6 +1111,37 @@ a.me:hover { text-decoration: none; background: var(--sb-bg-2); }
    select sat flush against the invite form below it. */
 .channel-notify {
   margin-bottom: 10px;
+}
+.channel-email-notify {
+  display: grid;
+  gap: 0.25rem;
+  margin-bottom: 0.9rem;
+  padding-bottom: 0.85rem;
+  border-bottom: 1px solid var(--border);
+}
+.channel-email-notify-delays {
+  display: grid;
+  gap: 0.25rem;
+  margin-top: 0.3rem;
+}
+.channel-email-notify input:disabled,
+.email-notify-default input:disabled {
+  opacity: 0.55;
+}
+.email-notify-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.6rem;
+}
+.email-notify-grid label {
+  display: grid;
+  gap: 0.25rem;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+.email-notify-actions {
+  margin-top: 0.65rem;
 }
 .channel-notify-status {
   margin: 0.35rem 0 0;

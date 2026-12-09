@@ -115,4 +115,125 @@ public interface ChannelMemberRepository extends JpaRepository<ChannelMember, Lo
     @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true)
     @org.springframework.data.jpa.repository.Query(value = "insert into channel_members (channel_id, user_id, role) values (:channelId, :userId, 'MEMBER') on conflict (channel_id, user_id) do nothing", nativeQuery = true)
     void insertMemberIgnore(@org.springframework.data.repository.query.Param("channelId") Long channelId, @org.springframework.data.repository.query.Param("userId") Long userId);
+
+    /**
+     * Find channel memberships with qualifying unread messages whose unread wait delay (and, when
+     * still unread since a previous email, repeat cooldown window) have both elapsed.
+     *
+     * <p>Columns in order: {@code member_id, channel_id, channel_name, user_id, user_email,
+     * zone_id, detected_zone_id, oidc_zone_id, effective_level, watermark, unread_count,
+     * oldest_unread_at, newest_unread_at}.
+     */
+    @Query(value = """
+            with active_channels as (
+                select distinct m.channel_id
+                  from messages m
+                 where m.deleted_at is null
+                   and m.created_at > cast(:lookbackCutoff as timestamptz)
+            ),
+            eligible as (
+                select cm.id as member_id,
+                       c.id as channel_id,
+                       c.name as channel_name,
+                       u.id as user_id,
+                       btrim(u.email) as user_email,
+                       u.zone_id as zone_id,
+                       u.detected_zone_id as detected_zone_id,
+                       u.oidc_zone_id as oidc_zone_id,
+                       case when cm.notify_level = 'DEFAULT' then u.notify_default else cm.notify_level end as effective_level,
+                       greatest(
+                           coalesce(cr.last_read_at, '-infinity'::timestamptz),
+                           cm.joined_at,
+                           coalesce(cm.last_email_message_at, '-infinity'::timestamptz),
+                           cast(:lookbackCutoff as timestamptz)
+                       ) as watermark,
+                       coalesce(cm.email_notify_delay_minutes, u.email_notify_delay_minutes, :defaultDelayMinutes) as eff_delay,
+                       coalesce(cm.email_notify_repeat_minutes, u.email_notify_repeat_minutes, :defaultRepeatMinutes) as eff_repeat,
+                       cm.last_email_notified_at as last_notified_at,
+                       cr.last_read_at as last_read_at
+                  from active_channels ac
+                  join channel_members cm on cm.channel_id = ac.channel_id
+                  join channels c on c.id = cm.channel_id
+                  join users u on u.id = cm.user_id
+                  left join channel_reads cr on cr.channel_id = cm.channel_id and cr.user_id = cm.user_id
+                 where c.archived_at is null
+                   and u.suspended_at is null
+                   and u.email is not null
+                   and btrim(u.email) <> ''
+                   and coalesce(cm.email_notify_enabled, u.email_notify_enabled) = true
+                   and (case when cm.notify_level = 'DEFAULT' then u.notify_default else cm.notify_level end) <> 'NONE'
+            )
+            select e.member_id,
+                   e.channel_id,
+                   e.channel_name,
+                   e.user_id,
+                   e.user_email,
+                   e.zone_id,
+                   e.detected_zone_id,
+                   e.oidc_zone_id,
+                   e.effective_level,
+                   e.watermark,
+                   count(m.id) as unread_count,
+                   min(m.created_at) as oldest_unread_at,
+                   max(m.created_at) as newest_unread_at
+              from eligible e
+              join messages m on m.channel_id = e.channel_id
+             where m.deleted_at is null
+               and m.author_id <> e.user_id
+               and m.created_at > e.watermark
+               and (
+                   e.effective_level = 'ALL'
+                   or (e.effective_level = 'MENTIONS' and exists (
+                       select 1 from message_mentions mn
+                        where mn.message_id = m.id and mn.user_id = e.user_id
+                   ))
+               )
+               and (
+                   e.last_notified_at is null
+                   or (e.last_read_at is not null and e.last_read_at >= e.last_notified_at)
+                   or e.last_notified_at <= cast(:now as timestamptz) - make_interval(mins => e.eff_repeat)
+               )
+             group by e.member_id, e.channel_id, e.channel_name, e.user_id, e.user_email,
+                      e.zone_id, e.detected_zone_id, e.oidc_zone_id, e.effective_level,
+                      e.watermark, e.eff_delay
+            having min(m.created_at) <= cast(:now as timestamptz) - make_interval(mins => e.eff_delay)
+             order by min(m.created_at) asc
+             limit :batchSize
+            """, nativeQuery = true)
+    List<Object[]> findDueEmailNotifications(@Param("now") java.time.Instant now,
+                                             @Param("lookbackCutoff") java.time.Instant lookbackCutoff,
+                                             @Param("defaultDelayMinutes") int defaultDelayMinutes,
+                                             @Param("defaultRepeatMinutes") int defaultRepeatMinutes,
+                                             @Param("batchSize") int batchSize);
+
+    @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update ChannelMember cm
+               set cm.lastEmailNotifiedAt = case
+                       when cm.lastEmailNotifiedAt is null or cm.lastEmailNotifiedAt < :notifiedAt
+                       then :notifiedAt else cm.lastEmailNotifiedAt end,
+                   cm.lastEmailMessageAt = case
+                       when cm.lastEmailMessageAt is null or cm.lastEmailMessageAt < :newestMessageAt
+                       then :newestMessageAt else cm.lastEmailMessageAt end
+             where cm.id = :memberId
+            """)
+    int stampEmailNotified(@Param("memberId") Long memberId,
+                           @Param("notifiedAt") java.time.Instant notifiedAt,
+                           @Param("newestMessageAt") java.time.Instant newestMessageAt);
+
+    /**
+     * Seed watermark on inheriting memberships when a user re-enables email globally so stale
+     * backlog from while disabled is not retroactively emailed, without swallowing pending unread
+     * messages on channels explicitly pinned to enabled.
+     */
+    @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update ChannelMember cm
+               set cm.lastEmailMessageAt = :at
+             where cm.user.id = :userId
+               and cm.emailNotifyEnabled is null
+               and (cm.lastEmailMessageAt is null or cm.lastEmailMessageAt < :at)
+            """)
+    int seedEmailWatermarkForUser(@Param("userId") Long userId,
+                                  @Param("at") java.time.Instant at);
 }

@@ -717,6 +717,84 @@ presenceMenu.init();
     });
   })();
 
+  // Per-channel unread email notifications in the channel settings panel.
+  (() => {
+    const form = document.getElementById('channel-email-notify-form');
+    if (!form) return;
+    const modeSelect = document.getElementById('channel-email-notify-mode');
+    const delayInput = document.getElementById('channel-email-delay-minutes');
+    const repeatInput = document.getElementById('channel-email-repeat-minutes');
+    const saveBtn = document.getElementById('channel-email-notify-save');
+    const status = document.getElementById('channel-email-notify-status');
+    let statusTimer = null;
+    const say = (text, bad) => {
+      if (!status) return;
+      clearTimeout(statusTimer);
+      statusTimer = null;
+      status.textContent = text;
+      status.hidden = !text;
+      status.classList.toggle('is-error', !!bad);
+    };
+    const syncDisabled = () => {
+      const off = modeSelect && modeSelect.value === 'DISABLED';
+      if (delayInput) delayInput.disabled = !!off;
+      if (repeatInput) repeatInput.disabled = !!off;
+    };
+    const parseMinutes = (input, label) => {
+      const raw = (input?.value || '').trim();
+      if (!raw) return null;
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > 1440) {
+        throw new Error(label + ' must be between 1 and 1440 minutes.');
+      }
+      return n;
+    };
+    syncDisabled();
+    modeSelect?.addEventListener('change', syncDisabled);
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const mode = modeSelect ? modeSelect.value : 'DEFAULT';
+      const enabled = mode === 'ENABLED' ? true : (mode === 'DISABLED' ? false : null);
+      let delayMinutes;
+      let repeatMinutes;
+      if (mode !== 'DISABLED') {
+        try {
+          delayMinutes = parseMinutes(delayInput, 'Notify after');
+          repeatMinutes = parseMinutes(repeatInput, 'Repeat window');
+        } catch (err) {
+          say(err.message, true);
+          return;
+        }
+      } else {
+        try { delayMinutes = parseMinutes(delayInput, 'Notify after'); } catch (_) { delayMinutes = null; }
+        try { repeatMinutes = parseMinutes(repeatInput, 'Repeat window'); } catch (_) { repeatMinutes = null; }
+      }
+      if (saveBtn) saveBtn.disabled = true;
+      say('Saving…', false);
+      try {
+        const res = await fetch('/api/channels/' + form.dataset.channelId + '/email-notify', {
+          method: 'PUT',
+          headers: headers(),
+          body: JSON.stringify({ enabled, delayMinutes, repeatMinutes }),
+        });
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).message || 'Could not save that.');
+        const saved = await res.json().catch(() => null);
+        if (saved) {
+          if (delayInput) delayInput.value = saved.delayMinutes ?? '';
+          if (repeatInput) repeatInput.value = saved.repeatMinutes ?? '';
+        }
+        say('Saved.', false);
+        statusTimer = setTimeout(() => say('', false), 2000);
+      } catch (err) {
+        say(err.message, true);
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+        syncDisabled();
+      }
+    });
+  })();
+
   // ============== Channel administration (rename · archive · unarchive) ==============
   // Everything between this banner and the matching END marker is the channel-settings block:
   // rename / re-describe, archive / unarchive, and the live repaint that any of it triggers in

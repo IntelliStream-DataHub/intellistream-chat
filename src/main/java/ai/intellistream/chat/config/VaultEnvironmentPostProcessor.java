@@ -96,7 +96,12 @@ import java.util.Map;
  * <p>Vault record fields it copies into the Spring environment:
  * {@code db.url}, {@code db.username}, {@code db.password}, {@code db.replica-enabled},
  * {@code db.replica-url}, {@code db.replica-username}, {@code db.replica-password},
- * {@code keycloak.client-id}, {@code keycloak.client-secret}, {@code keycloak.issuer-uri}.
+ * {@code keycloak.client-id}, {@code keycloak.client-secret}, {@code keycloak.issuer-uri},
+ * and the optional SMTP unread-email keys {@code mail.enabled}, {@code mail.host},
+ * {@code mail.port}, {@code mail.username}, {@code mail.password}, {@code mail.security},
+ * {@code mail.ssl-trust}, {@code mail.from}, {@code mail.from-name}, {@code mail.subject},
+ * {@code mail.base-url}, {@code mail.default-unread-delay-minutes},
+ * {@code mail.default-repeat-delay-minutes}.
  * The four {@code db.replica-*} keys configure the optional read replica
  * ({@link ReadReplicaDataSourceConfig}); like everything else here they are optional, and a
  * record that omits them leaves the env-var chain in charge.
@@ -116,7 +121,11 @@ public class VaultEnvironmentPostProcessor implements EnvironmentPostProcessor {
     static final List<String> RECOGNISED_KEYS = List.of(
             "db.url", "db.username", "db.password",
             "db.replica-enabled", "db.replica-url", "db.replica-username", "db.replica-password",
-            "keycloak.client-id", "keycloak.client-secret", "keycloak.issuer-uri");
+            "keycloak.client-id", "keycloak.client-secret", "keycloak.issuer-uri",
+            "mail.enabled", "mail.host", "mail.port", "mail.username", "mail.password",
+            "mail.security", "mail.ssl-trust", "mail.from", "mail.from-name",
+            "mail.subject", "mail.base-url",
+            "mail.default-unread-delay-minutes", "mail.default-repeat-delay-minutes");
 
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment env, SpringApplication application) {
@@ -360,6 +369,21 @@ public class VaultEnvironmentPostProcessor implements EnvironmentPostProcessor {
             out.put("spring.security.oauth2.client.provider.keycloak.issuer-uri", issuer);
             out.put("spring.security.oauth2.resourceserver.jwt.issuer-uri", issuer);
         }
+        // Optional SMTP mail notifications (ichat.mail.*). All fields are mappable from Vault so
+        // AWS SES SMTP credentials and sender/subject configuration can live in Vault or properties.
+        copyIfPresent(secrets, "mail.enabled", out, "ichat.mail.enabled");
+        copyIfPresent(secrets, "mail.host", out, "ichat.mail.host");
+        copyIfPresent(secrets, "mail.port", out, "ichat.mail.port");
+        copyIfPresent(secrets, "mail.username", out, "ichat.mail.username");
+        copyIfPresent(secrets, "mail.password", out, "ichat.mail.password");
+        copyIfPresent(secrets, "mail.security", out, "ichat.mail.security");
+        copyIfPresent(secrets, "mail.ssl-trust", out, "ichat.mail.ssl-trust");
+        copyIfPresent(secrets, "mail.from", out, "ichat.mail.from");
+        copyIfPresent(secrets, "mail.from-name", out, "ichat.mail.from-name");
+        copyIfPresent(secrets, "mail.subject", out, "ichat.mail.subject");
+        copyIfPresent(secrets, "mail.base-url", out, "ichat.mail.base-url");
+        copyIfPresent(secrets, "mail.default-unread-delay-minutes", out, "ichat.mail.default-unread-delay-minutes");
+        copyIfPresent(secrets, "mail.default-repeat-delay-minutes", out, "ichat.mail.default-repeat-delay-minutes");
         return out;
     }
 

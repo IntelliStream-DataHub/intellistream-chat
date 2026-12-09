@@ -256,6 +256,41 @@
                         <p class="channel-notify-status" id="channel-notify-status" hidden></p>
                     </div>
 
+                    <!--/* Per-channel unread email notifications: disable, inherit account default,
+                           or override wait time (1 min to 24 hours) and repeat delay window. */-->
+                    <form class="channel-email-notify" id="channel-email-notify-form"
+                          th:if="${emailNotify != null}"
+                          th:data-channel-id="${activeChannel.id}">
+                        <label for="channel-email-notify-mode">Email when unread</label>
+                        <select id="channel-email-notify-mode">
+                            <option value="DEFAULT"
+                                    th:text="'Default (' + (${accountEmailDefault != null and accountEmailDefault.effectiveEnabled ? 'on, ' + accountEmailDefault.effectiveDelayMinutes + ' min' : 'off'}) + ')'"
+                                    th:selected="${emailNotify.enabled == null}">Default</option>
+                            <option value="ENABLED" th:selected="${emailNotify.enabled != null and emailNotify.enabled}">Enabled</option>
+                            <option value="DISABLED" th:selected="${emailNotify.enabled != null and !emailNotify.enabled}">Disabled</option>
+                        </select>
+                        <div class="channel-email-notify-delays" id="channel-email-notify-delays">
+                            <label for="channel-email-delay-minutes">Notify after (minutes)</label>
+                            <input type="number" id="channel-email-delay-minutes" name="delayMinutes"
+                                   min="1" max="1440" step="1"
+                                   th:placeholder="'Default (' + ${accountEmailDefault != null ? accountEmailDefault.effectiveDelayMinutes : emailNotify.serverDefaultDelayMinutes} + ' min)'"
+                                   th:value="${emailNotify.delayMinutes}"/>
+                            <label for="channel-email-repeat-minutes">Repeat window (minutes)</label>
+                            <input type="number" id="channel-email-repeat-minutes" name="repeatMinutes"
+                                   min="1" max="1440" step="1"
+                                   th:placeholder="'Default (' + ${accountEmailDefault != null ? accountEmailDefault.effectiveRepeatMinutes : emailNotify.serverDefaultRepeatMinutes} + ' min)'"
+                                   th:value="${emailNotify.repeatMinutes}"/>
+                        </div>
+                        <p class="channel-rename-note">1 min – 24 h (1440 min). Leave blank to follow your Profile default.</p>
+                        <p class="channel-rename-note" th:if="${!emailNotify.mailConfigured}">
+                            Outbound email (SMTP) is not enabled on this server yet; your preference is saved for when it is enabled.
+                        </p>
+                        <div class="channel-rename-actions">
+                            <p class="channel-notify-status" id="channel-email-notify-status" hidden></p>
+                            <button type="submit" id="channel-email-notify-save">Save</button>
+                        </div>
+                    </form>
+
                     <form id="invite-form" class="invite-form" th:data-channel-id="${activeChannel.id}">
                         <label>Invite user (username)
                             <input name="username" required autocomplete="off"/>

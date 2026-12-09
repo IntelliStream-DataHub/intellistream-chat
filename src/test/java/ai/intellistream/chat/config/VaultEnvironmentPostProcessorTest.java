@@ -120,4 +120,39 @@ class VaultEnvironmentPostProcessorTest {
     void emptyVaultRecordReturnsEmptyMapping() {
         assertThat(VaultEnvironmentPostProcessor.mapToSpringPropertiesForTesting(Map.of())).isEmpty();
     }
+
+    @Test
+    void smtpMailConfigurationCanComeEntirelyFromVault() {
+        var record = new LinkedHashMap<String, Object>();
+        record.put("mail.enabled", "true");
+        record.put("mail.host", "email-smtp.eu-west-1.amazonaws.com");
+        record.put("mail.port", "587");
+        record.put("mail.username", "AKIAEXAMPLE");
+        record.put("mail.password", "ses-smtp-secret");
+        record.put("mail.security", "STARTTLS");
+        record.put("mail.ssl-trust", "smtp-relay.internal");
+        record.put("mail.from", "chat@example.com");
+        record.put("mail.from-name", "IntelliStream Chat");
+        record.put("mail.subject", "[{app}] {count} new {unit} in #{channel}");
+        record.put("mail.base-url", "https://chat.example.com");
+        record.put("mail.default-unread-delay-minutes", "15");
+        record.put("mail.default-repeat-delay-minutes", "120");
+
+        var mapped = VaultEnvironmentPostProcessor.mapToSpringPropertiesForTesting(record);
+
+        assertThat(mapped)
+                .containsEntry("ichat.mail.enabled", "true")
+                .containsEntry("ichat.mail.host", "email-smtp.eu-west-1.amazonaws.com")
+                .containsEntry("ichat.mail.port", "587")
+                .containsEntry("ichat.mail.username", "AKIAEXAMPLE")
+                .containsEntry("ichat.mail.password", "ses-smtp-secret")
+                .containsEntry("ichat.mail.security", "STARTTLS")
+                .containsEntry("ichat.mail.ssl-trust", "smtp-relay.internal")
+                .containsEntry("ichat.mail.from", "chat@example.com")
+                .containsEntry("ichat.mail.from-name", "IntelliStream Chat")
+                .containsEntry("ichat.mail.subject", "[{app}] {count} new {unit} in #{channel}")
+                .containsEntry("ichat.mail.base-url", "https://chat.example.com")
+                .containsEntry("ichat.mail.default-unread-delay-minutes", "15")
+                .containsEntry("ichat.mail.default-repeat-delay-minutes", "120");
+    }
 }

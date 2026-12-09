@@ -143,6 +143,29 @@ public class User {
     private NotificationLevel notifyDmDefault = NotificationLevel.ALL;
 
     /**
+     * Account-wide default for unread channel email notifications. Defaults to {@code true} so
+     * once an operator enables SMTP, users receive unread summaries after the configured delay
+     * unless they disable them globally or per channel.
+     */
+    @Column(name = "email_notify_enabled", nullable = false)
+    private boolean emailNotifyEnabled = true;
+
+    /**
+     * Account-wide unread wait threshold in minutes (1..1440), or {@code null} to inherit the
+     * server default ({@code ichat.mail.default-unread-delay-minutes}, 15 min).
+     */
+    @Column(name = "email_notify_delay_minutes")
+    private Integer emailNotifyDelayMinutes;
+
+    /**
+     * Account-wide repeat cooldown window in minutes (1..1440) before emailing again for newer
+     * unread messages in the same unread streak, or {@code null} to inherit the server default
+     * ({@code ichat.mail.default-repeat-delay-minutes}, 120 min / 2 h).
+     */
+    @Column(name = "email_notify_repeat_minutes")
+    private Integer emailNotifyRepeatMinutes;
+
+    /**
      * Storage key (UUID) for the avatar file under {@code chat.avatars.dir}, or {@code null}
      * when the user is on the auto-generated initial+colour fallback. The {@code updatedAt}
      * timestamp is what we cache-bust avatar URLs with: a fresh value invalidates the
@@ -411,5 +434,24 @@ public class User {
                             + "there is nothing above it to inherit from");
         }
         this.notifyDmDefault = level;
+    }
+
+    /**
+     * Update this user's global unread-email notification defaults. Passing {@code null} for either
+     * minute value clears the account override back to the server default.
+     */
+    public void configureEmailNotifyDefault(boolean enabled, Integer delayMinutes, Integer repeatMinutes) {
+        validateEmailMinutes("Email notification delay", delayMinutes);
+        validateEmailMinutes("Email repeat delay window", repeatMinutes);
+        this.emailNotifyEnabled = enabled;
+        this.emailNotifyDelayMinutes = delayMinutes;
+        this.emailNotifyRepeatMinutes = repeatMinutes;
+    }
+
+    public static void validateEmailMinutes(String label, Integer minutes) {
+        if (minutes != null && (minutes < 1 || minutes > 1440)) {
+            throw new IllegalArgumentException(
+                    label + " must be between 1 minute and 24 hours (1440 minutes)");
+        }
     }
 }

@@ -22,7 +22,9 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.i18n.TimeFormats;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.service.NotificationPreferenceService;
 import ai.intellistream.chat.service.UserService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
@@ -44,15 +46,26 @@ public class ProfileController {
     private final UserRepository users;
     /** Resolves the viewer's zone, locale and clock conventions — see {@link TimeFormats}. */
     private final TimeFormats timeFormats;
+    private final NotificationPreferenceService notificationPreferences;
+
+    @Autowired
+    public ProfileController(CurrentUser currentUser,
+                             UserService userService,
+                             UserRepository users,
+                             TimeFormats timeFormats,
+                             NotificationPreferenceService notificationPreferences) {
+        this.currentUser = currentUser;
+        this.userService = userService;
+        this.users = users;
+        this.timeFormats = timeFormats;
+        this.notificationPreferences = notificationPreferences;
+    }
 
     public ProfileController(CurrentUser currentUser,
                              UserService userService,
                              UserRepository users,
                              TimeFormats timeFormats) {
-        this.currentUser = currentUser;
-        this.userService = userService;
-        this.users = users;
-        this.timeFormats = timeFormats;
+        this(currentUser, userService, users, timeFormats, null);
     }
 
     @GetMapping("/profile")
@@ -78,6 +91,9 @@ public class ProfileController {
         // enum name, and this is the one page where the answer to "what will this look like" should
         // not require going and looking at a message.
         model.addAttribute("sampleNow", Instant.now());
+        if (notificationPreferences != null) {
+            model.addAttribute("emailNotifyDefault", notificationPreferences.accountEmailDefault(me));
+        }
         return "profile";
     }
 

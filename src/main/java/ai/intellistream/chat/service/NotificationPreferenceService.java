@@ -22,9 +22,13 @@ import ai.intellistream.chat.domain.Conversation;
 import ai.intellistream.chat.domain.ConversationMember;
 import ai.intellistream.chat.domain.NotificationLevel;
 import ai.intellistream.chat.domain.User;
+import ai.intellistream.chat.mail.MailProperties;
 import ai.intellistream.chat.repository.ChannelMemberRepository;
 import ai.intellistream.chat.repository.ConversationMemberRepository;
 import ai.intellistream.chat.repository.UserRepository;
+import ai.intellistream.chat.web.dto.EmailNotifyDto;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -64,13 +68,29 @@ public class NotificationPreferenceService {
     private final ChannelMemberRepository memberRepository;
     private final ConversationMemberRepository conversationMemberRepository;
     private final UserRepository userRepository;
+    private final ObjectProvider<MailProperties> mailPropertiesProvider;
+    private final MailProperties fallbackMailProperties = new MailProperties();
+
+    @Autowired
+    public NotificationPreferenceService(ChannelMemberRepository memberRepository,
+                                         ConversationMemberRepository conversationMemberRepository,
+                                         UserRepository userRepository,
+                                         ObjectProvider<MailProperties> mailPropertiesProvider) {
+        this.memberRepository = memberRepository;
+        this.conversationMemberRepository = conversationMemberRepository;
+        this.userRepository = userRepository;
+        this.mailPropertiesProvider = mailPropertiesProvider;
+    }
 
     public NotificationPreferenceService(ChannelMemberRepository memberRepository,
                                          ConversationMemberRepository conversationMemberRepository,
                                          UserRepository userRepository) {
-        this.memberRepository = memberRepository;
-        this.conversationMemberRepository = conversationMemberRepository;
-        this.userRepository = userRepository;
+        this(memberRepository, conversationMemberRepository, userRepository, null);
+    }
+
+    private MailProperties mailProperties() {
+        var resolved = mailPropertiesProvider == null ? null : mailPropertiesProvider.getIfAvailable();
+        return resolved != null ? resolved : fallbackMailProperties;
     }
 
     /**
@@ -142,6 +162,80 @@ public class NotificationPreferenceService {
         var membership = requireMembership(channel, user);
         membership.chooseNotifyLevel(level);
         return membership.getNotifyLevel();
+    }
+
+    // ------------------------------------------------------------------ email notifications
+
+    /** Account-wide unread-email notification defaults for {@code user}. */
+    public EmailNotifyDto accountEmailDefault(User user) {
+        var props = mailProperties();
+        int serverDelay = props.getDefaultUnreadDelayMinutes();
+        int serverRepeat = props.getDefaultRepeatDelayMinutes();
+        int effDelay = user.getEmailNotifyDelayMinutes() != null ? user.getEmailNotifyDelayMinutes() : serverDelay;
+        int effRepeat = user.getEmailNotifyRepeatMinutes() != null ? user.getEmailNotifyRepeatMinutes() : serverRepeat;
+        return new EmailNotifyDto(
+                user.isEmailNotifyEnabled(),
+                user.getEmailNotifyDelayMinutes(),
+                user.getEmailNotifyRepeatMinutes(),
+                user.isEmailNotifyEnabled(),
+                effDelay,
+                effRepeat,
+                serverDelay,
+                serverRepeat,
+                props.isEnabled());
+    }
+
+    /** Update account-wide unread-email notification defaults. */
+    @Transactional
+    public EmailNotifyDto setAccountEmailDefault(User user, boolean enabled,
+                                                 Integer delayMinutes, Integer repeatMinutes) {
+        var managed = userRepository.findById(user.getId())
+                .orElseThrow(() -> new IllegalStateException("User missing: " + user.getId()));
+        boolean wasDisabled = !managed.isEmailNotifyEnabled();
+        managed.configureEmailNotifyDefault(enabled, delayMinutes, repeatMinutes);
+        if (wasDisabled && enabled) {
+            // Re-enabling globally must not retroactively email stale backlog from while disabled.
+            memberRepository.seedEmailWatermarkForUser(managed.getId(), java.time.Instant.now());
+        }
+        return accountEmailDefault(managed);
+    }
+
+    /** Per-channel unread-email preference (raw overrides + resolved effective values). */
+    @Transactional(readOnly = true)
+    public EmailNotifyDto emailFor(Channel channel, User user) {
+        var membership = requireMembership(channel, user);
+        return toChannelEmailDto(membership, user);
+    }
+
+    /** Update per-channel unread-email preference for {@code user}. */
+    @Transactional
+    public EmailNotifyDto setEmailFor(Channel channel, User user, Boolean enabled,
+                                      Integer delayMinutes, Integer repeatMinutes) {
+        var managed = userRepository.findById(user.getId())
+                .orElseThrow(() -> new IllegalStateException("User missing: " + user.getId()));
+        var membership = requireMembership(channel, managed);
+        boolean wasEffectivelyDisabled = !membership.effectiveEmailNotifyEnabled(managed.isEmailNotifyEnabled());
+        membership.configureEmailNotify(enabled, delayMinutes, repeatMinutes);
+        if (wasEffectivelyDisabled && membership.effectiveEmailNotifyEnabled(managed.isEmailNotifyEnabled())) {
+            membership.advanceEmailMessageWatermark(java.time.Instant.now());
+        }
+        return toChannelEmailDto(membership, managed);
+    }
+
+    private EmailNotifyDto toChannelEmailDto(ChannelMember membership, User user) {
+        var props = mailProperties();
+        int serverDelay = props.getDefaultUnreadDelayMinutes();
+        int serverRepeat = props.getDefaultRepeatDelayMinutes();
+        return new EmailNotifyDto(
+                membership.getEmailNotifyEnabled(),
+                membership.getEmailNotifyDelayMinutes(),
+                membership.getEmailNotifyRepeatMinutes(),
+                membership.effectiveEmailNotifyEnabled(user.isEmailNotifyEnabled()),
+                membership.effectiveEmailNotifyDelayMinutes(user.getEmailNotifyDelayMinutes(), serverDelay),
+                membership.effectiveEmailNotifyRepeatMinutes(user.getEmailNotifyRepeatMinutes(), serverRepeat),
+                serverDelay,
+                serverRepeat,
+                props.isEnabled());
     }
 
     // ------------------------------------------------------------------ conversations

@@ -628,6 +628,88 @@
   wireNotifyDefault('notify-dm-default-level', '/api/profile/notify-dm-default',
                     'Direct-message notification default');
 
+  // ---------- Global unread-email defaults ----------
+  const emailForm = document.getElementById('email-notify-default-form');
+  if (emailForm) {
+    const enabledBox = document.getElementById('email-notify-default-enabled');
+    const delayInput = document.getElementById('email-notify-default-delay');
+    const repeatInput = document.getElementById('email-notify-default-repeat');
+    const saveBtn = document.getElementById('email-notify-default-save');
+    const emailFeedback = document.getElementById('email-notify-default-feedback');
+    let emailFeedbackTimer = null;
+    const setEmailFeedback = (msg, isError) => {
+      if (!emailFeedback) {
+        setFeedback(msg, isError ? 'error' : undefined);
+        return;
+      }
+      clearTimeout(emailFeedbackTimer);
+      emailFeedback.textContent = msg;
+      emailFeedback.className = 'profile-help' + (isError ? ' error' : '');
+      emailFeedback.hidden = !msg;
+      if (msg && !isError) {
+        emailFeedbackTimer = setTimeout(() => { emailFeedback.hidden = true; }, 2500);
+      }
+    };
+    const syncEmailInputs = () => {
+      const off = enabledBox && !enabledBox.checked;
+      if (delayInput) delayInput.disabled = !!off;
+      if (repeatInput) repeatInput.disabled = !!off;
+    };
+    const parseMinutes = (input, label) => {
+      const raw = (input?.value || '').trim();
+      if (!raw) return null;
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > 1440) {
+        throw new Error(label + ' must be between 1 and 1440 minutes.');
+      }
+      return n;
+    };
+    syncEmailInputs();
+    enabledBox?.addEventListener('change', syncEmailInputs);
+    emailForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const enabled = !!(enabledBox && enabledBox.checked);
+      let delayMinutes;
+      let repeatMinutes;
+      if (enabled) {
+        try {
+          delayMinutes = parseMinutes(delayInput, 'Wait before emailing');
+          repeatMinutes = parseMinutes(repeatInput, 'Repeat delay window');
+        } catch (err) {
+          setEmailFeedback(err.message, true);
+          return;
+        }
+      } else {
+        try { delayMinutes = parseMinutes(delayInput, 'Wait before emailing'); } catch (_) { delayMinutes = null; }
+        try { repeatMinutes = parseMinutes(repeatInput, 'Repeat delay window'); } catch (_) { repeatMinutes = null; }
+      }
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+        const res = await fetch('/api/profile/email-notify-default', {
+          method: 'PUT',
+          headers: csrfHeaders(),
+          body: JSON.stringify({
+            enabled: enabled,
+            delayMinutes: delayMinutes,
+            repeatMinutes: repeatMinutes,
+          }),
+        });
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).message || 'Could not save email preferences.');
+        const saved = await res.json().catch(() => null);
+        if (saved) {
+          if (delayInput) delayInput.value = saved.delayMinutes ?? '';
+          if (repeatInput) repeatInput.value = saved.repeatMinutes ?? '';
+        }
+        setEmailFeedback('Email notification preferences saved.', false);
+      } catch (err) {
+        setEmailFeedback(err.message || 'Could not save email preferences.', true);
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+        syncEmailInputs();
+      }
+    });
+  }
+
   // ---------- Notification sound ----------
   // One row per kind: whether it makes a sound, and which one. State lives in localStorage
   // (notifications.js owns the keys), so the controls are corrected here rather than rendered

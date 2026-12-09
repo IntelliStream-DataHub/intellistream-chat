@@ -119,6 +119,38 @@ class NotificationPreferenceUnitTest {
     }
 
     @Test
+    void emailNotificationSettingsInheritChannelToAccountToServerAndValidateRange() {
+        var alice = user();
+        var member = membership(alice);
+
+        // Fresh user/member inherits server defaults (15 min wait, 120 min repeat, enabled).
+        assertThat(member.effectiveEmailNotifyEnabled(alice.isEmailNotifyEnabled())).isTrue();
+        assertThat(member.effectiveEmailNotifyDelayMinutes(alice.getEmailNotifyDelayMinutes(), 15)).isEqualTo(15);
+        assertThat(member.effectiveEmailNotifyRepeatMinutes(alice.getEmailNotifyRepeatMinutes(), 120)).isEqualTo(120);
+
+        // Account override moves un-overridden channels.
+        alice.configureEmailNotifyDefault(true, 30, 180);
+        assertThat(member.effectiveEmailNotifyDelayMinutes(alice.getEmailNotifyDelayMinutes(), 15)).isEqualTo(30);
+        assertThat(member.effectiveEmailNotifyRepeatMinutes(alice.getEmailNotifyRepeatMinutes(), 120)).isEqualTo(180);
+
+        // Channel override wins over account default (including disabling just this channel).
+        member.configureEmailNotify(false, 5, 60);
+        assertThat(member.effectiveEmailNotifyEnabled(alice.isEmailNotifyEnabled())).isFalse();
+        assertThat(member.effectiveEmailNotifyDelayMinutes(alice.getEmailNotifyDelayMinutes(), 15)).isEqualTo(5);
+        assertThat(member.effectiveEmailNotifyRepeatMinutes(alice.getEmailNotifyRepeatMinutes(), 120)).isEqualTo(60);
+
+        // Range is strictly 1 minute to 24 hours (1440 minutes).
+        assertThatThrownBy(() -> member.configureEmailNotify(true, 0, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> member.configureEmailNotify(true, 1441, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> alice.configureEmailNotifyDefault(true, null, 0))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> alice.configureEmailNotifyDefault(true, null, 1441))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void accountDefaultRefusesInherit() {
         var alice = user();
         assertThatThrownBy(() -> alice.chooseNotifyDefault(DEFAULT))
