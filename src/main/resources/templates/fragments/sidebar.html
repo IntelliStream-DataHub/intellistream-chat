@@ -200,6 +200,7 @@
                        th:classappend="${active ? 'active' : ''}">
                         <span class="avatar" th:data-author="${d.otherUsername ?: ''}">
                             <img th:if="${d.otherHasAvatar}" class="avatar-image" alt=""
+                                 loading="lazy" decoding="async"
                                  th:src="@{/api/users/{u}/avatar(u=${d.otherUsername},v=${d.otherAvatarVersion})}"/>
                             <span class="avatar-letter"
                                   th:text="${#strings.toUpperCase(#strings.substring(d.title, 0, 1))}">U</span>

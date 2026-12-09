@@ -39,27 +39,36 @@ def generatedAssetsDir = layout.buildDirectory.dir('generated/assets')
 // as a native <script type="module"> tag; see ASSETS.md.
 def assetBundles = [
 		// Channels page — every classic (non-module, non-vendor) script it loads, in tag order.
-		[name: 'chat',         type: 'js',  manifest: 'js/chat.manifest.js',         output: 'js/chat.bundle.min.js'],
+		[name: 'chat',             type: 'js',       manifest: 'js/chat.manifest.js',             output: 'js/chat.bundle.min.js'],
 		// DM / conversation page.
-		[name: 'conversation', type: 'js',  manifest: 'js/conversation.manifest.js', output: 'js/conversation.bundle.min.js'],
+		[name: 'conversation',     type: 'js',       manifest: 'js/conversation.manifest.js',     output: 'js/conversation.bundle.min.js'],
+		// On-demand emoji dataset (loaded lazily on first emoji picker open).
+		[name: 'emoji-data',       type: 'js',       manifest: 'js/emoji-data.manifest.js',       output: 'js/emoji-data.bundle.min.js'],
+		// WebRTC 1:1 calls (loaded only when callsAvailable=true).
+		[name: 'calls',            type: 'js',       manifest: 'js/calls.manifest.js',            output: 'js/calls.bundle.min.js'],
+		// Bundled ES-module entrypoints (prod ships a single minified bundle; dev serves native ES modules).
+		[name: 'chat-app',         type: 'esmodule', manifest: 'js/chat-app.manifest.js',         output: 'js/chat-app.bundle.min.js'],
+		[name: 'conversation-app', type: 'esmodule', manifest: 'js/conversation-app.manifest.js', output: 'js/conversation-app.bundle.min.js'],
+		[name: 'presence-menu',    type: 'esmodule', manifest: 'js/presence-menu.manifest.js',    output: 'js/presence-menu.bundle.min.js'],
+		[name: 'search-app',       type: 'esmodule', manifest: 'js/search-app.manifest.js',       output: 'js/search-app.bundle.min.js'],
 		// Profile page.
-		[name: 'profile',      type: 'js',  manifest: 'js/profile.manifest.js',      output: 'js/profile.bundle.min.js'],
+		[name: 'profile',          type: 'js',       manifest: 'js/profile.manifest.js',          output: 'js/profile.bundle.min.js'],
 		// Admin console.
-		[name: 'admin',        type: 'js',  manifest: 'js/admin.manifest.js',        output: 'js/admin.bundle.min.js'],
+		[name: 'admin',            type: 'js',       manifest: 'js/admin.manifest.js',            output: 'js/admin.bundle.min.js'],
 		// Per-user file manager (/files).
-		[name: 'files',        type: 'js',  manifest: 'js/files.manifest.js',        output: 'js/files.bundle.min.js'],
+		[name: 'files',            type: 'js',       manifest: 'js/files.manifest.js',            output: 'js/files.bundle.min.js'],
 		// One channel's shared files (/channels/{id}/files).
-		[name: 'channel-files', type: 'js', manifest: 'js/channel-files.manifest.js', output: 'js/channel-files.bundle.min.js'],
+		[name: 'channel-files',    type: 'js',       manifest: 'js/channel-files.manifest.js',    output: 'js/channel-files.bundle.min.js'],
 		// Per-user saved items (/saved).
-		[name: 'saved',        type: 'js',  manifest: 'js/saved.manifest.js',        output: 'js/saved.bundle.min.js'],
+		[name: 'saved',            type: 'js',       manifest: 'js/saved.manifest.js',            output: 'js/saved.bundle.min.js'],
 		// One-time secrets: create and list (/secrets), and the page a link opens (/s/{id}).
-		[name: 'secrets',      type: 'js',  manifest: 'js/secrets.manifest.js',      output: 'js/secrets.bundle.min.js'],
-		[name: 'secret-view',  type: 'js',  manifest: 'js/secret-view.manifest.js',  output: 'js/secret-view.bundle.min.js'],
+		[name: 'secrets',          type: 'js',       manifest: 'js/secrets.manifest.js',          output: 'js/secrets.bundle.min.js'],
+		[name: 'secret-view',      type: 'js',       manifest: 'js/secret-view.manifest.js',      output: 'js/secret-view.bundle.min.js'],
 		// Full-page search results (/search) — top-bar chrome only, no message feed.
-		[name: 'search',       type: 'js',  manifest: 'js/search.manifest.js',       output: 'js/search.bundle.min.js'],
+		[name: 'search',           type: 'js',       manifest: 'js/search.manifest.js',           output: 'js/search.bundle.min.js'],
 		// Site stylesheet (vendor highlight.js themes stay separate — theme-loader.js picks one
 		// at runtime per user theme).
-		[name: 'app',          type: 'css', manifest: 'css/app.manifest.css',        output: 'css/app.bundle.min.css'],
+		[name: 'app',              type: 'css',      manifest: 'css/app.manifest.css',            output: 'css/app.bundle.min.css'],
 ]
 
 // Parse Sprockets-style require directives from a manifest, preserving order and de-duping.
@@ -115,6 +124,28 @@ def assetTasks = assetBundles.collect { bundle ->
 					 '--warning_level', 'QUIET',
 					 '--js_output_file', outFile.absolutePath]
 			sources.each { a += ['--js', it.absolutePath] }
+			args = a
+		}
+	} else if (bundle.type == 'esmodule') {
+		def chatModuleFiles = fileTree(new File(staticSrcDir, 'js/chat')).matching { include '**/*.js' }.files.sort()
+		tasks.register(taskName, JavaExec) {
+			group = 'build'
+			description = "Bundle ES-module graph '${bundle.output}' from ${bundle.manifest}"
+			inputs.file(manifestFile)
+			inputs.files(chatModuleFiles)
+			outputs.file(outFile)
+			doFirst { outFile.parentFile.mkdirs() }
+			classpath = configurations.closureCompiler
+			mainClass = 'com.google.javascript.jscomp.CommandLineRunner'
+			def a = ['--compilation_level', 'SIMPLE',
+					 '--language_in', 'ECMASCRIPT_NEXT',
+					 '--language_out', 'ECMASCRIPT_2021',
+					 '--warning_level', 'QUIET',
+					 '--module_resolution', 'BROWSER',
+					 '--dependency_mode', 'PRUNE',
+					 '--js_output_file', outFile.absolutePath]
+			chatModuleFiles.each { a += ['--js', it.absolutePath] }
+			sources.each { a += ['--entry_point', it.absolutePath] }
 			args = a
 		}
 	} else if (bundle.type == 'css') {

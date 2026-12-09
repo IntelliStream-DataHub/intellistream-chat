@@ -35,12 +35,14 @@
   // which Mermaid theme to draw diagrams in — so this list stays the only copy.
   window.ChatTheme = { isDark: isDark };
   function injectHljsStylesheet() {
+    if (document.querySelector('link[data-hljs-theme]')) return;
     var dark = isDark();
     var link = document.createElement('link');
     link.rel = 'stylesheet';
+    link.setAttribute('data-hljs-theme', dark ? 'dark' : 'light');
     link.href = dark
-        ? '/css/vendor/highlight-github-dark.min.css'
-        : '/css/vendor/highlight-github.min.css';
+        ? '/css/vendor/highlight-github-dark.min.css?v=11.12.0'
+        : '/css/vendor/highlight-github.min.css?v=11.12.0';
     link.onerror = function () {
       console.warn('[hljs] stylesheet failed to load:', link.href);
     };

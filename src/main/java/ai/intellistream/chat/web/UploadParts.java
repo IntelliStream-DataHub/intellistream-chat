@@ -70,15 +70,23 @@ public final class UploadParts {
      */
     public static ResponseEntity<Resource> fileResponse(Resource body, String filename, String contentType,
                                                         String dispositionParam) {
+        return fileResponse(body, filename, contentType, dispositionParam, null);
+    }
+
+    public static ResponseEntity<Resource> fileResponse(Resource body, String filename, String contentType,
+                                                        String dispositionParam, String etag) {
         var served = AttachmentMedia.servedType(contentType, filename);
         var inline = "inline".equalsIgnoreCase(dispositionParam) && AttachmentMedia.inlineSafe(served);
         var encoded = URLEncoder.encode(filename, StandardCharsets.UTF_8).replace("+", "%20");
         var disposition = (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encoded;
-        return ResponseEntity.ok()
+        var builder = ResponseEntity.ok()
                 .contentType(parseMediaType(served))
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition)
                 .header(HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
-                .header("X-Content-Type-Options", "nosniff")
-                .body(body);
+                .header("X-Content-Type-Options", "nosniff");
+        if (etag != null && !etag.isBlank()) {
+            builder.eTag(etag);
+        }
+        return builder.body(body);
     }
 }

@@ -86,24 +86,22 @@ class ChannelMembersClientGuardTest {
     }
 
     @Test
-    void channelMembersPanelEagerlyPopulatesCount() throws Exception {
-        // The "👥 N" button should show the count even before the user opens the panel —
-        // the block calls loadMembers() once on first paint. Without this the badge stays
-        // as the placeholder "…" forever.
+    void channelMembersCountIsServerRenderedAndListLazyLoadsOnOpen() throws Exception {
+        // The "👥 N" button shows the count immediately from HomeController's server-rendered
+        // ${memberCount} (zero eager /members fetch on every page load), while the full member
+        // list lazy-loads on first panel open.
+        var template = Files.readString(Path.of("src/main/resources/templates/channels.html"));
+        assertThat(template)
+                .as("channels.html must server-render memberCount in #channel-members-count")
+                .contains("id=\"channel-members-count\" th:text=\"${memberCount ?: 0}\"");
+
         var src = chatJs();
         var startMarker = "// ---------- Channel members panel ----------";
         var endMarker = "// ---------- Invite (admin) ----------";
         var block = src.substring(src.indexOf(startMarker), src.indexOf(endMarker));
 
-        // loadMembers is defined inside the block; assert it's also called inside the
-        // block (eager load) — not just bound to the toggle handler.
-        assertThat(block).contains("const loadMembers");
-        // Two occurrences expected: the definition + at least one direct invocation
-        // (eager load and/or via setMembersOpen). One alone means the eager load
-        // is missing.
-        var occurrences = block.split("loadMembers", -1).length - 1;
-        assertThat(occurrences)
-                .as("loadMembers should be defined AND eagerly invoked")
-                .isGreaterThanOrEqualTo(3);
+        assertThat(block)
+                .contains("const loadMembers")
+                .contains("if (open && !membersLoaded) loadMembers();");
     }
 }

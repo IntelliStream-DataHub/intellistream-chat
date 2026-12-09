@@ -81,6 +81,42 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
      * see {@code ChatWebSocketController.sessionUser}.
      */
     public static final String SESSION_USER_KEY = "intellistream.chatUser";
+    private static final String SUBSCRIBE_BUDGET_KEY = "intellistream.subBudget";
+    private static final int SUBSCRIBE_LIMIT_PER_MIN = 2000;
+    private static final long SUBSCRIBE_WINDOW_NANOS = java.time.Duration.ofMinutes(1).toNanos();
+
+    /**
+     * Per-session sliding-window counter stored directly on STOMP session attributes instead of in
+     * {@link RateLimiter}'s global map — avoids 100k transient CHM entries and post-disconnect
+     * pruning scans; GC'd automatically the moment the socket closes.
+     */
+    private static final class SubscribeBudget {
+        long windowStart = System.nanoTime();
+        int prevCount;
+        int currCount;
+
+        synchronized boolean tryAcquire() {
+            long now = System.nanoTime();
+            long elapsed = now - windowStart;
+            if (elapsed >= SUBSCRIBE_WINDOW_NANOS * 2) {
+                windowStart = now;
+                prevCount = 0;
+                currCount = 0;
+                elapsed = 0;
+            } else if (elapsed >= SUBSCRIBE_WINDOW_NANOS) {
+                windowStart += SUBSCRIBE_WINDOW_NANOS;
+                prevCount = currCount;
+                currCount = 0;
+                elapsed = now - windowStart;
+            }
+            double weight = (double) (SUBSCRIBE_WINDOW_NANOS - elapsed) / (double) SUBSCRIBE_WINDOW_NANOS;
+            if (currCount + prevCount * weight >= SUBSCRIBE_LIMIT_PER_MIN) {
+                return false;
+            }
+            currCount++;
+            return true;
+        }
+    }
 
     private final ChannelService channelService;
     private final ConversationService conversationService;
@@ -113,18 +149,24 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                 var command = accessor.getCommand();
 
                 if (StompCommand.CONNECT.equals(command)) {
-                    // Resolve once at session start and cache on the session attributes;
-                    // re-resolving on every SUBSCRIBE / SEND would write to users.last_active_at
-                    // per frame and amplify any DoS surface against the DB.
+                    // Resolve once at session start and cache on the session attributes; reuse the
+                    // User already resolved during the WebSocket handshake when present so a
+                    // reconnect does not pay two CurrentUser.resolve() lookups.
                     var principal = accessor.getUser();
                     var sessionAttrs = accessor.getSessionAttributes();
                     if (principal != null && sessionAttrs != null) {
-                        // Throws for a suspended account: resolve() re-reads the row, so a new
-                        // session can never be opened by one however stale the registry is.
-                        var user = currentUser.resolve(principal);
-                        sessionAttrs.put(SESSION_USER_KEY, user);
-                        // Tie the socket to the account so a later ban can hang up on it.
-                        evictor.bind(accessor.getSessionId(), user.getId());
+                        User user;
+                        if (sessionAttrs.get(SESSION_USER_KEY) instanceof User handshakeUser) {
+                            if (suspensions.isSuspended(handshakeUser.getId()) || handshakeUser.isSuspended()) {
+                                throw new AccountSuspendedException(handshakeUser.getUsername());
+                            }
+                            user = handshakeUser;
+                        } else {
+                            user = currentUser.resolve(principal);
+                            sessionAttrs.put(SESSION_USER_KEY, user);
+                        }
+                        // Tie the socket to the account (and domain handle) so bans & revocations are O(1).
+                        evictor.bind(accessor.getSessionId(), user.getId(), user.getUsername());
                     }
                     // How long the tab has been untouched, so that a reconnect is not mistaken
                     // for a person arriving. Read here because this is where the CONNECT frame's
@@ -147,54 +189,45 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                 var dest = accessor.getDestination();
                 if (dest == null) return message;
 
-                var channelMatch = CHANNEL_TOPIC.matcher(dest);
-                var convMatch = CONVERSATION_TOPIC.matcher(dest);
-                if (!channelMatch.matches() && !convMatch.matches()) return message;
+                // Fast prefix check avoids compiling/running regex matchers on /topic/presence,
+                // /topic/users, /user/queue/*, etc.
+                boolean isChannel = dest.startsWith("/topic/channels/");
+                boolean isConversation = !isChannel && dest.startsWith("/topic/conversations/");
+                if (!isChannel && !isConversation) return message;
 
-                // Cap SUBSCRIBE frames per session so a client can't flood them to amplify the
-                // authorization work below. Excess frames are dropped (return null) rather than
-                // throwing, so the connection isn't torn down.
-                //
-                // The budget is 2000/min because the client now subscribes to *every* channel the
-                // user is a member of, not to the ten a curated sidebar happened to render. At the
-                // old 200 a user in 200 channels lost the tail of their own subscriptions to this
-                // limiter — silently, since a dropped frame produces no error — and the symptom
-                // would have been "notifications work for most of my channels", which is close to
-                // undebuggable. A budget has to be above legitimate use before it is a defence, and
-                // legitimate use here is now bounded by membership count.
-                //
-                // Dropping frames is still the right response above it: the authorization work per
-                // frame is a cache hit plus, for a private channel, one cached membership check, so
-                // the flood this guards against is cheap to absorb and expensive only in aggregate.
-                var sessionId = accessor.getSessionId();
-                if (sessionId != null
-                        && !rateLimiter.tryAcquire(sessionId, "ws-subscribe", 2000, java.time.Duration.ofMinutes(1))) {
-                    return null;
+                var matcher = isChannel ? CHANNEL_TOPIC.matcher(dest) : CONVERSATION_TOPIC.matcher(dest);
+                if (!matcher.matches()) return message;
+
+                var sessionAttrs = accessor.getSessionAttributes();
+                if (rateLimiter.isEnabled()) {
+                    if (sessionAttrs != null) {
+                        var budget = (SubscribeBudget) sessionAttrs.computeIfAbsent(
+                                SUBSCRIBE_BUDGET_KEY, k -> new SubscribeBudget());
+                        if (!budget.tryAcquire()) {
+                            return null;
+                        }
+                    } else {
+                        var sessionId = accessor.getSessionId();
+                        if (sessionId != null
+                                && !rateLimiter.tryAcquire(sessionId, "ws-subscribe",
+                                        SUBSCRIBE_LIMIT_PER_MIN, java.time.Duration.ofMinutes(1))) {
+                            return null;
+                        }
+                    }
                 }
 
                 var user = resolveCached(accessor);
 
-                if (channelMatch.matches()) {
-                    Long channelId;
-                    try { channelId = Long.parseLong(channelMatch.group(1)); }
-                    catch (IllegalArgumentException ex) { return message; }
-                    // Cached lookup: this runs once per subscription, so on a mass reconnect it is
-                    // a database round trip per client on the same threads that are accepting the
-                    // connections. Read-only and no lazy associations touched, which is the
-                    // contract requireByIdForMessaging asks for.
-                    var ch = channelService.requireByIdForMessaging(channelId);
-                    // Subscribe = read; reuses the read-access semantic so PUBLIC channels
-                    // remain subscribable by any authenticated user. Cached because a client now
-                    // subscribes once per channel it is a member of, so this runs membership-count
-                    // times per connect — free for PUBLIC, one cached decision for PRIVATE.
+                Long targetId;
+                try { targetId = Long.parseLong(matcher.group(1)); }
+                catch (IllegalArgumentException ex) { return message; }
+
+                if (isChannel) {
+                    var ch = channelService.requireByIdForMessaging(targetId);
                     channelService.requireMemberCached(ch, user);
                 } else {
-                    Long conversationId;
-                    try { conversationId = Long.parseLong(convMatch.group(1)); }
-                    catch (IllegalArgumentException ex) { return message; }
-                    var conv = conversationService.requireById(conversationId);
-                    // DMs are private to their participants — no PUBLIC analogue.
-                    conversationService.requireMember(conv, user);
+                    var conv = conversationService.requireByIdCached(targetId);
+                    conversationService.requireMemberCached(conv, user);
                 }
                 return message;
             }
@@ -219,7 +252,7 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
         }
         // Same binding as the CONNECT branch, for the session that got here without one — a socket
         // this interceptor has authorised must be a socket a ban can close.
-        evictor.bind(accessor.getSessionId(), user.getId());
+        evictor.bind(accessor.getSessionId(), user.getId(), user.getUsername());
         return user;
     }
 

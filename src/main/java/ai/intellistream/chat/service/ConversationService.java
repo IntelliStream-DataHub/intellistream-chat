@@ -50,6 +50,19 @@ import java.util.stream.Collectors;
 public class ConversationService {
 
     private static final int DEFAULT_PAGE_SIZE = 50;
+    private static final long ACCESS_CACHE_TTL_NANOS = java.time.Duration.ofSeconds(60).toNanos();
+    private static final int ACCESS_CACHE_MAX_ENTRIES = 100_000;
+
+    private record CachedConversation(Conversation value, long expiresAtNanos) {}
+    private record ConvMemberKey(long conversationId, long userId) {}
+
+    private final java.util.concurrent.ConcurrentHashMap<Long, CachedConversation> convCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<ConvMemberKey, Long> memberCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** Bumped on membership removal so an in-flight miss check can never re-cache an ex-member. */
+    private final java.util.concurrent.atomic.AtomicLong memberCacheVersion =
+            new java.util.concurrent.atomic.AtomicLong();
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ConversationService.class);
 
@@ -64,6 +77,26 @@ public class ConversationService {
      */
     private final org.springframework.beans.factory.ObjectProvider<ConversationSubscriptionRevoker>
             subscriptionRevoker;
+    private final org.springframework.transaction.support.TransactionTemplate primaryTx;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ConversationService(ConversationRepository conversations,
+                               ConversationMemberRepository members,
+                               ConversationMessageRepository messages,
+                               MessageIndexService messageIndex,
+                               org.springframework.beans.factory.ObjectProvider<ConversationSubscriptionRevoker>
+                                       subscriptionRevoker,
+                               org.springframework.beans.factory.ObjectProvider<org.springframework.transaction.PlatformTransactionManager>
+                                       txManagerProvider) {
+        this.conversations = conversations;
+        this.members = members;
+        this.messages = messages;
+        this.messageIndex = messageIndex;
+        this.subscriptionRevoker = subscriptionRevoker;
+        var txManager = txManagerProvider == null ? null : txManagerProvider.getIfAvailable();
+        this.primaryTx = txManager == null
+                ? null : new org.springframework.transaction.support.TransactionTemplate(txManager);
+    }
 
     public ConversationService(ConversationRepository conversations,
                                ConversationMemberRepository members,
@@ -71,11 +104,7 @@ public class ConversationService {
                                MessageIndexService messageIndex,
                                org.springframework.beans.factory.ObjectProvider<ConversationSubscriptionRevoker>
                                        subscriptionRevoker) {
-        this.conversations = conversations;
-        this.members = members;
-        this.messages = messages;
-        this.messageIndex = messageIndex;
-        this.subscriptionRevoker = subscriptionRevoker;
+        this(conversations, members, messages, messageIndex, subscriptionRevoker, null);
     }
 
     /**
@@ -187,27 +216,28 @@ public class ConversationService {
 
         var conversationId = conversation.getId();
         var userId = user.getId();
-        // The membership row is gone, which stops the ex-member subscribing again. It does nothing
-        // at all about the subscription they already hold: the broker authorises SUBSCRIBE once and
-        // never re-checks, so without this an open socket keeps receiving a private conversation's
-        // messages until it happens to reconnect. Nothing in a page-reload test can see that,
-        // because reloading is the thing that fixes it.
-        afterCommit(() -> subscriptionRevoker.ifAvailable(r -> r.revoke(conversationId, userId)));
+        // Evict cached positive membership immediately (and on commit) and bump the version so
+        // an in-flight miss check cannot re-populate an ex-member after commit.
+        memberCacheVersion.incrementAndGet();
+        memberCache.remove(new ConvMemberKey(conversationId, userId));
+        afterCommit(() -> {
+            memberCacheVersion.incrementAndGet();
+            memberCache.remove(new ConvMemberKey(conversationId, userId));
+            subscriptionRevoker.ifAvailable(r -> r.revoke(conversationId, userId));
+        });
     }
 
     @Transactional
     public ConversationMessage post(Conversation conversation, User author, String body) {
-        requireMember(conversation, author);
+        requireMemberCached(conversation, author);
         validateBody(body);
         var saved = messages.save(new ConversationMessage(conversation, author, body.trim()));
-        // [attachment-filename search] No filenames: the row was created a line ago, so nothing can
-        // be attached yet. ConversationAttachmentService re-indexes once its row exists.
-        indexAfterCommit(saved.getId(), conversation.getId(), author.getUsername(),
+        indexNewAfterCommit(saved.getId(), conversation.getId(), author.getUsername(),
                 saved.getBodyMarkdown(), List.of());
         return saved;
     }
 
-    @Transactional
+    @Transactional(readOnly = true)
     public ConversationMessage requireMessageById(Long id) {
         return messages.findByIdWithAuthor(id)
                 .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("Message not found: " + id));
@@ -240,10 +270,7 @@ public class ConversationService {
         requireMember(conversation, author);
         validateBody(body);
         var saved = messages.save(new ConversationMessage(conversation, author, body.trim(), parent));
-        // [attachment-filename search] No filenames, for the same reason as post(): the row was
-        // created a line ago, so nothing can be attached to it yet. ConversationAttachmentService
-        // re-indexes once an attachment row exists.
-        indexAfterCommit(saved.getId(), conversation.getId(), author.getUsername(),
+        indexNewAfterCommit(saved.getId(), conversation.getId(), author.getUsername(),
                 saved.getBodyMarkdown(), List.of());
         return saved;
     }
@@ -343,29 +370,27 @@ public class ConversationService {
         var doomed = new java.util.ArrayList<Long>();
         doomed.add(message.getId());
         if (!message.isThreadReply()) {
-            // Removed through the repository rather than left to the FK cascade: a row the database
-            // deletes behind Hibernate's back is a row the session still believes in, and it errors
-            // on the next flush. Same reason MessageService.delete walks its replies first.
             var replies = messages.findByParentOrderByCreatedAtAsc(message);
             replies.forEach(r -> doomed.add(r.getId()));
-            messages.deleteAll(replies);
+            if (!replies.isEmpty()) {
+                messages.deleteAllInBatch(replies);
+            }
         }
         messages.delete(message);
         var doomedSnapshot = List.copyOf(doomed);
-        afterCommit(() -> doomedSnapshot.forEach(messageIndex::deleteConversationMessage));
+        afterCommit(() -> messageIndex.deleteAllConversationMessages(doomedSnapshot));
         return message;
     }
 
-    /**
-     * Push the Lucene write to after the commit, for the same reasons as the channel path
-     * ({@code MessageService.indexNow}): an in-transaction index write would expose a body to
-     * concurrent searchers before the row exists, and would survive a rollback. On the delete
-     * side the ordering matters more than convenience — an index document that outlives its row
-     * is content that stays searchable after the user removed it.
-     */
     private void indexAfterCommit(Long messageId, Long conversationId, String author, String body,
                                   List<String> filenames) {
         afterCommit(() -> messageIndex.indexConversationMessage(messageId, conversationId, author,
+                body, filenames));
+    }
+
+    private void indexNewAfterCommit(Long messageId, Long conversationId, String author, String body,
+                                     List<String> filenames) {
+        afterCommit(() -> messageIndex.indexNewConversationMessage(messageId, conversationId, author,
                 body, filenames));
     }
 
@@ -442,9 +467,41 @@ public class ConversationService {
     }
 
     @Transactional(readOnly = true)
+    public List<Long> listConversationIdsForUser(User user) {
+        return members.findConversationIdsForUser(user);
+    }
+
+    /** Batch-load the counterpart {@link User} for each DIRECT conversation in one query. */
+    @Transactional(readOnly = true)
+    public Map<Long, User> counterpartUsersFor(java.util.Collection<Long> directConversationIds, User viewer) {
+        if (directConversationIds == null || directConversationIds.isEmpty()) return Map.of();
+        var out = new HashMap<Long, User>(directConversationIds.size());
+        for (var row : members.findCounterpartUsers(directConversationIds, viewer.getId())) {
+            out.putIfAbsent((Long) row[0], (User) row[1]);
+        }
+        return out;
+    }
+
+    @Transactional(readOnly = true)
     public Conversation requireById(Long id) {
         return conversations.findById(id)
                 .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("Conversation not found: " + id));
+    }
+
+    /** Cached conversation lookup for STOMP SUBSCRIBE/typing/send hot paths. */
+    public Conversation requireByIdCached(Long id) {
+        long now = System.nanoTime();
+        var hit = convCache.get(id);
+        if (hit != null && hit.expiresAtNanos() - now > 0) {
+            return hit.value();
+        }
+        var loaded = requireById(id);
+        long t = System.nanoTime();
+        if (convCache.size() >= ACCESS_CACHE_MAX_ENTRIES) {
+            evictCache(convCache, t);
+        }
+        convCache.put(id, new CachedConversation(loaded, t + ACCESS_CACHE_TTL_NANOS));
+        return loaded;
     }
 
     @Transactional(readOnly = true)
@@ -459,6 +516,54 @@ public class ConversationService {
     }
 
     /**
+     * Positive-only cached membership check for STOMP SUBSCRIBE/typing/send hot paths. Evicted on
+     * {@link #leave}. Cache misses always verify against the primary DB (non-readOnly) and check
+     * {@link #memberCacheVersion} before storing so neither replica lag nor a concurrent leave can
+     * re-cache an ex-member.
+     */
+    public void requireMemberCached(Conversation conversation, User user) {
+        if (conversation == null || conversation.getId() == null || user == null || user.getId() == null) {
+            requireMember(conversation, user);
+            return;
+        }
+        var key = new ConvMemberKey(conversation.getId(), user.getId());
+        long now = System.nanoTime();
+        var until = memberCache.get(key);
+        if (until != null && until - now > 0) {
+            return;
+        }
+        long ver = memberCacheVersion.get();
+        boolean allowed = primaryTx == null
+                ? members.existsByConversationAndUser(conversation, user)
+                : Boolean.TRUE.equals(primaryTx.execute(status ->
+                        members.existsByConversationAndUser(conversation, user)));
+        if (!allowed) {
+            throw new AccessDeniedException("Not a participant in this conversation.");
+        }
+        if (memberCacheVersion.get() == ver) {
+            long t = System.nanoTime();
+            if (memberCache.size() >= ACCESS_CACHE_MAX_ENTRIES) {
+                memberCache.entrySet().removeIf(e -> e.getValue() - t <= 0);
+                if (memberCache.size() >= ACCESS_CACHE_MAX_ENTRIES) {
+                    int drop = ACCESS_CACHE_MAX_ENTRIES / 4;
+                    var it = memberCache.keySet().iterator();
+                    while (it.hasNext() && drop-- > 0) { it.next(); it.remove(); }
+                }
+            }
+            memberCache.put(key, t + ACCESS_CACHE_TTL_NANOS);
+        }
+    }
+
+    private static void evictCache(java.util.concurrent.ConcurrentHashMap<Long, CachedConversation> map, long now) {
+        map.entrySet().removeIf(e -> e.getValue().expiresAtNanos() - now <= 0);
+        if (map.size() >= ACCESS_CACHE_MAX_ENTRIES) {
+            int drop = ACCESS_CACHE_MAX_ENTRIES / 4;
+            var it = map.keySet().iterator();
+            while (it.hasNext() && drop-- > 0) { it.next(); it.remove(); }
+        }
+    }
+
+    /**
      * Stamp {@code last_read_at = now()} on the viewer's membership row. Quietly no-op
      * for non-members so this is safe to call from the page-render path without an
      * extra membership pre-check.
@@ -467,6 +572,19 @@ public class ConversationService {
     public void markRead(Conversation conversation, User viewer) {
         members.findByConversationAndUser(conversation, viewer)
                 .ifPresent(m -> m.markRead(Instant.now()));
+    }
+
+    /**
+     * Read the previous {@code last_read_at} and advance it to {@code now()} in one transaction
+     * instead of two separate queries on conversation page loads.
+     */
+    @Transactional
+    public Instant markReadReturningPrevious(Conversation conversation, User viewer) {
+        var row = members.findByConversationAndUser(conversation, viewer).orElse(null);
+        if (row == null) return null;
+        var previous = row.getLastReadAt();
+        row.markRead(Instant.now());
+        return previous;
     }
 
     /**

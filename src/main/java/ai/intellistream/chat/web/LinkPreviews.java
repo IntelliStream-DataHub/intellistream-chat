@@ -56,48 +56,62 @@ public class LinkPreviews {
      * button when the body's first link is a video, so the player never depends on the unfurl —
      * a fetch that failed, or previews turned off entirely, must not take it away.
      */
-    private static LinkPreviewDto orVideo(LinkPreviewDto fetched, String bodyMarkdown) {
+    private static LinkPreviewDto orVideoForUrl(LinkPreviewDto fetched, String url) {
         if (fetched != null) return fetched;
-        return LinkUrls.firstPreviewable(bodyMarkdown).map(LinkPreviewDto::videoOnly).orElse(null);
+        return url == null ? null : LinkPreviewDto.videoOnly(url);
     }
 
     public List<MessageDto> decorate(List<MessageDto> messages) {
         if (messages.isEmpty()) return messages;
-        var previews = service.isEnabled()
-                ? service.previewsFor(messages.stream().map(MessageDto::bodyMarkdown).toList())
-                : null;
+        var urls = new ArrayList<String>(messages.size());
+        boolean anyUrl = false;
+        for (var m : messages) {
+            var u = LinkUrls.firstPreviewable(m.bodyMarkdown()).orElse(null);
+            urls.add(u);
+            if (u != null) anyUrl = true;
+        }
+        if (!anyUrl) return messages;
+        var previews = service.isEnabled() ? service.previewsForUrls(urls) : null;
         var out = new ArrayList<MessageDto>(messages.size());
         for (int i = 0; i < messages.size(); i++) {
             var m = messages.get(i);
-            var p = orVideo(previews == null ? null : previews.get(i), m.bodyMarkdown());
+            var p = orVideoForUrl(previews == null ? null : previews.get(i), urls.get(i));
             out.add(p == null ? m : m.withLinkPreview(p));
         }
         return out;
     }
 
     public MessageDto decorate(MessageDto message) {
-        var p = orVideo(service.isEnabled() ? service.previewFor(message.bodyMarkdown()) : null,
-                message.bodyMarkdown());
+        var url = LinkUrls.firstPreviewable(message.bodyMarkdown()).orElse(null);
+        if (url == null) return message;
+        var p = orVideoForUrl(service.isEnabled() ? service.previewsForUrls(List.of(url)).getFirst() : null, url);
         return p == null ? message : message.withLinkPreview(p);
     }
 
     public List<ConversationMessageDto> decorateConversation(List<ConversationMessageDto> messages) {
         if (messages.isEmpty()) return messages;
-        var previews = service.isEnabled()
-                ? service.previewsFor(messages.stream().map(ConversationMessageDto::bodyMarkdown).toList())
-                : null;
+        var urls = new ArrayList<String>(messages.size());
+        boolean anyUrl = false;
+        for (var m : messages) {
+            var u = LinkUrls.firstPreviewable(m.bodyMarkdown()).orElse(null);
+            urls.add(u);
+            if (u != null) anyUrl = true;
+        }
+        if (!anyUrl) return messages;
+        var previews = service.isEnabled() ? service.previewsForUrls(urls) : null;
         var out = new ArrayList<ConversationMessageDto>(messages.size());
         for (int i = 0; i < messages.size(); i++) {
             var m = messages.get(i);
-            var p = orVideo(previews == null ? null : previews.get(i), m.bodyMarkdown());
+            var p = orVideoForUrl(previews == null ? null : previews.get(i), urls.get(i));
             out.add(p == null ? m : m.withLinkPreview(p));
         }
         return out;
     }
 
     public ConversationMessageDto decorate(ConversationMessageDto message) {
-        var p = orVideo(service.isEnabled() ? service.previewFor(message.bodyMarkdown()) : null,
-                message.bodyMarkdown());
+        var url = LinkUrls.firstPreviewable(message.bodyMarkdown()).orElse(null);
+        if (url == null) return message;
+        var p = orVideoForUrl(service.isEnabled() ? service.previewsForUrls(List.of(url)).getFirst() : null, url);
         return p == null ? message : message.withLinkPreview(p);
     }
 

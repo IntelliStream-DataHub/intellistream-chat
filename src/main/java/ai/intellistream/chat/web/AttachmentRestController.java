@@ -52,6 +52,26 @@ public class AttachmentRestController {
     private final SimpMessagingTemplate broker;
     private final RateLimiter rateLimiter;
     private final LinkPreviews linkPreviews;
+    private final ChannelAlertPublisher channelAlerts;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AttachmentRestController(AttachmentService attachmentService,
+                                    ChannelService channelService,
+                                    MarkdownRenderer markdown,
+                                    CurrentUser currentUser,
+                                    SimpMessagingTemplate broker,
+                                    RateLimiter rateLimiter,
+                                    LinkPreviews linkPreviews,
+                                    ChannelAlertPublisher channelAlerts) {
+        this.linkPreviews = linkPreviews;
+        this.channelAlerts = channelAlerts;
+        this.attachmentService = attachmentService;
+        this.channelService = channelService;
+        this.markdown = markdown;
+        this.currentUser = currentUser;
+        this.broker = broker;
+        this.rateLimiter = rateLimiter;
+    }
 
     public AttachmentRestController(AttachmentService attachmentService,
                                     ChannelService channelService,
@@ -60,13 +80,7 @@ public class AttachmentRestController {
                                     SimpMessagingTemplate broker,
                                     RateLimiter rateLimiter,
                                     LinkPreviews linkPreviews) {
-        this.linkPreviews = linkPreviews;
-        this.attachmentService = attachmentService;
-        this.channelService = channelService;
-        this.markdown = markdown;
-        this.currentUser = currentUser;
-        this.broker = broker;
-        this.rateLimiter = rateLimiter;
+        this(attachmentService, channelService, markdown, currentUser, broker, rateLimiter, linkPreviews, null);
     }
 
     /**
@@ -98,6 +112,7 @@ public class AttachmentRestController {
                 markdown.render(message.getBodyMarkdown()),
                 List.of(savedAttachment));
         broker.convertAndSend("/topic/channels/" + channelId, MessageEvent.created(dto));
+        if (channelAlerts != null) channelAlerts.alertMessage(dto);
         linkPreviews.unfurl(dto);
         return dto;
     }
@@ -148,6 +163,7 @@ public class AttachmentRestController {
     @GetMapping("/api/attachments/{id}/download")
     public ResponseEntity<Resource> download(@PathVariable Long id,
                                              @RequestParam(value = "disposition", required = false) String dispositionParam,
+                                             org.springframework.web.context.request.WebRequest webRequest,
                                              Principal principal) throws IOException {
         var me = currentUser.resolve(principal);
         // Cap a single signed-in user's download fan-out so they can't trivially exhaust
@@ -160,8 +176,15 @@ public class AttachmentRestController {
         if (!Files.isRegularFile(path)) {
             return ResponseEntity.notFound().build();
         }
+        var etag = "\"" + attachment.getStorageKey() + "\"";
+        if (webRequest != null && webRequest.checkNotModified(etag)) {
+            return ResponseEntity.status(304)
+                    .eTag(etag)
+                    .header(org.springframework.http.HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
+                    .build();
+        }
         return UploadParts.fileResponse(new FileSystemResource(path),
-                attachment.getFilename(), attachment.getContentType(), dispositionParam);
+                attachment.getFilename(), attachment.getContentType(), dispositionParam, etag);
     }
 
 }

@@ -44,6 +44,11 @@ import java.util.Properties;
 public class AssetService {
 
     private static final String REGISTRY = "asset-bundles.properties";
+    /** Dark themes whose highlight.js palette must use github-dark (matches theme-loader.js / app.css). */
+    private static final java.util.Set<String> DARK_THEMES =
+            java.util.Set.of("dark", "midnight", "carbon", "forest", "dusk");
+    private static final String HLJS_DARK_URL = "/css/vendor/highlight-github-dark.min.css?v=11.12.0";
+    private static final String HLJS_LIGHT_URL = "/css/vendor/highlight-github.min.css?v=11.12.0";
 
     private final boolean unbundled;
     private final Properties registry;
@@ -51,6 +56,22 @@ public class AssetService {
     public AssetService(@Value("${ichat.assets.unbundled:false}") boolean unbundled) {
         this.unbundled = unbundled;
         this.registry = loadRegistry();
+    }
+
+    /** True when dev unbundled mode is active (templates emit original source tags). */
+    public boolean isUnbundled() {
+        return unbundled;
+    }
+
+    /** Highlight.js stylesheet URL matching the viewer's theme (single server-side source of truth). */
+    public String hljsThemeUrl(String theme) {
+        return theme != null && DARK_THEMES.contains(theme) ? HLJS_DARK_URL : HLJS_LIGHT_URL;
+    }
+
+    /** First URL for a single-file bundle (e.g. on-demand emoji-data). */
+    public String url(String bundleName) {
+        var list = urls(bundleName);
+        return list.isEmpty() ? "" : list.getFirst();
     }
 
     /** Ordered web paths of the script/stylesheet tags to emit for the given bundle. */

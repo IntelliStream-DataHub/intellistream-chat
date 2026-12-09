@@ -139,7 +139,7 @@ public class CallService {
      * frame would be felt.
      */
     public void signal(String callId, User from, String kind, JsonNode payload) {
-        if (payload == null || payload.toString().length() > MAX_SIGNAL_CHARS) {
+        if (payload == null || exceedsSize(payload, MAX_SIGNAL_CHARS)) {
             throw new IllegalArgumentException("Signal payload missing or too large");
         }
         var call = registry.find(callId).orElse(null);
@@ -149,6 +149,52 @@ public class CallService {
             throw new AccessDeniedException("Not a participant in this call");
         }
         send(peer, CallEvent.signal(callId, from.getUsername(), kind, payload));
+    }
+
+    /** Bounded structural size estimate so ICE candidate signals don't double-serialize to a String. */
+    private static boolean exceedsSize(JsonNode node, int maxChars) {
+        return estimateChars(node, maxChars) > maxChars;
+    }
+
+    private static int estimateChars(JsonNode node, int limit) {
+        if (node == null || node.isNull()) return 4;
+        if (node.isString()) return estimateJsonStringChars(node.asString(), limit);
+        if (node.isNumber() || node.isBoolean()) return 8;
+        int total = 2;
+        if (node.isArray()) {
+            for (var child : node) {
+                total += estimateChars(child, limit - total) + 1;
+                if (total > limit) return total;
+            }
+            return total;
+        }
+        if (node.isObject()) {
+            for (var entry : node.properties()) {
+                total += estimateJsonStringChars(entry.getKey(), limit - total) + 2;
+                if (total > limit) return total;
+                total += estimateChars(entry.getValue(), limit - total);
+                if (total > limit) return total;
+            }
+            return total;
+        }
+        return node.toString().length();
+    }
+
+    /** Serialized length of a JSON string including quotes and escape expansion (e.g. SDP {@code \r\n}). */
+    private static int estimateJsonStringChars(String s, int limit) {
+        int len = 2;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
+                len += 2;
+            } else if (c < 0x20) {
+                len += 6; // six-char unicode escape
+            } else {
+                len += 1;
+            }
+            if (len > limit) return len;
+        }
+        return len;
     }
 
     /** Ring timeouts. Driven by {@link CallScheduler}. */

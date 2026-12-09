@@ -182,7 +182,7 @@ public final class AttachmentBytes {
      */
     public static long streamToFile(InputStream in, Path target, long maxBytes, Allowance allowance)
             throws IOException {
-        var buffer = new byte[8 * 1024];
+        var buffer = new byte[64 * 1024];
         var remaining = allowance.remaining();
         long total = 0;
         try (in;

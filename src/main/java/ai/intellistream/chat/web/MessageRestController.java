@@ -61,6 +61,32 @@ public class MessageRestController {
     private final RateLimiter rateLimiter;
     private final PollService pollService;
     private final LinkPreviews linkPreviews;
+    private final ChannelAlertPublisher channelAlerts;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public MessageRestController(MessageService messageService,
+                                 AttachmentService attachmentService,
+                                 ChannelService channelService,
+                                 ReactionService reactionService,
+                                 MarkdownRenderer markdown,
+                                 CurrentUser currentUser,
+                                 SimpMessagingTemplate broker,
+                                 RateLimiter rateLimiter,
+                                 PollService pollService,
+                                 LinkPreviews linkPreviews,
+                                 ChannelAlertPublisher channelAlerts) {
+        this.linkPreviews = linkPreviews;
+        this.channelAlerts = channelAlerts;
+        this.messageService = messageService;
+        this.attachmentService = attachmentService;
+        this.channelService = channelService;
+        this.reactionService = reactionService;
+        this.markdown = markdown;
+        this.currentUser = currentUser;
+        this.broker = broker;
+        this.rateLimiter = rateLimiter;
+        this.pollService = pollService;
+    }
 
     public MessageRestController(MessageService messageService,
                                  AttachmentService attachmentService,
@@ -72,16 +98,8 @@ public class MessageRestController {
                                  RateLimiter rateLimiter,
                                  PollService pollService,
                                  LinkPreviews linkPreviews) {
-        this.linkPreviews = linkPreviews;
-        this.messageService = messageService;
-        this.attachmentService = attachmentService;
-        this.channelService = channelService;
-        this.reactionService = reactionService;
-        this.markdown = markdown;
-        this.currentUser = currentUser;
-        this.broker = broker;
-        this.rateLimiter = rateLimiter;
-        this.pollService = pollService;
+        this(messageService, attachmentService, channelService, reactionService, markdown,
+                currentUser, broker, rateLimiter, pollService, linkPreviews, null);
     }
 
     @PostMapping("/{id}/reactions")
@@ -155,7 +173,6 @@ public class MessageRestController {
     }
 
     @PatchMapping("/{id}")
-    @org.springframework.transaction.annotation.Transactional
     public MessageDto edit(@PathVariable Long id,
                            @RequestBody @Valid EditMessageRequest body,
                            Principal principal) {
@@ -169,12 +186,10 @@ public class MessageRestController {
         // "📊 Poll: <question>" line that search and notifications read.
         var pollEdit = PollCommand.parseEditedCommand(body.body());
         if (pollEdit != null) {
-            // edit() first: it owns the author-only check, and doing the poll update before it
-            // would let anyone rewrite anyone's poll. Both run in this method's transaction, so a
-            // refused option change (votes already cast) rolls the question change back with it
-            // rather than half-applying.
-            var updated = messageService.edit(id, me, PollCommand.bodyFor(pollEdit.question()));
-            pollService.update(updated, pollEdit.question(), pollEdit.options());
+            // Both edit + poll update run atomically inside MessageService.editWithHook, and
+            // broadcasting happens strictly AFTER that transaction commits.
+            var updated = messageService.editWithHook(id, me, PollCommand.bodyFor(pollEdit.question()),
+                    msg -> pollService.update(msg, pollEdit.question(), pollEdit.options()));
             return broadcastUpdate(updated, me);
         }
         var updated = messageService.edit(id, me, body.body());
@@ -202,17 +217,19 @@ public class MessageRestController {
         var me = currentUser.resolve(principal);
         var parent = messageService.requireById(id);
         channelService.requireMember(parent.getChannel(), me);
-        var replies = messageService.threadReplies(id, me);
+        var replies = messageService.threadRepliesFor(parent);
 
         var all = java.util.stream.Stream.concat(java.util.stream.Stream.of(parent), replies.stream()).toList();
         var attachmentMap = attachmentService.findForMessages(all);
         var reactionMap = reactionService.groupingsFor(all, me);
+        var knownMentions = markdown.resolveMentionUsernames(
+                all.stream().map(ai.intellistream.chat.domain.Message::getBodyMarkdown).toList());
 
-        var parentDto = MessageDto.from(parent, markdown.render(parent.getBodyMarkdown()),
+        var parentDto = MessageDto.from(parent, markdown.render(parent.getBodyMarkdown(), knownMentions),
                 attachmentMap.getOrDefault(parent.getId(), List.of()),
                 reactionMap.getOrDefault(parent.getId(), List.of()));
         var replyDtos = replies.stream()
-                .map(r -> MessageDto.from(r, markdown.render(r.getBodyMarkdown()),
+                .map(r -> MessageDto.from(r, markdown.render(r.getBodyMarkdown(), knownMentions),
                         attachmentMap.getOrDefault(r.getId(), List.of()),
                         reactionMap.getOrDefault(r.getId(), List.of())))
                 .toList();
@@ -239,6 +256,7 @@ public class MessageRestController {
         var dto = MessageDto.from(saved, markdown.render(saved.getBodyMarkdown()))
                 .withThreadParticipants(participants);
         broker.convertAndSend("/topic/channels/" + dto.channelId(), MessageEvent.created(dto));
+        if (channelAlerts != null) channelAlerts.alertMessage(dto);
         linkPreviews.unfurl(dto);
         // The sender's own copy has no use for the list, and it names other people; strip it.
         return dto.withThreadParticipants(List.of());

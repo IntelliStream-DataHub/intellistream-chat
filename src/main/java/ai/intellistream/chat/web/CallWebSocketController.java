@@ -71,7 +71,7 @@ public class CallWebSocketController {
     public void invite(@Valid StartCallRequest payload,
                        Principal principal,
                        SimpMessageHeaderAccessor headers) {
-        var user = currentUser.resolve(principal);
+        var user = currentUser.resolveFromStomp(principal);
         // Low, because placing a call is a deliberate human act and ten a minute is already someone
         // hammering a button. It is also the one frame here that rings somebody else's devices, so
         // it is the one worth rate-limiting as harassment rather than as load.
@@ -92,7 +92,7 @@ public class CallWebSocketController {
     public void accept(@DestinationVariable String callId,
                        Principal principal,
                        SimpMessageHeaderAccessor headers) {
-        var user = currentUser.resolve(principal);
+        var user = currentUser.resolveFromStomp(principal);
         guardControlRate(user.getUsername());
         calls.accept(callId, user, headers.getSessionId());
     }
@@ -105,14 +105,14 @@ public class CallWebSocketController {
      */
     @MessageMapping("/calls/{callId}/decline")
     public void decline(@DestinationVariable String callId, Principal principal) {
-        var user = currentUser.resolve(principal);
+        var user = currentUser.resolveFromStomp(principal);
         guardControlRate(user.getUsername());
         calls.hangUp(callId, user, CallEndReason.DECLINED);
     }
 
     @MessageMapping("/calls/{callId}/hangup")
     public void hangup(@DestinationVariable String callId, Principal principal) {
-        var user = currentUser.resolve(principal);
+        var user = currentUser.resolveFromStomp(principal);
         guardControlRate(user.getUsername());
         // The caller abandoning a call nobody answered yet is a cancellation rather than a hangup,
         // but the registry knows whether it was ever answered and this does not — so both arrive as
@@ -136,7 +136,7 @@ public class CallWebSocketController {
     public void signal(@DestinationVariable String callId,
                        @Valid CallSignalRequest payload,
                        Principal principal) {
-        var user = currentUser.resolve(principal);
+        var user = currentUser.resolveFromStomp(principal);
         if (!rateLimiter.tryAcquire(user.getUsername(), "call-signal", 600, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("call signalling rate exceeded");
         }

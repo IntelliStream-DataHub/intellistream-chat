@@ -126,11 +126,16 @@ public class LinkPreviewFetcher {
         // a page that never closes one is cut at the cap, not refused.
         var fetched = get(URI.create(url), "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1", maxHtmlBytes, true);
         var type = contentType(fetched.headers());
-        if (!type.startsWith("text/html") && !type.startsWith("application/xhtml+xml")) {
+        if (!isHtmlContentType(type)) {
             throw new IOException("not HTML: " + (type.isEmpty() ? "(no content-type)" : type));
         }
-        Document doc = Jsoup.parse(new String(fetched.body(), charsetOf(type)), fetched.uri().toString());
+        Document doc = Jsoup.parse(new ByteArrayInputStream(fetched.body()), charsetOf(type).name(),
+                fetched.uri().toString());
         return parse(doc, fetched.uri());
+    }
+
+    private static boolean isHtmlContentType(String type) {
+        return type.startsWith("text/html") || type.startsWith("application/xhtml+xml");
     }
 
     /**
@@ -228,9 +233,42 @@ public class LinkPreviewFetcher {
             throws IOException, InterruptedException {
         var info = new AtomicReference<HttpResponse.ResponseInfo>();
         var subscriber = new AtomicReference<LimitedBodySubscriber>();
+        var aborted = new AtomicReference<AbortingBodySubscriber>();
         try {
             var response = client.sendAsync(request, in -> {
                         info.set(in);
+                        int status = in.statusCode();
+                        if (status >= 200 && status < 300) {
+                            var type = contentType(in.headers());
+                            if (headOnly) {
+                                // Cancel non-HTML bodies immediately without draining or buffering.
+                                if (!isHtmlContentType(type)) {
+                                    var sub = AbortingBodySubscriber.empty();
+                                    aborted.set(sub);
+                                    return sub;
+                                }
+                            } else {
+                                // Reject obviously non-image content types or declared lengths above the cap.
+                                var declaredLen = in.headers().firstValueAsLong("Content-Length").orElse(-1L);
+                                if (declaredLen > maxBytes) {
+                                    var sub = AbortingBodySubscriber.fail(new TooLargeException(maxBytes));
+                                    aborted.set(sub);
+                                    return sub;
+                                }
+                                if (!type.isEmpty() && !type.startsWith("image/")
+                                        && !type.startsWith("application/octet-stream")
+                                        && !type.startsWith("binary/octet-stream")) {
+                                    var sub = AbortingBodySubscriber.empty();
+                                    aborted.set(sub);
+                                    return sub;
+                                }
+                            }
+                        } else if (status >= 300 && status < 400) {
+                            // Redirect bodies are ignored; cancel immediately instead of reading them.
+                            var sub = AbortingBodySubscriber.empty();
+                            aborted.set(sub);
+                            return sub;
+                        }
                         var s = new LimitedBodySubscriber(maxBytes, headOnly);
                         subscriber.set(s);
                         return s;
@@ -239,12 +277,24 @@ public class LinkPreviewFetcher {
                     .get();
             return new Response(response.statusCode(), response.headers(), response.body());
         } catch (ExecutionException e) {
-            var stopped = subscriber.get();
+            var early = aborted.get();
             var head = info.get();
+            if (early != null) {
+                if (early.failure() instanceof TooLargeException tle) {
+                    throw tle;
+                }
+                if (early.abortedOnPurpose() && head != null) {
+                    return new Response(head.statusCode(), head.headers(), new byte[0]);
+                }
+            }
+            var stopped = subscriber.get();
             if (stopped != null && head != null && stopped.stoppedOnPurpose()) {
                 return new Response(head.statusCode(), head.headers(), stopped.collected());
             }
             var cause = e.getCause();
+            if (cause instanceof java.util.concurrent.CompletionException ce && ce.getCause() != null) {
+                cause = ce.getCause();
+            }
             if (cause instanceof TooLargeException tle) throw tle;
             if (cause instanceof IOException io) throw io;
             if (cause instanceof TimeoutException) throw new IOException("timed out after " + timeout);
@@ -252,23 +302,94 @@ public class LinkPreviewFetcher {
         }
     }
 
+    /**
+     * Immediately cancels an unwanted body stream and completes its body future so {@code sendAsync}
+     * never waits for the server to finish sending a body we will discard (or hangs until timeout).
+     */
+    static final class AbortingBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
+        private final CompletableFuture<byte[]> result = new CompletableFuture<>();
+        private final Throwable failure;
+        private volatile boolean abortedEmpty;
+
+        private AbortingBodySubscriber(Throwable failure) {
+            this.failure = failure;
+        }
+
+        static AbortingBodySubscriber empty() {
+            return new AbortingBodySubscriber(null);
+        }
+
+        static AbortingBodySubscriber fail(Throwable error) {
+            return new AbortingBodySubscriber(error);
+        }
+
+        @Override
+        public CompletionStage<byte[]> getBody() {
+            return result;
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription s) {
+            if (failure != null) {
+                result.completeExceptionally(failure);
+            } else {
+                abortedEmpty = true;
+                result.complete(new byte[0]);
+            }
+            s.cancel();
+        }
+
+        @Override public void onNext(List<ByteBuffer> item) {}
+        @Override public void onError(Throwable t) { result.completeExceptionally(t); }
+        @Override public void onComplete() { result.complete(new byte[0]); }
+
+        boolean abortedOnPurpose() { return abortedEmpty; }
+        Throwable failure() { return failure; }
+    }
+
+    private static final java.util.regex.Pattern WHITESPACE = java.util.regex.Pattern.compile("\\s+");
+
     static Optional<PageMeta> parse(Document doc, URI pageUri) {
-        var title = firstNonBlank(
-                meta(doc, "property", "og:title"),
-                meta(doc, "name", "twitter:title"),
-                doc.title());
+        // Single pass over <meta> elements instead of 9 full-DOM CSS selector scans.
+        String ogTitle = null, twitterTitle = null;
+        String ogDesc = null, twitterDesc = null, nameDesc = null;
+        String ogSiteName = null;
+        String ogImage = null, ogImageUrl = null, twitterImage = null;
+
+        for (var el : doc.getElementsByTag("meta")) {
+            var content = el.attr("content");
+            if (content == null || content.isBlank()) continue;
+            var trimmed = content.trim();
+            var prop = el.attr("property");
+            if (!prop.isEmpty()) {
+                switch (prop.toLowerCase(Locale.ROOT)) {
+                    case "og:title" -> { if (ogTitle == null) ogTitle = trimmed; }
+                    case "og:description" -> { if (ogDesc == null) ogDesc = trimmed; }
+                    case "og:site_name" -> { if (ogSiteName == null) ogSiteName = trimmed; }
+                    case "og:image" -> { if (ogImage == null) ogImage = trimmed; }
+                    case "og:image:url" -> { if (ogImageUrl == null) ogImageUrl = trimmed; }
+                    default -> {}
+                }
+            }
+            var name = el.attr("name");
+            if (!name.isEmpty()) {
+                switch (name.toLowerCase(Locale.ROOT)) {
+                    case "twitter:title" -> { if (twitterTitle == null) twitterTitle = trimmed; }
+                    case "twitter:description" -> { if (twitterDesc == null) twitterDesc = trimmed; }
+                    case "description" -> { if (nameDesc == null) nameDesc = trimmed; }
+                    case "twitter:image" -> { if (twitterImage == null) twitterImage = trimmed; }
+                    default -> {}
+                }
+            }
+        }
+
+        var title = firstNonBlank(ogTitle, twitterTitle, doc.title());
         if (title == null) {
             return Optional.empty();
         }
-        var description = firstNonBlank(
-                meta(doc, "property", "og:description"),
-                meta(doc, "name", "twitter:description"),
-                meta(doc, "name", "description"));
-        var siteName = firstNonBlank(meta(doc, "property", "og:site_name"), pageUri.getHost());
-        var image = firstNonBlank(
-                meta(doc, "property", "og:image"),
-                meta(doc, "property", "og:image:url"),
-                meta(doc, "name", "twitter:image"));
+        var description = firstNonBlank(ogDesc, twitterDesc, nameDesc);
+        var siteName = firstNonBlank(ogSiteName, pageUri.getHost());
+        var image = firstNonBlank(ogImage, ogImageUrl, twitterImage);
         URI imageUri = null;
         if (image != null) {
             try {
@@ -284,13 +405,6 @@ public class LinkPreviewFetcher {
                 clip(title, TITLE_MAX), clip(description, DESCRIPTION_MAX), clip(siteName, SITE_NAME_MAX), imageUri));
     }
 
-    private static String meta(Document doc, String attr, String key) {
-        var el = doc.selectFirst("meta[" + attr + "=" + key + "]");
-        if (el == null) return null;
-        var content = el.attr("content");
-        return content == null ? null : content.trim();
-    }
-
     private static String firstNonBlank(String... values) {
         for (var v : values) {
             if (v != null && !v.isBlank()) return v.trim();
@@ -300,7 +414,7 @@ public class LinkPreviewFetcher {
 
     static String clip(String s, int max) {
         if (s == null) return null;
-        var collapsed = s.replaceAll("\\s+", " ").trim();
+        var collapsed = WHITESPACE.matcher(s).replaceAll(" ").trim();
         if (collapsed.isEmpty()) return null;
         return collapsed.length() <= max ? collapsed : collapsed.substring(0, max - 1).trim() + "…";
     }

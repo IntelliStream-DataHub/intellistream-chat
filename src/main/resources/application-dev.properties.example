@@ -26,3 +26,7 @@ ichat.dev-tools.enabled=true
 # Serve the original JS/CSS source files instead of the minified bundles, so front-end edits show
 # on refresh with no rebuild. Production keeps the default (bundled). See ASSETS.md.
 ichat.assets.unbundled=true
+
+# Disable Thymeleaf template caching in local dev so template edits show on refresh.
+# Production keeps the default (cached = true).
+spring.thymeleaf.cache=false

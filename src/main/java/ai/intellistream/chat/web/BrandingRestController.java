@@ -48,7 +48,9 @@ public class BrandingRestController {
     }
 
     @GetMapping("/branding/logo")
-    public ResponseEntity<Resource> logo() throws IOException {
+    public ResponseEntity<Resource> logo(
+            @org.springframework.web.bind.annotation.RequestParam(value = "v", required = false) Long versionParam,
+            org.springframework.web.context.request.WebRequest webRequest) throws IOException {
         var s = settings.current();
         if (!s.hasCustomLogo()) {
             // No custom upload — redirect to the bundled default. Lets the browser cache the
@@ -62,6 +64,17 @@ public class BrandingRestController {
         if (!path.startsWith(brandingDir.normalize()) || !Files.isRegularFile(path)) {
             return ResponseEntity.notFound().build();
         }
+        var version = s.logoVersion();
+        var etag = "\"" + s.getLogoPath() + "-" + version + "\"";
+        var cacheControl = (versionParam != null && version > 0 && versionParam.longValue() == version)
+                ? "public, max-age=31536000, immutable"
+                : "public, max-age=86400";
+        if (webRequest != null && webRequest.checkNotModified(etag)) {
+            return ResponseEntity.status(304)
+                    .eTag(etag)
+                    .header(HttpHeaders.CACHE_CONTROL, cacheControl)
+                    .build();
+        }
         var declared = s.getLogoContentType() == null ? "" : s.getLogoContentType().toLowerCase();
         // Defence-in-depth: SVG uploads are now rejected at the admin form, but a row from
         // before the policy change might still point at one. Force-attach so the browser
@@ -72,9 +85,10 @@ public class BrandingRestController {
         var resp = ResponseEntity.ok()
                 .contentType(media)
                 .contentLength(Files.size(path))
+                .eTag(etag)
                 // Cache-bust via the version query string the templates inject (?v=epochMillis),
                 // so we can serve fresh after upload but let the browser cache between changes.
-                .header(HttpHeaders.CACHE_CONTROL, "public, max-age=86400")
+                .header(HttpHeaders.CACHE_CONTROL, cacheControl)
                 .header("X-Content-Type-Options", "nosniff");
         if (isSvg) {
             resp.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"logo.svg\"");

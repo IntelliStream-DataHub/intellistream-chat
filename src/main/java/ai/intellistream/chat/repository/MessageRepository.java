@@ -237,11 +237,19 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
              where msg.channel_id in (:channelIds)
                and msg.deleted_at is null
                and msg.author_id <> :userId
-               and (cr.last_read_at is null or msg.created_at > cr.last_read_at)
+               and msg.created_at > coalesce(cr.last_read_at, '-infinity'::timestamptz)
              group by msg.channel_id
             """, nativeQuery = true)
     List<Object[]> countUnreadPerChannel(@Param("userId") Long userId,
                                          @Param("channelIds") Collection<Long> channelIds);
+
+    /** Top-level live message counts grouped by channel id, for the admin summary table. */
+    @Query("select m.channel.id, count(m) from Message m where m.parent is null and m.deletedAt is null group by m.channel.id")
+    List<Object[]> countTopLevelLivePerChannel();
+
+    /** Count of live pinned messages in one channel (served by ix_messages_channel_pinned). */
+    @Query("select count(m) from Message m where m.channel = :channel and m.pinnedAt is not null and m.deletedAt is null")
+    long countPinnedByChannel(@Param("channel") Channel channel);
 
     /**
      * Everyone in a thread: {@code (userId, username)} for the parent's author plus everyone who has

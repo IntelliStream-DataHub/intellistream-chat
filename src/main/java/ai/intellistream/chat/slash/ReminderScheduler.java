@@ -89,6 +89,8 @@ public class ReminderScheduler {
         return runOnce(Instant.now());
     }
 
+    private static final int MAX_DUE_PER_TICK = 200;
+
     /**
      * Test-visible single-pass trigger so specs don't have to wait on the scheduler thread.
      * Intentionally NOT {@code @Transactional}: each reminder runs in its own
@@ -99,20 +101,15 @@ public class ReminderScheduler {
      * {@code UnexpectedRollbackException}.
      */
     public int runOnce(Instant now) {
-        var due = repo.findDue(now);
-        if (due.isEmpty()) return 0;
+        var dueIds = repo.findDueIds(now, org.springframework.data.domain.PageRequest.of(0, MAX_DUE_PER_TICK));
+        if (dueIds.isEmpty()) return 0;
         int fired = 0;
-        for (var r : due) {
-            Long id = r.getId();
+        for (var id : dueIds) {
             try {
                 if (self.fireOne(id, now)) {
                     fired++;
                 }
             } catch (RuntimeException e) {
-                // fireOne's REQUIRES_NEW tx rolled back cleanly (the exception propagated
-                // instead of being swallowed-then-committed, which used to throw
-                // UnexpectedRollbackException and abort the WHOLE batch). Flag the bad row in
-                // a separate tx so it isn't re-selected forever, and carry on with the rest.
                 log.warn("Reminder {} failed to fire and will be skipped", id, e);
                 try {
                     self.markFiredInNewTx(id, now);
@@ -124,20 +121,9 @@ public class ReminderScheduler {
         return fired;
     }
 
-    /**
-     * Fire a single reminder in a fresh transaction. Returns false when the row went away or was
-     * already delivered. On failure it THROWS (its own {@code REQUIRES_NEW} tx rolls back cleanly)
-     * — the caller in {@link #runOnce} catches it per-row. It must not swallow-then-return: the
-     * inner writes mark this tx rollback-only on failure, so returning normally would make the
-     * commit throw {@code UnexpectedRollbackException} and abort the batch.
-     *
-     * <p>The DM is announced by {@link DirectNoticeService} once this transaction has committed —
-     * broadcasting inside it would show clients a message that a subsequent commit failure then
-     * discarded, while the row was force-marked fired and so lost (N30).
-     */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public boolean fireOne(Long reminderId, Instant now) {
-        var r = repo.findById(reminderId).orElse(null);
+        var r = repo.findByIdWithAssociations(reminderId).orElse(null);
         if (r == null || r.getFiredAt() != null) return false;
         var creator = r.getCreator();
         var recipient = r.getTarget() == null ? creator : r.getTarget();

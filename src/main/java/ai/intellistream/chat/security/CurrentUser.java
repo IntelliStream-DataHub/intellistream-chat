@@ -97,13 +97,37 @@ public class CurrentUser {
         throw new AccessDeniedException("Authentication required");
     }
 
+    /**
+     * Resolve the domain user for a STOMP {@code @MessageMapping} handler, preferring the
+     * {@link User} already resolved once at handshake/CONNECT and stored on the session
+     * attributes ({@code StompAuthorizationConfig.SESSION_USER_KEY}). Falls back to
+     * {@link #resolve(Principal)} when no session attributes exist (e.g. direct controller calls
+     * in unit/integration tests).
+     */
+    public User resolveFromStomp(Principal principal) {
+        var attributes = org.springframework.messaging.simp.SimpAttributesContextHolder.getAttributes();
+        if (attributes != null
+                && attributes.getAttribute(
+                        ai.intellistream.chat.config.StompAuthorizationConfig.SESSION_USER_KEY)
+                        instanceof User cached) {
+            return cached;
+        }
+        return resolve(principal);
+    }
+
     public User resolve(Authentication auth) {
         if (auth == null || !auth.isAuthenticated()) {
             throw new AccessDeniedException("Authentication required");
         }
         var principal = auth.getPrincipal();
         User user;
-        if (principal instanceof OidcUser oidc) {
+        if (auth instanceof ai.intellistream.chat.config.DomainHandleHandshakeHandler.StompPrincipal sp) {
+            user = sp.subject() != null
+                    ? users.findBySubject(sp.subject())
+                            .orElseThrow(() -> new AccessDeniedException("Unknown user"))
+                    : users.findByUsernameIgnoreCase(sp.getName())
+                            .orElseThrow(() -> new AccessDeniedException("Unknown user"));
+        } else if (principal instanceof OidcUser oidc) {
             user = userService.findUnchanged(UserService.claimsOf(oidc))
                     .orElseGet(() -> userService.provisionFromOidc(oidc));
         } else if (auth instanceof JwtAuthenticationToken jwtAuth) {
@@ -194,6 +218,9 @@ public class CurrentUser {
      */
     public static String subjectOf(Authentication auth) {
         if (auth == null) return null;
+        if (auth instanceof ai.intellistream.chat.config.DomainHandleHandshakeHandler.StompPrincipal sp) {
+            return sp.subject();
+        }
         if (auth.getPrincipal() instanceof OidcUser oidc) return oidc.getSubject();
         if (auth instanceof JwtAuthenticationToken jwtAuth) return jwtAuth.getToken().getSubject();
         if (auth.getPrincipal() instanceof Jwt jwt) return jwt.getSubject();

@@ -53,6 +53,34 @@ public class ChatWebSocketController {
     private final PollService pollService;
     private final WritePathMetrics metrics;
     private final LinkPreviews linkPreviews;
+    private final ChannelAlertPublisher channelAlerts;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ChatWebSocketController(ChannelService channelService,
+                                   MessageService messageService,
+                                   MarkdownRenderer markdown,
+                                   CurrentUser currentUser,
+                                   SimpMessagingTemplate broker,
+                                   RateLimiter rateLimiter,
+                                   MessageMentionRepository mentionRepository,
+                                   SlashCommandService slashCommands,
+                                   PollService pollService,
+                                   WritePathMetrics metrics,
+                                   LinkPreviews linkPreviews,
+                                   ChannelAlertPublisher channelAlerts) {
+        this.metrics = metrics;
+        this.linkPreviews = linkPreviews;
+        this.channelAlerts = channelAlerts;
+        this.channelService = channelService;
+        this.messageService = messageService;
+        this.markdown = markdown;
+        this.currentUser = currentUser;
+        this.broker = broker;
+        this.rateLimiter = rateLimiter;
+        this.mentionRepository = mentionRepository;
+        this.slashCommands = slashCommands;
+        this.pollService = pollService;
+    }
 
     public ChatWebSocketController(ChannelService channelService,
                                    MessageService messageService,
@@ -65,17 +93,8 @@ public class ChatWebSocketController {
                                    PollService pollService,
                                    WritePathMetrics metrics,
                                    LinkPreviews linkPreviews) {
-        this.metrics = metrics;
-        this.linkPreviews = linkPreviews;
-        this.channelService = channelService;
-        this.messageService = messageService;
-        this.markdown = markdown;
-        this.currentUser = currentUser;
-        this.broker = broker;
-        this.rateLimiter = rateLimiter;
-        this.mentionRepository = mentionRepository;
-        this.slashCommands = slashCommands;
-        this.pollService = pollService;
+        this(channelService, messageService, markdown, currentUser, broker, rateLimiter,
+                mentionRepository, slashCommands, pollService, metrics, linkPreviews, null);
     }
 
     @MessageMapping("/channels/{channelId}/send")
@@ -133,24 +152,57 @@ public class ChatWebSocketController {
             lap.mark(metrics.mentionReadback);
             poll = pollService.pollFor(saved, user);
             lap.mark(metrics.pollLookup);
-        } else {
-            var posted = messageService.postBuffered(channel, user, payload.body());
-            saved = posted.message();
-            mentions = posted.mentionedUsernames();
-            durability = posted.durability();
-            lap.mark(metrics.persist);
+            var knownMentions = mentions.isEmpty()
+                    ? java.util.Set.<String>of()
+                    : mentions.stream().map(s -> s.toLowerCase(java.util.Locale.ROOT))
+                            .collect(java.util.stream.Collectors.toSet());
+            var bodyHtml = markdown.render(saved.getBodyMarkdown(), knownMentions);
+            lap.mark(metrics.render);
+            var dto = MessageDto.from(saved, bodyHtml, List.of(), List.of(), 0L, mentions, poll);
+            durability.whenDurable(() -> {
+                broker.convertAndSend("/topic/channels/" + channelId, MessageEvent.created(dto, payload.clientId()));
+                if (channelAlerts != null) channelAlerts.alertMessage(dto);
+                linkPreviews.unfurl(dto);
+            });
+            lap.mark(metrics.broadcast);
+            lap.finish(metrics.total);
+            return;
         }
-        var bodyHtml = markdown.render(saved.getBodyMarkdown());
+        // For messages without '@', render Markdown BEFORE writeBehind.enqueue() so the broadcast
+        // action is already attached when the batcher commits — preserving strict per-channel order.
+        if (payload.body() != null && payload.body().indexOf('@') < 0) {
+            var trimmed = payload.body().trim();
+            var bodyHtml = markdown.render(trimmed, java.util.Set.of());
+            lap.mark(metrics.render);
+            messageService.postBuffered(channel, user, payload.body(), msg -> {
+                var dto = MessageDto.from(msg, bodyHtml, List.of(), List.of(), 0L, List.of(), null);
+                return () -> {
+                    broker.convertAndSend("/topic/channels/" + channelId,
+                            MessageEvent.created(dto, payload.clientId()));
+                    if (channelAlerts != null) channelAlerts.alertMessage(dto);
+                    linkPreviews.unfurl(dto);
+                };
+            });
+            lap.mark(metrics.persist);
+            lap.mark(metrics.broadcast);
+            lap.finish(metrics.total);
+            return;
+        }
+        var posted = messageService.postBuffered(channel, user, payload.body());
+        saved = posted.message();
+        mentions = posted.mentionedUsernames();
+        durability = posted.durability();
+        lap.mark(metrics.persist);
+        var knownMentions = mentions.isEmpty()
+                ? java.util.Set.<String>of()
+                : mentions.stream().map(s -> s.toLowerCase(java.util.Locale.ROOT))
+                        .collect(java.util.stream.Collectors.toSet());
+        var bodyHtml = markdown.render(saved.getBodyMarkdown(), knownMentions);
         lap.mark(metrics.render);
         var dto = MessageDto.from(saved, bodyHtml, List.of(), List.of(), 0L, mentions, poll);
-        // Only tell the channel about it once it is durably stored — a message shown to everyone
-        // and then lost to a failed INSERT is worse than a message that appears a few milliseconds
-        // later. Whichever thread completes the durability handle does the send.
-        // The link card, if the body has a link, follows as its own event; it is asked for here,
-        // inside the same durability action, because a card for a message the room has not seen
-        // is a card nobody can attach — and Durability holds one action, not a list.
         durability.whenDurable(() -> {
             broker.convertAndSend("/topic/channels/" + channelId, MessageEvent.created(dto, payload.clientId()));
+            if (channelAlerts != null) channelAlerts.alertMessage(dto);
             linkPreviews.unfurl(dto);
         });
         lap.mark(metrics.broadcast);
@@ -205,19 +257,12 @@ public class ChatWebSocketController {
      * never depends on the cache being present.
      */
     private ai.intellistream.chat.domain.User sessionUser(Principal principal) {
-        var attributes = org.springframework.messaging.simp.SimpAttributesContextHolder.getAttributes();
-        if (attributes != null
-                && attributes.getAttribute(
-                        ai.intellistream.chat.config.StompAuthorizationConfig.SESSION_USER_KEY)
-                                instanceof ai.intellistream.chat.domain.User cached) {
-            return cached;
-        }
-        return currentUser.resolve(principal);
+        return currentUser.resolveFromStomp(principal);
     }
 
     @MessageMapping("/channels/{channelId}/typing")
     public void typing(@DestinationVariable Long channelId, Principal principal) {
-        var user = currentUser.resolve(principal);
+        var user = sessionUser(principal);
         // Typing pings are throttled client-side to 1 per 2s; cap at 60/min server-side as a safety net.
         if (!rateLimiter.tryAcquire(user.getUsername(), "ws-typing", 60, java.time.Duration.ofMinutes(1))) {
             return; // silently drop excess typing pings
@@ -226,7 +271,7 @@ public class ChatWebSocketController {
         // Broadcasting "X is typing" is a write — use the write check, not the read check that
         // short-circuits true for PUBLIC channels, so a non-member can't inject typing pings into
         // a channel they never joined (N15).
-        channelService.requireWriteAccess(channel, user);
+        channelService.requireWriteAccessCached(channel, user);
         broker.convertAndSend("/topic/channels/" + channelId + "/typing",
                 new TypingEvent(user.getUsername(), user.getDisplayName()));
     }

@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#1e325c"/>
     <title th:text="'Admin · ' + ${appTitle}">Admin · IntelliStream Chat</title>
     <link rel="icon" th:href="${appFaviconUrl}"/>
+    <link rel="preload" href="/fonts/figtree-latin.woff2?v=1" as="font" type="font/woff2" crossorigin/>
     <th:block th:replace="~{fragments/assets :: css('app')}"/>
     <meta name="_csrf" th:content="${_csrf != null ? _csrf.token : ''}"/>
     <meta name="_csrf_header" th:content="${_csrf != null ? _csrf.headerName : ''}"/>
@@ -319,7 +320,7 @@
 <!-- Bundled page scripts (assets.gradle); dev serves the source files. See ASSETS.md. -->
 <th:block th:replace="~{fragments/assets :: js('admin')}"/>
 <!-- Avatar dropdown (presence + sign out); ES module, outside the Closure bundle. -->
-<script type="module" th:src="@{/js/chat/presence-menu-boot.js}" defer></script>
+<th:block th:replace="~{fragments/assets :: moduleJs('presence-menu')}"/>
 
 </body>
 </html>

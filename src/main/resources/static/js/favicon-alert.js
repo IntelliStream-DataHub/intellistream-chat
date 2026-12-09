@@ -42,7 +42,7 @@
 window.FaviconAlert = (function () {
   'use strict';
 
-  const ALERT_HREF = '/img/favicon-alert.svg';
+  const ALERT_HREF = '/img/favicon-alert.svg?v=1';
   const PULSE_MS = 700;
   // Six half-cycles: alert, normal, alert, normal, alert, normal. Long enough to catch the eye of
   // somebody already looking at the tab, short enough not to become scenery.
@@ -53,7 +53,7 @@ window.FaviconAlert = (function () {
   // The page's own icon, captured before anything swaps it. Read from the tag rather than assumed
   // to be /img/favicon.svg, because an admin can upload a custom logo and the tag then points at
   // /branding/logo with a cache-busting version on it.
-  const original = link()?.getAttribute('href') || '/img/favicon.svg';
+  const original = link()?.getAttribute('href') || '/img/favicon.svg?v=1';
 
   let timer = null;
   let showingAlert = false;

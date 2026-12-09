@@ -98,8 +98,12 @@
       badge.textContent = dto.statusEmoji;
       const tooltip = dto.statusText ? dto.statusEmoji + ' ' + dto.statusText : dto.statusEmoji;
       badge.title = tooltip;
+      el.classList.add('has-status-emoji');
     } else if (badge) {
       badge.remove();
+      el.classList.remove('has-status-emoji');
+    } else {
+      el.classList.remove('has-status-emoji');
     }
   }
 
@@ -136,6 +140,7 @@
   }
 
   async function refreshAll() {
+    lastRefreshAt = Date.now();
     const authors = uniqueAuthors();
     if (!authors.length) return;
     const url = '/api/presence?usernames=' + encodeURIComponent(authors.join(','));
@@ -219,6 +224,8 @@
    */
   function stompOptions() {
     return {
+      heartbeatIncoming: 25_000,
+      heartbeatOutgoing: 25_000,
       heartbeatStrategy: 'worker',
       beforeConnect: (client) => {
         client.connectHeaders = { 'idle-ms': String(Math.max(0, Date.now() - lastInputAt)) };
@@ -233,8 +240,13 @@
     // send here; the first real input will do it.
     stompClient.subscribe('/topic/presence', (frame) => {
       try {
-        const dto = JSON.parse(frame.body);
-        update(dto);
+        // Accept both single PresenceDto objects and coalesced batches from PresenceBroadcaster.
+        const payload = JSON.parse(frame.body);
+        if (Array.isArray(payload)) {
+          payload.forEach((dto) => update(dto));
+        } else {
+          update(payload);
+        }
       } catch (e) {
         // Ignore malformed frames.
       }
@@ -281,35 +293,92 @@
     return selfState != null && selfState.kind === 'DND';
   }
 
-  // Mutation observer: when chat.js inserts new messages with avatars, paint them with the
-  // last known presence state without needing another network round-trip.
+  function applyToTree(root) {
+    if (!(root instanceof Element)) return;
+    if (root.matches('[data-author]')) {
+      const dto = state.get(root.getAttribute('data-author'));
+      if (dto) applyToElement(root, dto);
+    }
+    root.querySelectorAll('[data-author]').forEach((el) => {
+      const dto = state.get(el.getAttribute('data-author'));
+      if (dto) applyToElement(el, dto);
+    });
+  }
+
+  // Observe message/member lists plus direct children of document.body (modals, popovers, overlays)
+  // without subtree: true so typing indicators, emoji picker grids, and hover transitions never
+  // trigger full-DOM presence scans.
   const observer = new MutationObserver((mutations) => {
     for (const m of mutations) {
-      m.addedNodes.forEach((node) => {
-        if (!(node instanceof Element)) return;
-        const els = node.matches('[data-author]')
-          ? [node]
-          : node.querySelectorAll ? [...node.querySelectorAll('[data-author]')] : [];
-        els.forEach((el) => {
-          const dto = state.get(el.getAttribute('data-author'));
-          if (dto) applyToElement(el, dto);
-        });
-      });
+      for (const node of m.addedNodes) {
+        if (node instanceof Element) applyToTree(node);
+      }
     }
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  ['messages', 'thread-replies', 'thread-parent', 'channel-members-list', 'group-members-list', 'sidebar-dm-list']
+      .map((id) => document.getElementById(id))
+      .filter(Boolean)
+      .forEach((el) => observer.observe(el, { childList: true }));
+  if (document.body) {
+    observer.observe(document.body, { childList: true });
+  }
 
-  window.Presence = { stompOptions, attachStomp, refreshAll, stateFor, onChange, me, isDnd };
+  let lastRefreshAt = 0;
+  let primeTimer = null;
+  let pollTimer = null;
 
-  // Prime the state on page load — even if the STOMP client never attaches (e.g. profile
-  // page), we still want the dots painted from the latest server snapshot.
-  refreshAll();
+  const doRefresh = () => {
+    lastRefreshAt = Date.now();
+    return refreshAll();
+  };
 
-  // Backstop poll. The transitions themselves now arrive as /topic/presence broadcasts —
-  // connect and disconnect from PresenceEventListener, going idle from PresenceAwaySweeper,
-  // coming back from PresenceWebSocketController — so this is no longer how the yellow dot
-  // appears. It stays because a broadcast published between the STOMP CONNECT and this page's
-  // subscription landing is simply lost (Spring's in-memory broker has no replay), and because
-  // a page with no socket at all still wants its dots painted.
-  setInterval(refreshAll, 60_000);
+  const wrappedAttachStomp = (stompClient) => {
+    if (primeTimer) { clearTimeout(primeTimer); primeTimer = null; }
+    attachStomp(stompClient);
+  };
+
+  // Update attachStomp's internal refresh to stamp lastRefreshAt and cancel the fallback timer.
+  const startPoll = () => {
+    if (pollTimer) return;
+    pollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') doRefresh();
+    }, 60_000);
+  };
+  const stopPoll = () => {
+    if (!pollTimer) return;
+    clearInterval(pollTimer);
+    pollTimer = null;
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      startPoll();
+      if (Date.now() - lastRefreshAt >= 60_000) doRefresh();
+    } else {
+      stopPoll();
+    }
+  });
+
+  window.Presence = {
+    stompOptions,
+    attachStomp: wrappedAttachStomp,
+    refreshAll: doRefresh,
+    apply: applyToTree,
+    stateFor,
+    onChange,
+    me,
+    isDnd,
+  };
+
+  // On pages with a STOMP socket (channels / conversations), let attachStomp() issue the single
+  // initial /api/presence fetch (with a 2s fallback if WS is slow/blocked). Pages without STOMP
+  // (profile, admin, search, etc.) prime immediately.
+  const hasRealtimeSocket = !!(document.querySelector('meta[name="active-channel-id"]')?.content
+      || document.querySelector('meta[name="active-conversation-id"]')?.content);
+  if (hasRealtimeSocket) {
+    primeTimer = setTimeout(() => { primeTimer = null; doRefresh(); }, 2000);
+  } else {
+    doRefresh();
+  }
+
+  if (document.visibilityState === 'visible') startPoll();
 })();

@@ -24,6 +24,9 @@
  * Lives in its own file so both chat.js and conversation.js can pull it in.
  */
 (function () {
+  // Touch-only devices have no hover — install zero document-level listeners there.
+  if (window.matchMedia && !window.matchMedia('(hover: hover)').matches) return;
+
   const SHOW_DELAY = 220;
   const HIDE_DELAY = 180;
   const CACHE_TTL_MS = 60 * 1000;
@@ -46,20 +49,22 @@
   const cancelHide = () => { if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; } };
 
   /**
-   * Mount the popover as a *child* of its trigger so the trigger's mouseleave
-   * doesn't fire while the cursor is inside the popover — moving from the name
-   * into the dialog is just moving deeper into the same DOM subtree, which
-   * mouseleave-doesn't-fire-on-descendants handles for free. Visual position
-   * still uses {@code position: fixed} so the {@code overflow: auto} on the
-   * messages list can't clip the popover.
+   * Mount the popover directly on {@code document.body} with {@code position: fixed} so
+   * {@code content-visibility: auto} / containment on {@code .message} never clips it.
+   * Pointer travel between trigger and card is tracked via mouseenter/mouseleave on the card itself.
    */
-  const ensureCard = (host) => {
-    if (card && card.parentNode === host) return card;
+  const ensureCard = () => {
+    if (card && card.isConnected) return card;
     if (card) card.remove();
     card = document.createElement('div');
     card.className = 'user-hovercard';
     card.setAttribute('role', 'tooltip');
-    host.appendChild(card);
+    card.addEventListener('mouseenter', cancelHide);
+    card.addEventListener('mouseleave', (e) => {
+      if (e.relatedTarget && currentTrigger && currentTrigger.contains(e.relatedTarget)) return;
+      scheduleHide();
+    });
+    document.body.appendChild(card);
     return card;
   };
 
@@ -244,31 +249,35 @@
   const TRIGGER_SELECTOR =
       '.avatar[data-author], .author[data-author], .author-handle[data-author]';
 
-  const onEnter = (e) => {
-    if (!(e.target instanceof Element)) return; // synthesized events can target the Document
+  const onOver = (e) => {
+    if (!(e.target instanceof Element)) return;
+    if (card && card.contains(e.target)) { cancelHide(); return; }
     const target = e.target.closest(TRIGGER_SELECTOR);
     if (!target) return;
     const username = target.dataset.author;
     if (!username) return;
     cancelHide();
-    if (currentUsername === username) return; // already showing for this user
+    if (currentUsername === username && currentTrigger === target) return;
     cancelShow();
     showTimer = setTimeout(() => showFor(target, username), SHOW_DELAY);
   };
 
-  const onLeave = (e) => {
-    if (!(e.target instanceof Element)) return; // synthesized events can target the Document
+  const onOut = (e) => {
+    if (!(e.target instanceof Element)) return;
     const trigger = e.target.closest(TRIGGER_SELECTOR);
     if (!trigger) return;
-    // If the cursor is moving to another element still inside the same trigger
-    // (e.g., from the popover back to the username text), don't dismiss.
-    if (e.relatedTarget && trigger.contains(e.relatedTarget)) return;
+    if (e.relatedTarget instanceof Node) {
+      if (trigger.contains(e.relatedTarget)) return;
+      if (card && card.contains(e.relatedTarget)) return;
+    }
     cancelShow();
     scheduleHide();
   };
 
-  document.addEventListener('mouseenter', onEnter, true);
-  document.addEventListener('mouseleave', onLeave, true);
+  // Bubbling mouseover/mouseout instead of capture mouseenter/mouseleave avoids firing on every
+  // non-matching element in the document as the pointer moves across the feed.
+  document.addEventListener('mouseover', onOver);
+  document.addEventListener('mouseout', onOut);
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && card) hide();
@@ -279,7 +288,7 @@
     if (currentTrigger && currentTrigger.contains(e.target)) return;
     hide();
   });
-  window.addEventListener('scroll', () => { if (card) hide(); }, true);
+  window.addEventListener('scroll', () => { if (card) hide(); }, { capture: true, passive: true });
   window.addEventListener('resize', () => { if (card) hide(); });
 
   function escapeHtml(s) {

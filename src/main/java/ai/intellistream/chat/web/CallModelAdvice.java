@@ -31,7 +31,15 @@ import org.springframework.web.bind.annotation.ModelAttribute;
  * <p>These carry no credentials — only whether the feature is on. The TURN credential is minted per
  * call at {@code /api/calls/ice}, because it expires and a page does not.
  */
-@ControllerAdvice(basePackages = "ai.intellistream.chat.web")
+@ControllerAdvice(assignableTypes = {
+        HomeController.class,
+        AdminController.class,
+        ProfileController.class,
+        FilesController.class,
+        SavedController.class,
+        SearchPageController.class,
+        SecretSharePageController.class
+})
 public class CallModelAdvice {
 
     private final CallProperties properties;

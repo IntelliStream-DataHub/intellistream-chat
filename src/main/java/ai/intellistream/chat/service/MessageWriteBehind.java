@@ -153,32 +153,69 @@ public class MessageWriteBehind {
         this.broadcasters = new java.util.concurrent.ExecutorService[workers];
         for (int i = 0; i < workers; i++) {
             int index = i;
-            this.broadcasters[i] = java.util.concurrent.Executors.newSingleThreadExecutor(
-                    r -> new Thread(r, "message-broadcast-" + index));
+            // Bounded per-shard broadcaster queue prevents unbounded heap growth under fan-out
+            // backpressure while preserving per-channel FIFO ordering by blocking the flusher
+            // (never overtaking earlier queued messages via CallerRunsPolicy).
+            this.broadcasters[i] = new java.util.concurrent.ThreadPoolExecutor(
+                    1, 1, 0L, TimeUnit.MILLISECONDS,
+                    new LinkedBlockingQueue<>(16_384),
+                    r -> new Thread(r, "message-broadcast-" + index),
+                    (r, exec) -> {
+                        if (exec.isShutdown()) {
+                            throw new java.util.concurrent.RejectedExecutionException("broadcaster shut down");
+                        }
+                        try {
+                            exec.getQueue().put(r);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new java.util.concurrent.RejectedExecutionException(
+                                    "interrupted waiting for broadcaster queue", ie);
+                        }
+                    });
         }
+        this.prefetchExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            var t = new Thread(r, "message-id-prefetch");
+            t.setDaemon(true);
+            return t;
+        });
     }
+
+    private final java.util.concurrent.ExecutorService prefetchExecutor;
+    private volatile IdBlock prefetchedBlock;
+    private final java.util.concurrent.atomic.AtomicBoolean prefetchScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public boolean isEnabled() {
         return enabled;
     }
 
-    /**
-     * Reserve the next message id. Draws a fresh block from {@code messages_id_seq} when the
-     * current one is exhausted, so the common case is an atomic increment rather than a database
-     * round trip.
-     *
-     * <p>Ids from an abandoned block are simply never used — the sequence is a counter, not a
-     * dense allocator, and gaps are already possible with an identity column and rolled-back
-     * transactions.
-     */
     public long nextMessageId() {
         while (true) {
             var block = idBlock;
             int slot = block.cursor().getAndIncrement();
-            if (slot < block.ids().length) {
+            int len = block.ids().length;
+            if (slot < len) {
+                // Trigger background prefetch once when passing 75% of the block so refill()
+                // rarely stalls posting threads on a database round trip.
+                if (len > 4 && slot == (len * 3) / 4 && prefetchedBlock == null
+                        && prefetchScheduled.compareAndSet(false, true)) {
+                    prefetchExecutor.execute(this::prefetchNextBlock);
+                }
                 return block.ids()[slot];
             }
             refill(block);
+        }
+    }
+
+    private void prefetchNextBlock() {
+        try {
+            if (prefetchedBlock == null) {
+                prefetchedBlock = fetchBlock();
+            }
+        } catch (RuntimeException e) {
+            log.debug("Background id-block prefetch failed; will fetch synchronously on refill", e);
+        } finally {
+            prefetchScheduled.set(false);
         }
     }
 
@@ -188,18 +225,32 @@ public class MessageWriteBehind {
             if (idBlock != exhausted) {
                 return; // another thread already refilled; loop around and take a slot from it
             }
-            // Draw the whole block and keep the values, rather than deriving a range from the
-            // highest one: nothing guarantees a sequence hands out a contiguous run, and a
-            // cache/restart gap would silently produce ids that belong to somebody else.
-            var values = jdbc.queryForList(
-                    "select nextval('messages_id_seq') from generate_series(1, ?)",
-                    Long.class, idBlockSize);
-            if (values.isEmpty()) {
-                throw new IllegalStateException("messages_id_seq returned no values");
+            var ready = prefetchedBlock;
+            if (ready != null) {
+                prefetchedBlock = null;
+                idBlock = ready;
+                return;
             }
-            idBlock = new IdBlock(values.stream().mapToLong(Long::longValue).toArray(),
-                    new AtomicInteger());
+            idBlock = fetchBlock();
         }
+    }
+
+    private IdBlock fetchBlock() {
+        long[] ids = jdbc.query(
+                "select nextval('messages_id_seq') from generate_series(1, ?)",
+                ps -> ps.setInt(1, idBlockSize),
+                rs -> {
+                    long[] out = new long[idBlockSize];
+                    int i = 0;
+                    while (rs.next() && i < out.length) {
+                        out[i++] = rs.getLong(1);
+                    }
+                    return i == out.length ? out : java.util.Arrays.copyOf(out, i);
+                });
+        if (ids == null || ids.length == 0) {
+            throw new IllegalStateException("messages_id_seq returned no values");
+        }
+        return new IdBlock(ids, new AtomicInteger());
     }
 
     /** Queue a row for batched insertion. Returns false when the queue is full — insert it yourself. */
@@ -248,6 +299,7 @@ public class MessageWriteBehind {
 
     @PreDestroy
     void stop() {
+        prefetchExecutor.shutdownNow();
         if (!running.compareAndSet(true, false)) {
             return;
         }

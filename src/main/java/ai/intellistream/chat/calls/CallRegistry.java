@@ -65,6 +65,16 @@ public class CallRegistry {
      */
     private final Map<String, String> engaged = new HashMap<>();
 
+    /**
+     * Lock-free index of STOMP sessionId → callId so every WebSocket disconnect outside a call
+     * returns in O(1) without touching the registry monitor.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, String> sessionToCall =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Lock-free fast-exit counter for the 2s ring-timeout sweep when no calls are live. */
+    private volatile int liveCallCount = 0;
+
     private final Clock clock;
 
     public CallRegistry() {
@@ -100,6 +110,10 @@ public class CallRegistry {
         calls.put(call.id(), call);
         engaged.put(caller, call.id());
         engaged.put(callee, call.id());
+        if (callerSession != null) {
+            sessionToCall.put(callerSession, call.id());
+        }
+        liveCallCount = calls.size();
         return call;
     }
 
@@ -129,6 +143,9 @@ public class CallRegistry {
 
         var answered = call.answered(calleeSession, clock.instant());
         calls.put(callId, answered);
+        if (calleeSession != null) {
+            sessionToCall.put(calleeSession, callId);
+        }
         return Optional.of(answered);
     }
 
@@ -149,8 +166,15 @@ public class CallRegistry {
         if (actor != null && !call.involves(actor)) return Optional.empty();
 
         calls.remove(callId);
+        liveCallCount = calls.size();
         release(call.caller(), callId);
         release(call.callee(), callId);
+        if (call.callerSession() != null) {
+            sessionToCall.remove(call.callerSession(), callId);
+        }
+        if (call.calleeSession() != null) {
+            sessionToCall.remove(call.calleeSession(), callId);
+        }
         return Optional.of(call.ended(reason, clock.instant()));
     }
 
@@ -175,15 +199,19 @@ public class CallRegistry {
      *
      * @return the ended calls, for the caller to publish and archive
      */
-    public synchronized List<Call> expireRinging(Duration timeout) {
-        var cutoff = clock.instant().minus(timeout);
-        var expired = new ArrayList<Call>();
-        for (var call : List.copyOf(calls.values())) {
-            if (call.state() == CallState.RINGING && call.ringingSince().isBefore(cutoff)) {
-                end(call.id(), null, CallEndReason.TIMEOUT).ifPresent(expired::add);
+    public List<Call> expireRinging(Duration timeout) {
+        if (liveCallCount == 0) return List.of();
+        synchronized (this) {
+            if (calls.isEmpty()) return List.of();
+            var cutoff = clock.instant().minus(timeout);
+            var expired = new ArrayList<Call>();
+            for (var call : List.copyOf(calls.values())) {
+                if (call.state() == CallState.RINGING && call.ringingSince().isBefore(cutoff)) {
+                    end(call.id(), null, CallEndReason.TIMEOUT).ifPresent(expired::add);
+                }
             }
+            return expired;
         }
-        return expired;
     }
 
     /**
@@ -196,15 +224,18 @@ public class CallRegistry {
      * four ring changes nothing — which is the behaviour you want and the one an account-scoped
      * version silently gets wrong.
      */
-    public synchronized List<Call> endForSession(String sessionId, CallEndReason reason) {
-        if (sessionId == null) return List.of();
-        var ended = new ArrayList<Call>(1);
-        for (var call : List.copyOf(calls.values())) {
-            if (call.usesSession(sessionId)) {
+    public List<Call> endForSession(String sessionId, CallEndReason reason) {
+        if (sessionId == null || liveCallCount == 0) return List.of();
+        var mappedCallId = sessionToCall.get(sessionId);
+        if (mappedCallId == null) return List.of();
+        synchronized (this) {
+            var ended = new ArrayList<Call>(1);
+            var call = calls.get(mappedCallId);
+            if (call != null && call.usesSession(sessionId)) {
                 end(call.id(), null, reason).ifPresent(ended::add);
             }
+            return ended;
         }
-        return ended;
     }
 
     /**
