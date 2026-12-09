@@ -257,7 +257,7 @@ public class ChatWebSocketController {
      * never depends on the cache being present.
      */
     private ai.intellistream.chat.domain.User sessionUser(Principal principal) {
-        return currentUser.resolveFromStomp(principal);
+        return CurrentUser.resolveFromStomp(currentUser, principal);
     }
 
     @MessageMapping("/channels/{channelId}/typing")

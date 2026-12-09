@@ -104,7 +104,7 @@ public class CurrentUser {
      * {@link #resolve(Principal)} when no session attributes exist (e.g. direct controller calls
      * in unit/integration tests).
      */
-    public User resolveFromStomp(Principal principal) {
+    public static User resolveFromStomp(CurrentUser currentUser, Principal principal) {
         var attributes = org.springframework.messaging.simp.SimpAttributesContextHolder.getAttributes();
         if (attributes != null
                 && attributes.getAttribute(
@@ -112,7 +112,11 @@ public class CurrentUser {
                         instanceof User cached) {
             return cached;
         }
-        return resolve(principal);
+        return currentUser.resolve(principal);
+    }
+
+    public User resolveFromStomp(Principal principal) {
+        return resolveFromStomp(this, principal);
     }
 
     public User resolve(Authentication auth) {

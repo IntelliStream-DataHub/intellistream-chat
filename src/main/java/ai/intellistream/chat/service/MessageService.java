@@ -572,14 +572,15 @@ public class MessageService {
             fileKeys.add(a.getStorageKey());
         }
         doomedAttachments.addAll(allAttachments);
+        // Compute quota credits before bulk-deleting (deleteByIdIn clears the persistence context).
+        var credits = AttachmentService.creditsForLive(doomedAttachments);
 
         attachmentRepository.deleteByMessageIdIn(indexedIds);
         reactionRepository.deleteByMessageIdIn(indexedIds);
         mentionRepository.deleteByMessageIdIn(indexedIds);
-        if (!replies.isEmpty()) {
-            messageRepository.deleteAllInBatch(replies);
-        }
-        messageRepository.delete(message);
+        // Bulk-delete replies + parent via JPQL with clearAutomatically=true so managed replies
+        // and attachments already in the L1 cache cannot trigger TransientPropertyValueException.
+        messageRepository.deleteByIdIn(indexedIds);
 
         // Both side effects deferred to afterCommit. Doing them inside the tx leaves files
         // and index entries inconsistent with the DB if the JPA delete rolls back — the
@@ -610,7 +611,7 @@ public class MessageService {
         // creditsForLive, not creditsFor: doomedAttachments is gathered unfiltered because every
         // row has to be deleted and every file reaped, but a tombstoned one was credited when the
         // file manager tombstoned it. Crediting it again here is bytes the account never had back.
-        quotas.releaseAll(AttachmentService.creditsForLive(doomedAttachments));
+        quotas.releaseAll(credits);
         afterCommit(() -> messageIndex.deleteAll(indexedIdsSnapshot));
         afterCommit(() -> attachmentService.deleteFiles(fileKeysSnapshot));
 
