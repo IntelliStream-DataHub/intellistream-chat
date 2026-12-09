@@ -1951,12 +1951,12 @@ presenceMenu.init();
       right.append(renderPollWidget(msg.poll));
     }
 
-    if (msg.reactions && msg.reactions.length > 0) {
-      right.append(renderReactionTray(msg.reactions));
-    }
-
     if (msg.attachments && msg.attachments.length > 0) {
       right.append(ChatKit.buildAttachmentTray(msg.attachments));
+    }
+
+    if (msg.reactions && msg.reactions.length > 0) {
+      right.append(renderReactionTray(msg.reactions));
     }
 
     // Thread indicator anchors the bottom of the message, like Slack's "N replies" widget.
@@ -3457,11 +3457,11 @@ presenceMenu.init();
     }
     const preview = ChatKit.buildLinkPreviewEl(msg.linkPreview);
     if (preview) right.appendChild(preview);
-    if (msg.reactions && msg.reactions.length) {
-      right.appendChild(renderReactionTray(msg.reactions));
-    }
     if (msg.attachments && msg.attachments.length) {
       right.appendChild(ChatKit.buildAttachmentTray(msg.attachments));
+    }
+    if (msg.reactions && msg.reactions.length) {
+      right.appendChild(renderReactionTray(msg.reactions));
     }
     if (msg.parentId) li.dataset.parentId = msg.parentId;
     // Before attachActions: the toolbar reads data-pinned to decide whether it offers Pin or

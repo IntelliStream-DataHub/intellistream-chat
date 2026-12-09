@@ -192,12 +192,12 @@
     const preview = window.ChatKit.buildLinkPreviewEl(msg.linkPreview);
     if (preview) right.appendChild(preview);
 
-    if (msg.reactions && msg.reactions.length) {
-      right.appendChild(renderReactionTray(msg.reactions));
-    }
-
     if (msg.attachments && msg.attachments.length) {
       right.appendChild(window.ChatKit.buildAttachmentTray(msg.attachments));
+    }
+
+    if (msg.reactions && msg.reactions.length) {
+      right.appendChild(renderReactionTray(msg.reactions));
     }
     if (msg.replyCount > 0) {
       right.appendChild(window.ChatKit.buildThreadIndicator(msg.replyCount));
@@ -439,9 +439,9 @@
     // Non-edit updates (reactions, attachments): preserve .message-body, .link-preview, and any
     // open .message-edit draft untouched so code blocks / Mermaid diagrams aren't torn down.
     if (!isEdit) {
-      right.querySelectorAll('.message-reactions, .message-attachments, .thread-indicator').forEach(n => n.remove());
-      if (msg.reactions && msg.reactions.length) right.appendChild(renderReactionTray(msg.reactions));
+      right.querySelectorAll('.message-attachments, .message-reactions, .thread-indicator').forEach(n => n.remove());
       if (msg.attachments && msg.attachments.length) right.appendChild(window.ChatKit.buildAttachmentTray(msg.attachments));
+      if (msg.reactions && msg.reactions.length) right.appendChild(renderReactionTray(msg.reactions));
       if (msg.replyCount > 0) right.appendChild(window.ChatKit.buildThreadIndicator(msg.replyCount));
       return;
     }
@@ -460,11 +460,11 @@
       tag.textContent = '(edited)';
       meta.appendChild(tag);
     }
-    if (msg.reactions && msg.reactions.length) {
-      right.appendChild(renderReactionTray(msg.reactions));
-    }
     if (msg.attachments && msg.attachments.length) {
       right.appendChild(window.ChatKit.buildAttachmentTray(msg.attachments));
+    }
+    if (msg.reactions && msg.reactions.length) {
+      right.appendChild(renderReactionTray(msg.reactions));
     }
     // Re-added last so it keeps its place at the bottom of the message. It was stripped above with
     // the rest of the content column rather than preserved: leaving it in place would put the
@@ -648,10 +648,10 @@
     }
     const preview = window.ChatKit.buildLinkPreviewEl(msg.linkPreview);
     if (preview) right.appendChild(preview);
-    if (msg.reactions && msg.reactions.length) right.appendChild(renderReactionTray(msg.reactions));
     if (msg.attachments && msg.attachments.length) {
       right.appendChild(window.ChatKit.buildAttachmentTray(msg.attachments));
     }
+    if (msg.reactions && msg.reactions.length) right.appendChild(renderReactionTray(msg.reactions));
     li.append(avatar, right);
     attachActions(li);
     return li;

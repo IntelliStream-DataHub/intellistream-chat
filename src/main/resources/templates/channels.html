@@ -505,6 +505,7 @@
                             <div th:if="${msg.poll != null}"
                                  class="poll-placeholder"
                                  th:attr="data-poll-id=${msg.poll.id}">Loading poll…</div>
+                            <div th:replace="~{fragments/attachments :: tray(${msg.attachments})}"></div>
                             <div th:if="${msg.reactions != null and !msg.reactions.isEmpty()}" class="message-reactions">
                                 <button th:each="r : ${msg.reactions}" type="button"
                                         class="reaction"
@@ -516,7 +517,6 @@
                                     <span class="reaction-count" th:text="${r.count}">1</span>
                                 </button>
                             </div>
-                            <div th:replace="~{fragments/attachments :: tray(${msg.attachments})}"></div>
                             <button th:if="${msg.replyCount > 0}" type="button"
                                     class="thread-indicator"
                                     th:attr="data-count=${msg.replyCount}"
