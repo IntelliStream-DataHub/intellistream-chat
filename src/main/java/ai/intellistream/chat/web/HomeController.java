@@ -178,7 +178,8 @@ public class HomeController {
         model.addAttribute("pinCount", pinCount);
         model.addAttribute("notifyLevel", membershipOpt.map(ai.intellistream.chat.domain.ChannelMember::getNotifyLevel).orElse(null));
         model.addAttribute("notifyDefault", notificationPreferences.accountDefault(me));
-        model.addAttribute("emailNotify", member ? notificationPreferences.emailFor(channel, me) : null);
+        model.addAttribute("emailNotify",
+                membershipOpt.map(m -> notificationPreferences.emailFor(m, me)).orElse(null));
         model.addAttribute("accountEmailDefault", notificationPreferences.accountEmailDefault(me));
         model.addAttribute("centeredOnAnchor", centeredOnAnchor);
         model.addAttribute("anchorMessageId", centeredOnAnchor ? anchorMessageId : null);

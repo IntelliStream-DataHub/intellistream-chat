@@ -119,6 +119,12 @@ class MailConfigurationTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("from");
 
+        var groupFrom = validProps(MailSecurity.STARTTLS, 587);
+        groupFrom.setFrom("team: a@example.com, b@example.com;");
+        assertThatThrownBy(groupFrom::validateIfEnabled)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("group");
+
         var tooFastPoll = new MailProperties();
         tooFastPoll.setPollMs(1000L);
         assertThatThrownBy(tooFastPoll::validateIfEnabled)

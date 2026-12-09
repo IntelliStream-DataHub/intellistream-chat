@@ -49,9 +49,3 @@ update channel_members
 create index if not exists ix_messages_live_created_channel
     on messages (created_at, channel_id)
     where deleted_at is null;
-
--- Lets the periodic unread-email sweep find channels with recent live messages via an index-only
--- range scan on the hot tail instead of scanning all channel_members for quiet channels.
-create index if not exists ix_messages_live_created_channel
-    on messages (created_at, channel_id)
-    where deleted_at is null;

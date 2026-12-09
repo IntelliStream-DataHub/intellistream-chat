@@ -207,6 +207,11 @@ public class NotificationPreferenceService {
         return toChannelEmailDto(membership, user);
     }
 
+    /** Zero-query overload when the caller already loaded {@code membership}. */
+    public EmailNotifyDto emailFor(ChannelMember membership, User user) {
+        return toChannelEmailDto(membership, user);
+    }
+
     /** Update per-channel unread-email preference for {@code user}. */
     @Transactional
     public EmailNotifyDto setEmailFor(Channel channel, User user, Boolean enabled,
