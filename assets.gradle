@@ -66,6 +66,8 @@ def assetBundles = [
 		[name: 'secret-view',      type: 'js',       manifest: 'js/secret-view.manifest.js',      output: 'js/secret-view.bundle.min.js'],
 		// Full-page search results (/search) — top-bar chrome only, no message feed.
 		[name: 'search',           type: 'js',       manifest: 'js/search.manifest.js',           output: 'js/search.bundle.min.js'],
+		// Interactive OpenAPI / Redoc reference page (/api-docs).
+		[name: 'api-docs',         type: 'js',       manifest: 'js/api-docs.manifest.js',         output: 'js/api-docs.bundle.min.js'],
 		// Site stylesheet (vendor highlight.js themes stay separate — theme-loader.js picks one
 		// at runtime per user theme).
 		[name: 'app',              type: 'css',      manifest: 'css/app.manifest.css',            output: 'css/app.bundle.min.css'],

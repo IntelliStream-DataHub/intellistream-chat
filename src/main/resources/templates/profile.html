@@ -311,7 +311,9 @@
                 Connect AI agents, scripts, or CI jobs to the REST API (<code>/api/**</code>) and
                 Model Context Protocol server (<code>/mcp</code>) using
                 <code>Authorization: Bearer &lt;key&gt;</code>. Keys act as your account for messaging
-                and search, never carry workspace-admin powers, and cannot manage other keys.
+                and search, never carry workspace-admin powers, and cannot manage other keys.<span th:if="${apiDocsEnabled}">
+                Browse the interactive <a th:href="@{/api-docs}">API &amp; MCP reference</a>
+                (<a th:href="@{/openapi.yaml}">openapi.yaml</a>).</span>
             </p>
             <p class="profile-help" th:if="${!apiKeysEnabled}">
                 Personal API keys are currently disabled on this server.

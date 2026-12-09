@@ -57,6 +57,7 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -142,6 +143,8 @@ class ApiKeySecurityChainTest {
         @GetMapping("/ws") String ws() { return "ws-ok"; }
         @GetMapping("/admin") String adminRoot() { return "admin-ok"; }
         @GetMapping("/admin/settings") String adminSettings() { return "admin-settings"; }
+        @GetMapping("/api-docs") String apiDocs() { return "api-docs-ok"; }
+        @GetMapping("/openapi.yaml") String openApiYaml() { return "openapi: 3.1.0"; }
     }
 
     @Autowired WebApplicationContext context;
@@ -297,5 +300,22 @@ class ApiKeySecurityChainTest {
         // Blank "Authorization: Bearer " on /api/** stays on apiFilterChain (401), not web chain (302).
         mvc.perform(get("/api/channels").header("Authorization", "Bearer "))
                 .andExpect(status().isUnauthorized());
+
+        // Interactive API docs and OpenAPI spec are publicly reachable on GET and HEAD with strict
+        // CSP, while mutating methods remain protected.
+        mvc.perform(get("/api-docs"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Security-Policy",
+                        org.hamcrest.Matchers.containsString("script-src 'self';")))
+                .andExpect(header().string("X-Frame-Options", "DENY"));
+        mvc.perform(head("/api-docs"))
+                .andExpect(status().isOk());
+        mvc.perform(get("/openapi.yaml"))
+                .andExpect(status().isOk())
+                .andExpect(content().string("openapi: 3.1.0"));
+        mvc.perform(head("/openapi.yaml"))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api-docs"))
+                .andExpect(status().isForbidden());
     }
 }

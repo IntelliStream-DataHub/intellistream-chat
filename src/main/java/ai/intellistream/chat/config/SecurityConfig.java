@@ -279,6 +279,10 @@ public class SecurityConfig {
                         // /login is a redirect into the Keycloak round-trip (LoginRedirectConfig),
                         // reachable signed out or in, so it must not itself trigger the round-trip.
                         .requestMatchers(HttpMethod.GET, "/login").permitAll()
+                        // Interactive Redoc API reference and OpenAPI 3.1 spec (public read-only
+                        // documentation; can be switched off via ichat.api-docs.enabled=false).
+                        .requestMatchers(HttpMethod.GET, "/api-docs", "/openapi.yaml").permitAll()
+                        .requestMatchers(HttpMethod.HEAD, "/api-docs", "/openapi.yaml").permitAll()
                         // One-time secrets: the page a link opens, and the two calls it makes. A
                         // secret may be meant for someone with no account, and a signed-in person
                         // arriving from an email carries no session cookie on that first navigation

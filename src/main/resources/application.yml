@@ -72,7 +72,7 @@ server:
     min-response-size: 1024
     # Deliberately omit text/html so CSRF-bearing HTML responses (e.g. /search with reflected q)
     # cannot become a BREACH compression oracle.
-    mime-types: application/json,text/css,application/javascript,text/javascript,image/svg+xml,text/plain
+    mime-types: application/json,application/yaml,text/css,application/javascript,text/javascript,image/svg+xml,text/plain
   # Default binds localhost only — safe for any environment, including a misconfigured
   # production deploy that forgot to set SERVER_ADDRESS. The dev profile overrides this
   # to the maintainer's LAN IP so phones / other devices can reach the app during
@@ -313,6 +313,10 @@ ichat:
 
   mcp:
     enabled: ${ICHAT_MCP_ENABLED:true}
+
+  # Interactive Redoc API reference (/api-docs) and OpenAPI 3.1 spec (/openapi.yaml).
+  api-docs:
+    enabled: ${ICHAT_API_DOCS_ENABLED:true}
 
   # Optional Vault / OpenBao secret backend. Off by default — the env-var → application.yml
   # default chain handles credentials. When enabled=true, VaultEnvironmentPostProcessor reads

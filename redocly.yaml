@@ -1,0 +1,26 @@
+# Redocly configuration for IntelliStream Chat API documentation.
+# Lint:       npx @redocly/cli lint
+# Build docs: ./docs/build-api-docs.sh
+
+apis:
+  main:
+    root: src/main/resources/openapi/openapi.yaml
+
+telemetry: off
+
+openapi:
+  scrollYOffset: 54
+
+extends:
+  - recommended
+
+rules:
+  no-unused-components: warn
+  security-defined: error
+  # Spring MVC cleanly distinguishes literal `/api/conversations/messages/{messageId}` from numeric
+  # `/api/conversations/{id}/...`, so OpenAPI's static template-ambiguity heuristic does not apply.
+  no-ambiguous-paths: off
+  # GET /mcp intentionally returns 405 (stateless Streamable HTTP MCP spec), and public health/session
+  # probes never return 4xx.
+  operation-2xx-response: off
+  operation-4xx-response: off

@@ -53,6 +53,7 @@ public class ProfileController {
     private final NotificationPreferenceService notificationPreferences;
     private final ApiKeyService apiKeyService;
     private final boolean mcpEnabled;
+    private final boolean apiDocsEnabled;
 
     @Autowired
     public ProfileController(CurrentUser currentUser,
@@ -61,7 +62,8 @@ public class ProfileController {
                              TimeFormats timeFormats,
                              NotificationPreferenceService notificationPreferences,
                              ObjectProvider<ApiKeyService> apiKeyServiceProvider,
-                             @Value("${ichat.mcp.enabled:true}") boolean mcpEnabled) {
+                             @Value("${ichat.mcp.enabled:true}") boolean mcpEnabled,
+                             @Value("${ichat.api-docs.enabled:true}") boolean apiDocsEnabled) {
         this.currentUser = currentUser;
         this.userService = userService;
         this.users = users;
@@ -69,13 +71,14 @@ public class ProfileController {
         this.notificationPreferences = notificationPreferences;
         this.apiKeyService = apiKeyServiceProvider == null ? null : apiKeyServiceProvider.getIfAvailable();
         this.mcpEnabled = mcpEnabled;
+        this.apiDocsEnabled = apiDocsEnabled;
     }
 
     public ProfileController(CurrentUser currentUser,
                              UserService userService,
                              UserRepository users,
                              TimeFormats timeFormats) {
-        this(currentUser, userService, users, timeFormats, null, null, true);
+        this(currentUser, userService, users, timeFormats, null, null, true, true);
     }
 
     @GetMapping("/profile")
@@ -108,6 +111,7 @@ public class ProfileController {
             var now = Instant.now();
             model.addAttribute("apiKeysEnabled", apiKeyService.isEnabled());
             model.addAttribute("mcpEnabled", mcpEnabled);
+            model.addAttribute("apiDocsEnabled", apiDocsEnabled);
             model.addAttribute("apiKeys", apiKeyService.listForUser(me).stream()
                     .map(k -> ApiKeyDto.from(k, now))
                     .toList());
