@@ -61,7 +61,7 @@ public class PresenceAwaySweeper {
     private final PresenceTracker tracker;
     private final PresenceService presenceService;
     private final UserRepository users;
-    private final SimpMessagingTemplate broker;
+    private final PresenceBroadcaster broadcaster;
 
     /**
      * The last idle-state we told everybody about, per user. Not the last state we computed —
@@ -70,14 +70,22 @@ public class PresenceAwaySweeper {
      */
     private final ConcurrentHashMap<String, Boolean> published = new ConcurrentHashMap<>();
 
+    @org.springframework.beans.factory.annotation.Autowired
+    public PresenceAwaySweeper(PresenceTracker tracker,
+                               PresenceService presenceService,
+                               UserRepository users,
+                               PresenceBroadcaster broadcaster) {
+        this.tracker = tracker;
+        this.presenceService = presenceService;
+        this.users = users;
+        this.broadcaster = broadcaster;
+    }
+
     public PresenceAwaySweeper(PresenceTracker tracker,
                                PresenceService presenceService,
                                UserRepository users,
                                SimpMessagingTemplate broker) {
-        this.tracker = tracker;
-        this.presenceService = presenceService;
-        this.users = users;
-        this.broker = broker;
+        this(tracker, presenceService, users, PresenceBroadcaster.immediate(broker));
     }
 
     /**
@@ -116,9 +124,7 @@ public class PresenceAwaySweeper {
         // Batch all transitioned users in chunks instead of 2 sequential DB queries per user.
         for (int from = 0; from < transitioned.size(); from += BATCH_SIZE) {
             var chunk = transitioned.subList(from, Math.min(from + BATCH_SIZE, transitioned.size()));
-            for (var dto : presenceService.presenceFor(chunk)) {
-                broker.convertAndSend("/topic/presence", dto);
-            }
+            broadcaster.publishAll(presenceService.presenceFor(chunk));
         }
     }
 }

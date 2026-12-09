@@ -57,11 +57,16 @@ public class ChannelAlertPublisher {
     private static final Logger log = LoggerFactory.getLogger(ChannelAlertPublisher.class);
     private static final int PREVIEW_CHARS = 200;
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    private static final org.springframework.messaging.MessageHeaders JSON_MESSAGE_HEADERS =
+            new org.springframework.messaging.MessageHeaders(Map.of(
+                    org.springframework.messaging.MessageHeaders.CONTENT_TYPE,
+                    org.springframework.util.MimeTypeUtils.APPLICATION_JSON));
 
     private final ChannelAccessCache accessCache;
     private final ChannelMemberRepository memberRepository;
     private final PresenceTracker presenceTracker;
     private final SimpMessagingTemplate broker;
+    private final tools.jackson.databind.ObjectMapper objectMapper;
     private final java.util.concurrent.Executor executor;
     private final ExecutorService ownedExecutor;
     private final org.springframework.transaction.support.TransactionTemplate primaryTx;
@@ -71,10 +76,12 @@ public class ChannelAlertPublisher {
                                  ChannelMemberRepository memberRepository,
                                  PresenceTracker presenceTracker,
                                  SimpMessagingTemplate broker,
+                                 org.springframework.beans.factory.ObjectProvider<tools.jackson.databind.ObjectMapper> objectMapperProvider,
                                  org.springframework.beans.factory.ObjectProvider<org.springframework.transaction.PlatformTransactionManager> txManagerProvider,
                                  @org.springframework.beans.factory.annotation.Value("${ichat.alerts.threads:4}") int threads,
                                  @org.springframework.beans.factory.annotation.Value("${ichat.alerts.queue-capacity:16384}") int queueCapacity) {
         this(accessCache, memberRepository, presenceTracker, broker,
+                objectMapperProvider == null ? null : objectMapperProvider.getIfAvailable(),
                 txManagerProvider == null ? null : txManagerProvider.getIfAvailable(),
                 new ThreadPoolExecutor(
                         Math.max(1, threads), Math.max(1, threads), 60L, TimeUnit.SECONDS,
@@ -95,13 +102,25 @@ public class ChannelAlertPublisher {
                           SimpMessagingTemplate broker,
                           org.springframework.transaction.PlatformTransactionManager txManager,
                           java.util.concurrent.Executor executor) {
-        this(accessCache, memberRepository, presenceTracker, broker, txManager, executor, false);
+        this(accessCache, memberRepository, presenceTracker, broker, null, txManager, executor, false);
+    }
+
+    /** Test constructor allowing pre-serialization verification with a supplied ObjectMapper. */
+    ChannelAlertPublisher(ChannelAccessCache accessCache,
+                          ChannelMemberRepository memberRepository,
+                          PresenceTracker presenceTracker,
+                          SimpMessagingTemplate broker,
+                          tools.jackson.databind.ObjectMapper objectMapper,
+                          org.springframework.transaction.PlatformTransactionManager txManager,
+                          java.util.concurrent.Executor executor) {
+        this(accessCache, memberRepository, presenceTracker, broker, objectMapper, txManager, executor, false);
     }
 
     private ChannelAlertPublisher(ChannelAccessCache accessCache,
                                   ChannelMemberRepository memberRepository,
                                   PresenceTracker presenceTracker,
                                   SimpMessagingTemplate broker,
+                                  tools.jackson.databind.ObjectMapper objectMapper,
                                   org.springframework.transaction.PlatformTransactionManager txManager,
                                   java.util.concurrent.Executor executor,
                                   boolean ownsExecutor) {
@@ -109,6 +128,7 @@ public class ChannelAlertPublisher {
         this.memberRepository = memberRepository;
         this.presenceTracker = presenceTracker;
         this.broker = broker;
+        this.objectMapper = objectMapper;
         this.executor = executor;
         this.ownedExecutor = ownsExecutor && executor instanceof ExecutorService es ? es : null;
         // Non-readOnly TransactionTemplate forces membership cache fills onto the primary DB so a
@@ -175,13 +195,16 @@ public class ChannelAlertPublisher {
             payload.put("mentions", dto.mentions() != null ? dto.mentions() : List.of());
             payload.put("threadParticipants", dto.threadParticipants() != null ? dto.threadParticipants() : List.of());
 
+            // Serialize once before the fan-out loop so an N-member room pays one Jackson encode
+            // instead of N identical serializations.
+            byte[] preEncoded = encodeOnce(payload);
             var author = dto.authorUsername();
             var smaller = members.size() <= online.size() ? members : online;
             var larger = members.size() <= online.size() ? online : members;
             for (var username : smaller) {
                 if (!larger.contains(username)) continue;
                 if (username.equals(author)) continue;
-                broker.convertAndSendToUser(username, "/queue/channel-alerts", payload);
+                sendAlert(username, payload, preEncoded);
             }
         } catch (RuntimeException ex) {
             log.warn("Could not publish channel alerts for channel {}", dto.channelId(), ex);
@@ -197,14 +220,43 @@ public class ChannelAlertPublisher {
                     : accessCache.memberUsernames(channelId, this::loadMembersPrimary);
             if (members.isEmpty()) return;
 
+            byte[] preEncoded = encodeOnce(event);
             var smaller = members.size() <= online.size() ? members : online;
             var larger = members.size() <= online.size() ? online : members;
             for (var username : smaller) {
                 if (!larger.contains(username)) continue;
-                broker.convertAndSendToUser(username, "/queue/channel-alerts", event);
+                sendAlert(username, event, preEncoded);
             }
         } catch (RuntimeException ex) {
             log.warn("Could not publish channel lifecycle alert for channel {}", channelId, ex);
+        }
+    }
+
+    private byte[] encodeOnce(Object payload) {
+        if (objectMapper == null) return null;
+        try {
+            return objectMapper.writeValueAsBytes(payload);
+        } catch (RuntimeException ex) {
+            log.debug("Falling back to template conversion for channel alert: {}", ex.toString());
+            return null;
+        }
+    }
+
+    private void sendAlert(String username, Object fallbackPayload, byte[] preEncoded) {
+        if (preEncoded != null) {
+            // Bypass SimpMessagingTemplate's CompositeMessageConverter: passing byte[] with
+            // application/json to convertAndSendToUser skips ByteArrayMessageConverter
+            // (application/octet-stream) and hits JacksonJsonMessageConverter, which Base64-encodes
+            // the bytes into a JSON string. Sending a pre-built Message<byte[]> delivers raw UTF-8
+            // JSON directly to UserDestinationMessageHandler with zero per-recipient encoding.
+            var prefix = broker.getUserDestinationPrefix();
+            if (prefix == null) prefix = "/user/";
+            var safeUser = org.springframework.util.StringUtils.replace(username, "/", "%2F");
+            var msg = org.springframework.messaging.support.MessageBuilder.createMessage(
+                    preEncoded, JSON_MESSAGE_HEADERS);
+            broker.send(prefix + safeUser + "/queue/channel-alerts", msg);
+        } else {
+            broker.convertAndSendToUser(username, "/queue/channel-alerts", fallbackPayload);
         }
     }
 

@@ -65,6 +65,9 @@ window.ChatSession = (function () {
     if (announced) return;
     announced = true;
     stop();
+    // Tear down any live STOMP / SharedWorker socket immediately so a signed-out or
+    // account-switched tab stops receiving frames rather than staying attached.
+    window.dispatchEvent(new CustomEvent('chat:signed-out'));
 
     const bar = document.createElement('div');
     bar.id = 'session-lost';

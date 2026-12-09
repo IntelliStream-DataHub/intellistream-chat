@@ -57,7 +57,7 @@ public class PresenceWebSocketController {
     private final PresenceTracker tracker;
     private final PresenceService presenceService;
     private final CurrentUser currentUser;
-    private final SimpMessagingTemplate broker;
+    private final PresenceBroadcaster broadcaster;
     private final RateLimiter rateLimiter;
     private final PresenceAwaySweeper awaySweeper;
 
@@ -65,13 +65,13 @@ public class PresenceWebSocketController {
     public PresenceWebSocketController(PresenceTracker tracker,
                                        PresenceService presenceService,
                                        CurrentUser currentUser,
-                                       SimpMessagingTemplate broker,
+                                       PresenceBroadcaster broadcaster,
                                        RateLimiter rateLimiter,
                                        PresenceAwaySweeper awaySweeper) {
         this.tracker = tracker;
         this.presenceService = presenceService;
         this.currentUser = currentUser;
-        this.broker = broker;
+        this.broadcaster = broadcaster;
         this.rateLimiter = rateLimiter;
         this.awaySweeper = awaySweeper;
     }
@@ -80,8 +80,17 @@ public class PresenceWebSocketController {
                                        PresenceService presenceService,
                                        CurrentUser currentUser,
                                        SimpMessagingTemplate broker,
+                                       RateLimiter rateLimiter,
+                                       PresenceAwaySweeper awaySweeper) {
+        this(tracker, presenceService, currentUser, PresenceBroadcaster.immediate(broker), rateLimiter, awaySweeper);
+    }
+
+    public PresenceWebSocketController(PresenceTracker tracker,
+                                       PresenceService presenceService,
+                                       CurrentUser currentUser,
+                                       SimpMessagingTemplate broker,
                                        RateLimiter rateLimiter) {
-        this(tracker, presenceService, currentUser, broker, rateLimiter, null);
+        this(tracker, presenceService, currentUser, PresenceBroadcaster.immediate(broker), rateLimiter, null);
     }
 
     /**
@@ -111,7 +120,7 @@ public class PresenceWebSocketController {
             if (awaySweeper != null) {
                 awaySweeper.markActive(username);
             }
-            broker.convertAndSend("/topic/presence", presenceService.presenceFor(user));
+            broadcaster.publish(presenceService.presenceFor(user));
         }
     }
 

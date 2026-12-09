@@ -47,16 +47,24 @@ public class PresenceEventListener {
     private final PresenceTracker tracker;
     private final PresenceService presenceService;
     private final UserRepository userRepository;
-    private final SimpMessagingTemplate broker;
+    private final PresenceBroadcaster broadcaster;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public PresenceEventListener(PresenceTracker tracker,
+                                 PresenceService presenceService,
+                                 UserRepository userRepository,
+                                 PresenceBroadcaster broadcaster) {
+        this.tracker = tracker;
+        this.presenceService = presenceService;
+        this.userRepository = userRepository;
+        this.broadcaster = broadcaster;
+    }
 
     public PresenceEventListener(PresenceTracker tracker,
                                  PresenceService presenceService,
                                  UserRepository userRepository,
                                  SimpMessagingTemplate broker) {
-        this.tracker = tracker;
-        this.presenceService = presenceService;
-        this.userRepository = userRepository;
-        this.broker = broker;
+        this(tracker, presenceService, userRepository, PresenceBroadcaster.immediate(broker));
     }
 
     @EventListener
@@ -68,7 +76,7 @@ public class PresenceEventListener {
             // First session for this user — load their persisted status (if any) and announce.
             // presenceFor derives the kind from the backdated stamp, so a reconnecting background
             // tab announces itself as AWAY rather than ACTIVE.
-            broker.convertAndSend("/topic/presence", presenceService.presenceFor(user));
+            broadcaster.publish(presenceService.presenceFor(user));
         });
     }
 
@@ -99,7 +107,7 @@ public class PresenceEventListener {
             if (!tracker.disconnect(user.getUsername(), sessionId)) return;
             // Last session closed — broadcast offline. Custom status stays in the DB; we strip it
             // from the wire here because clients render online/offline as the primary signal.
-            broker.convertAndSend("/topic/presence", PresenceDto.offline(user.getUsername()));
+            broadcaster.publish(PresenceDto.offline(user.getUsername()));
         });
     }
 

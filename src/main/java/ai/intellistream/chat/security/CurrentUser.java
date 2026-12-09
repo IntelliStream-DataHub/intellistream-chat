@@ -121,7 +121,13 @@ public class CurrentUser {
         }
         var principal = auth.getPrincipal();
         User user;
-        if (principal instanceof OidcUser oidc) {
+        if (auth instanceof ai.intellistream.chat.config.DomainHandleHandshakeHandler.StompPrincipal sp) {
+            user = sp.subject() != null
+                    ? users.findBySubject(sp.subject())
+                            .orElseThrow(() -> new AccessDeniedException("Unknown user"))
+                    : users.findByUsernameIgnoreCase(sp.getName())
+                            .orElseThrow(() -> new AccessDeniedException("Unknown user"));
+        } else if (principal instanceof OidcUser oidc) {
             user = userService.findUnchanged(UserService.claimsOf(oidc))
                     .orElseGet(() -> userService.provisionFromOidc(oidc));
         } else if (auth instanceof JwtAuthenticationToken jwtAuth) {
@@ -212,6 +218,9 @@ public class CurrentUser {
      */
     public static String subjectOf(Authentication auth) {
         if (auth == null) return null;
+        if (auth instanceof ai.intellistream.chat.config.DomainHandleHandshakeHandler.StompPrincipal sp) {
+            return sp.subject();
+        }
         if (auth.getPrincipal() instanceof OidcUser oidc) return oidc.getSubject();
         if (auth instanceof JwtAuthenticationToken jwtAuth) return jwtAuth.getToken().getSubject();
         if (auth.getPrincipal() instanceof Jwt jwt) return jwt.getSubject();

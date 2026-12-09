@@ -1089,10 +1089,13 @@ presenceMenu.init();
     // Presence.stompOptions() is not optional: it is the worker-driven heartbeat that keeps this
     // socket alive in a background tab, and the idle-ms header that keeps a reconnect from reading
     // as activity. Same shape as conversation.js; keep the two identical.
-    const stomp = new StompJs.Client(Object.assign({
+    const stompOpts = Object.assign({
       brokerURL: wsUrl,
       reconnectDelay: 4000,
-    }, window.Presence ? window.Presence.stompOptions() : {}));
+    }, window.Presence ? window.Presence.stompOptions() : {});
+    const stomp = window.SharedStomp
+        ? window.SharedStomp.create(stompOpts)
+        : new StompJs.Client(stompOpts);
 
     const myUsername = meta('me-username');
     let stompConnectedBefore = false;
@@ -1934,15 +1937,21 @@ presenceMenu.init();
     for (let i = 0; i < dropCount; i++) {
       rows[i].remove();
     }
-    // Remove any orphaned leading day dividers left with no message under them.
-    let firstMsg = messagesEl.querySelector(':scope > li.message');
-    while (firstMsg && firstMsg.previousElementSibling
-        && firstMsg.previousElementSibling.classList.contains('day-divider')) {
-      const prev = firstMsg.previousElementSibling;
-      if (prev.dataset.day === firstMsg.dataset.day) break;
-      prev.remove();
-    }
+    // Remove all leading day dividers before the new first message, then ensure the new top row
+    // is never left headless (.grouped) and carries its own day divider.
+    const firstMsg = messagesEl.querySelector(':scope > li.message');
     if (firstMsg) {
+      let cursor = firstMsg.previousElementSibling;
+      while (cursor) {
+        const prev = cursor.previousElementSibling;
+        if (cursor.classList.contains('day-divider')) cursor.remove();
+        cursor = prev;
+      }
+      firstMsg.classList.remove('grouped');
+      firstMsg.classList.add('first-of-day');
+      if (firstMsg.dataset.createdAt) {
+        messagesEl.insertBefore(buildDayDividerLi(new Date(firstMsg.dataset.createdAt)), firstMsg);
+      }
       oldestLoadedAt = firstMsg.dataset.createdAt || oldestLoadedAt;
       if (infiniteScrollDone) {
         infiniteScrollDone = false;

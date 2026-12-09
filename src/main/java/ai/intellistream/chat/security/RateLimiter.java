@@ -89,6 +89,10 @@ public class RateLimiter {
     @org.springframework.beans.factory.annotation.Value("${ichat.ratelimit.enabled:true}")
     private boolean enabled = true;
 
+    public boolean isEnabled() {
+        return enabled;
+    }
+
     public boolean tryAcquire(String key, String action, int limit, Duration window) {
         if (!enabled) return true;
         var bucketKey = key + "|" + action;

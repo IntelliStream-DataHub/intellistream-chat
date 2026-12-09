@@ -224,6 +224,8 @@
    */
   function stompOptions() {
     return {
+      heartbeatIncoming: 25_000,
+      heartbeatOutgoing: 25_000,
       heartbeatStrategy: 'worker',
       beforeConnect: (client) => {
         client.connectHeaders = { 'idle-ms': String(Math.max(0, Date.now() - lastInputAt)) };
@@ -238,8 +240,13 @@
     // send here; the first real input will do it.
     stompClient.subscribe('/topic/presence', (frame) => {
       try {
-        const dto = JSON.parse(frame.body);
-        update(dto);
+        // Accept both single PresenceDto objects and coalesced batches from PresenceBroadcaster.
+        const payload = JSON.parse(frame.body);
+        if (Array.isArray(payload)) {
+          payload.forEach((dto) => update(dto));
+        } else {
+          update(payload);
+        }
       } catch (e) {
         // Ignore malformed frames.
       }

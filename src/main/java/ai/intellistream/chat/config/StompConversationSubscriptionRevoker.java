@@ -74,8 +74,8 @@ public class StompConversationSubscriptionRevoker implements ConversationSubscri
         if (sessionIds.isEmpty()) {
             return;
         }
-        int revoked = StompSubscriptionSweeper.sweep(userRegistry, clientInboundChannel,
-                "/topic/conversations/" + conversationId, sessionIds::contains);
+        int revoked = StompSubscriptionSweeper.sweepUser(userRegistry, clientInboundChannel,
+                sessions.usernamesFor(userId), "/topic/conversations/" + conversationId, sessionIds);
         if (revoked > 0) {
             log.debug("Revoked {} live subscription(s) on conversation {} for user {}",
                     revoked, conversationId, userId);

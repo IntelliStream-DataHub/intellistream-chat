@@ -22,6 +22,7 @@
 //= require hovercard.js
 //= require notifications.js
 //= require mention-inbox.js
+//= require shared-stomp.js
 //= require presence.js
 //= require connection-status.js
 //= require idle-logout.js

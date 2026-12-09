@@ -147,11 +147,14 @@ public class SecurityConfig {
      */
     @Bean
     @Order(2)
-    public SecurityFilterChain webFilterChain(HttpSecurity http,
-                                              ClientRegistrationRepository clientRegistrationRepository,
-                                              SuspensionEnforcementFilter suspensionFilter,
-                                              @Value("${spring.security.oauth2.client.provider.keycloak.issuer-uri}")
-                                              String keycloakIssuerUri) throws Exception {
+    public SecurityFilterChain webFilterChain(
+            HttpSecurity http,
+            ClientRegistrationRepository clientRegistrationRepository,
+            SuspensionEnforcementFilter suspensionFilter,
+            org.springframework.beans.factory.ObjectProvider<ai.intellistream.chat.moderation.SuspendedSessionEvictor> sessionEvictor,
+            org.springframework.beans.factory.ObjectProvider<ai.intellistream.chat.repository.UserRepository> userRepository,
+            @Value("${spring.security.oauth2.client.provider.keycloak.issuer-uri}")
+            String keycloakIssuerUri) throws Exception {
         // Fail here rather than at the first login attempt. A blank client secret is a valid
         // property value, so without this the app starts, reports healthy, and then nobody can
         // sign in — see OidcClientSecretCheck.
@@ -268,11 +271,12 @@ public class SecurityConfig {
                         .authorizationEndpoint(ep -> ep.authorizationRequestResolver(registrationResolver))
                         .userInfoEndpoint(uie -> uie.userAuthoritiesMapper(keycloakAuthoritiesMapper()))
                         .successHandler(loginSuccessHandler(requestCache)))
-                // Single sign-out: hit Keycloak's end-session endpoint after clearing our session,
-                // then bounce back to the landing page. Without this, the OIDC SSO session stays
-                // alive and the next /oauth2/authorization/keycloak round-trip would silently
-                // re-authenticate the user.
-                .logout(lo -> lo.logoutSuccessHandler(oidcLogoutSuccessHandler(clientRegistrationRepository)))
+                // Single sign-out: close any live WebSocket sessions for this user immediately so
+                // background tabs / SharedWorkers cannot keep receiving private frames after logout,
+                // then hit Keycloak's end-session endpoint and bounce back to the landing page.
+                .logout(lo -> lo
+                        .addLogoutHandler(websocketLogoutHandler(sessionEvictor, userRepository))
+                        .logoutSuccessHandler(oidcLogoutSuccessHandler(clientRegistrationRepository)))
                 // See the note on the API chain. The filter lets the login and logout endpoints
                 // through, so a suspended user can still sign out of a session they can't use.
                 .addFilterAfter(suspensionFilter, AuthorizationFilter.class);
@@ -498,5 +502,30 @@ public class SecurityConfig {
         if (!(isApi || isWs)) return false;
         var auth = request.getHeader("Authorization");
         return auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7);
+    }
+
+    /**
+     * Best-effort WebSocket teardown on HTTP logout so background tabs / SharedWorkers cannot keep
+     * receiving private frames after sign-out. Exceptions are logged and swallowed so a transient
+     * DB error never aborts sign-out or skips Keycloak's end-session redirect.
+     */
+    static org.springframework.security.web.authentication.logout.LogoutHandler websocketLogoutHandler(
+            org.springframework.beans.factory.ObjectProvider<ai.intellistream.chat.moderation.SuspendedSessionEvictor> sessionEvictor,
+            org.springframework.beans.factory.ObjectProvider<ai.intellistream.chat.repository.UserRepository> userRepository) {
+        var log = org.slf4j.LoggerFactory.getLogger(SecurityConfig.class);
+        return (req, res, auth) -> {
+            try {
+                var evictor = sessionEvictor == null ? null : sessionEvictor.getIfAvailable();
+                var users = userRepository == null ? null : userRepository.getIfAvailable();
+                var subject = ai.intellistream.chat.security.CurrentUser.subjectOf(auth);
+                if (evictor != null && users != null && subject != null) {
+                    users.findBySubject(subject).ifPresent(u -> evictor.closeAllFor(
+                            u.getId(),
+                            org.springframework.web.socket.CloseStatus.NORMAL.withReason("Logged out")));
+                }
+            } catch (RuntimeException e) {
+                log.warn("Could not close WebSocket sessions during logout; proceeding with sign-out", e);
+            }
+        };
     }
 }

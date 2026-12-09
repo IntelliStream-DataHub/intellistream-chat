@@ -260,6 +260,16 @@ function buildMenu() {
     signOut.innerHTML = '<span class="presence-menu-label">Sign out</span>';
     signOut.addEventListener('click', () => {
         closeMenu();
+        // Notify any SharedWorker STOMP tabs immediately before programmatic .submit() (which
+        // bypasses DOM 'submit' listeners), so no live socket lingers across open tabs.
+        if (typeof BroadcastChannel === 'function') {
+            try {
+                const bc = new BroadcastChannel('ichat-session');
+                bc.postMessage({ type: 'logout' });
+                bc.close();
+            } catch (_) { /* ignore */ }
+        }
+        window.dispatchEvent(new CustomEvent('chat:signed-out'));
         document.getElementById('logout-form')?.submit();
     });
     menu.appendChild(signOut);

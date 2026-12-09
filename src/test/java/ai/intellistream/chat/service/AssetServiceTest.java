@@ -54,8 +54,9 @@ class AssetServiceTest {
         // the rest mirror the manifest's declared order.
         assertEquals("/js/theme-loader.js", sources.getFirst());
         // Tracks chat.manifest.js (emoji-data and calls split into on-demand / conditional bundles).
-        assertEquals(11, sources.size());
+        assertEquals(12, sources.size());
         assertTrue(sources.contains("/js/chat-kit.js"), sources.toString());
+        assertTrue(sources.contains("/js/shared-stomp.js"), sources.toString());
         // time-format.js must precede chat-kit.js: ChatKit's date helpers delegate to window.ChatTime
         // at definition time, so a bundle that ordered them the other way would throw on load.
         assertTrue(sources.indexOf("/js/time-format.js") < sources.indexOf("/js/chat-kit.js"),

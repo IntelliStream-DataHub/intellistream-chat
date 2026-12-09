@@ -81,6 +81,42 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
      * see {@code ChatWebSocketController.sessionUser}.
      */
     public static final String SESSION_USER_KEY = "intellistream.chatUser";
+    private static final String SUBSCRIBE_BUDGET_KEY = "intellistream.subBudget";
+    private static final int SUBSCRIBE_LIMIT_PER_MIN = 2000;
+    private static final long SUBSCRIBE_WINDOW_NANOS = java.time.Duration.ofMinutes(1).toNanos();
+
+    /**
+     * Per-session sliding-window counter stored directly on STOMP session attributes instead of in
+     * {@link RateLimiter}'s global map — avoids 100k transient CHM entries and post-disconnect
+     * pruning scans; GC'd automatically the moment the socket closes.
+     */
+    private static final class SubscribeBudget {
+        long windowStart = System.nanoTime();
+        int prevCount;
+        int currCount;
+
+        synchronized boolean tryAcquire() {
+            long now = System.nanoTime();
+            long elapsed = now - windowStart;
+            if (elapsed >= SUBSCRIBE_WINDOW_NANOS * 2) {
+                windowStart = now;
+                prevCount = 0;
+                currCount = 0;
+                elapsed = 0;
+            } else if (elapsed >= SUBSCRIBE_WINDOW_NANOS) {
+                windowStart += SUBSCRIBE_WINDOW_NANOS;
+                prevCount = currCount;
+                currCount = 0;
+                elapsed = now - windowStart;
+            }
+            double weight = (double) (SUBSCRIBE_WINDOW_NANOS - elapsed) / (double) SUBSCRIBE_WINDOW_NANOS;
+            if (currCount + prevCount * weight >= SUBSCRIBE_LIMIT_PER_MIN) {
+                return false;
+            }
+            currCount++;
+            return true;
+        }
+    }
 
     private final ChannelService channelService;
     private final ConversationService conversationService;
@@ -129,8 +165,8 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                             user = currentUser.resolve(principal);
                             sessionAttrs.put(SESSION_USER_KEY, user);
                         }
-                        // Tie the socket to the account so a later ban can hang up on it.
-                        evictor.bind(accessor.getSessionId(), user.getId());
+                        // Tie the socket to the account (and domain handle) so bans & revocations are O(1).
+                        evictor.bind(accessor.getSessionId(), user.getId(), user.getUsername());
                     }
                     // How long the tab has been untouched, so that a reconnect is not mistaken
                     // for a person arriving. Read here because this is where the CONNECT frame's
@@ -162,10 +198,22 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                 var matcher = isChannel ? CHANNEL_TOPIC.matcher(dest) : CONVERSATION_TOPIC.matcher(dest);
                 if (!matcher.matches()) return message;
 
-                var sessionId = accessor.getSessionId();
-                if (sessionId != null
-                        && !rateLimiter.tryAcquire(sessionId, "ws-subscribe", 2000, java.time.Duration.ofMinutes(1))) {
-                    return null;
+                var sessionAttrs = accessor.getSessionAttributes();
+                if (rateLimiter.isEnabled()) {
+                    if (sessionAttrs != null) {
+                        var budget = (SubscribeBudget) sessionAttrs.computeIfAbsent(
+                                SUBSCRIBE_BUDGET_KEY, k -> new SubscribeBudget());
+                        if (!budget.tryAcquire()) {
+                            return null;
+                        }
+                    } else {
+                        var sessionId = accessor.getSessionId();
+                        if (sessionId != null
+                                && !rateLimiter.tryAcquire(sessionId, "ws-subscribe",
+                                        SUBSCRIBE_LIMIT_PER_MIN, java.time.Duration.ofMinutes(1))) {
+                            return null;
+                        }
+                    }
                 }
 
                 var user = resolveCached(accessor);
@@ -204,7 +252,7 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
         }
         // Same binding as the CONNECT branch, for the session that got here without one — a socket
         // this interceptor has authorised must be a socket a ban can close.
-        evictor.bind(accessor.getSessionId(), user.getId());
+        evictor.bind(accessor.getSessionId(), user.getId(), user.getUsername());
         return user;
     }
 

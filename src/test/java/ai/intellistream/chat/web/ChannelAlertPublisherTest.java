@@ -187,4 +187,50 @@ class ChannelAlertPublisherTest {
         verify(broker).convertAndSendToUser("bob", "/queue/channel-alerts", event);
         verify(broker, never()).convertAndSendToUser(eq("offline-user"), eq("/queue/channel-alerts"), any());
     }
+
+    @Test
+    void preSerializesAlertJsonOnceAndSendsRawJsonObjectNotBase64ThroughRealTemplate() {
+        var spyMapper = org.mockito.Mockito.spy(tools.jackson.databind.json.JsonMapper.builder().build());
+        var sentMessages = new ArrayList<org.springframework.messaging.Message<?>>();
+        org.springframework.messaging.MessageChannel channel = (msg, timeout) -> {
+            sentMessages.add(msg);
+            return true;
+        };
+        var realBroker = new SimpMessagingTemplate(channel);
+        realBroker.setMessageConverter(new org.springframework.messaging.converter.CompositeMessageConverter(
+                List.of(
+                        new org.springframework.messaging.converter.StringMessageConverter(),
+                        new org.springframework.messaging.converter.ByteArrayMessageConverter(),
+                        new org.springframework.messaging.converter.JacksonJsonMessageConverter())));
+
+        var preEncodingPublisher = new ChannelAlertPublisher(
+                cache, memberRepo, presence, realBroker, spyMapper, txManager, Runnable::run);
+        presence.connect("alice", "s1");
+        presence.connect("bob", "s2");
+        presence.connect("carol", "s3");
+        presence.connect("dave", "s4");
+        when(memberRepo.findUsernamesByChannelId(55L))
+                .thenReturn(List.of("alice", "bob", "carol", "dave"));
+
+        preEncodingPublisher.alertMessage(sampleMessage(55L, 777L, "alice", "broadcast once"));
+
+        verify(spyMapper, times(1)).writeValueAsBytes(any());
+        assertThat(sentMessages).hasSize(3);
+        var destinations = sentMessages.stream()
+                .map(m -> (String) m.getHeaders().get(
+                        org.springframework.messaging.simp.SimpMessageHeaderAccessor.DESTINATION_HEADER))
+                .toList();
+        assertThat(destinations).containsExactlyInAnyOrder(
+                "/user/bob/queue/channel-alerts",
+                "/user/carol/queue/channel-alerts",
+                "/user/dave/queue/channel-alerts");
+        for (var msg : sentMessages) {
+            assertThat(msg.getPayload()).isInstanceOf(byte[].class);
+            var json = new String((byte[]) msg.getPayload(), java.nio.charset.StandardCharsets.UTF_8);
+            var tree = spyMapper.readTree(json);
+            assertThat(tree.isObject()).as("payload must be a JSON object, not a Base64 string: %s", json).isTrue();
+            assertThat(tree.get("type").asString()).isEqualTo("created");
+            assertThat(tree.get("preview").asString()).isEqualTo("broadcast once");
+        }
+    }
 }
