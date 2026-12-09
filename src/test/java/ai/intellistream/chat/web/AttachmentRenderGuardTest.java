@@ -148,4 +148,47 @@ class AttachmentRenderGuardTest {
                 .contains("replaceWith(card)")
                 .contains("markUnplayable(card)");
     }
+
+    @Test
+    void reactionsAlwaysRenderBelowAttachments() throws Exception {
+        // Server-rendered templates: attachment tray precedes the reaction tray.
+        for (var template : List.of("channels.html", "conversation.html")) {
+            var html = read(Path.of("src/main/resources/templates", template));
+            int attachIdx = html.indexOf("fragments/attachments :: tray");
+            int reactIdx = html.indexOf("class=\"message-reactions\"");
+            assertThat(attachIdx).as("%s attachment tray", template).isGreaterThanOrEqualTo(0);
+            assertThat(reactIdx).as("%s reaction tray", template).isGreaterThanOrEqualTo(0);
+            assertThat(attachIdx)
+                    .as("%s must render attachments above reactions", template)
+                    .isLessThan(reactIdx);
+        }
+
+        // Client-rendered JS paths (live feed, edit/reaction repaint, and thread panels):
+        // every pairing of buildAttachmentTray and renderReactionTray appends attachments first.
+        for (var page : List.of("chat/index.js", "conversation.js")) {
+            var code = codeOnly(read(JS.resolve(page)));
+            for (var fn : List.of("const buildMessageLi =", "const replaceMessageDom =", "const renderThreadMessage =")) {
+                var body = block(code, fn);
+                int pos = 0;
+                int pairs = 0;
+                while (true) {
+                    int attachIdx = body.indexOf("buildAttachmentTray(", pos);
+                    int reactIdx = body.indexOf("renderReactionTray(", pos);
+                    if (attachIdx < 0 && reactIdx < 0) break;
+                    assertThat(attachIdx)
+                            .as("%s %s pair %d must call buildAttachmentTray", page, fn, pairs)
+                            .isGreaterThanOrEqualTo(0);
+                    assertThat(reactIdx)
+                            .as("%s %s pair %d must call renderReactionTray", page, fn, pairs)
+                            .isGreaterThanOrEqualTo(0);
+                    assertThat(attachIdx)
+                            .as("%s %s pair %d must append attachments before reactions", page, fn, pairs)
+                            .isLessThan(reactIdx);
+                    pos = reactIdx + 1;
+                    pairs++;
+                }
+                assertThat(pairs).as("%s %s must render both trays", page, fn).isGreaterThan(0);
+            }
+        }
+    }
 }
