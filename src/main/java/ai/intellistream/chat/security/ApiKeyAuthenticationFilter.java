@@ -22,6 +22,8 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -46,13 +48,25 @@ import java.time.Duration;
 @Component
 public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
 
+    private static final Logger log = LoggerFactory.getLogger(ApiKeyAuthenticationFilter.class);
+
+    /** Per (client IP + key prefix) failure cap: stops one looping expired key without affecting other keys on the same NAT IP. */
     public static final int MAX_INVALID_PER_MINUTE = 30;
-    private static final String INVALID_KEY_BUCKET = "api-key-invalid";
+    /** Per client IP failure cap across distinct well-formed prefixes: bounds random-key sprays from one host. */
+    public static final int MAX_INVALID_PER_IP_PER_MINUTE = 120;
+
+    private static final String INVALID_PREFIX_BUCKET = "api-key-invalid-prefix";
+    private static final String INVALID_IP_BUCKET = "api-key-invalid-ip";
+    private static final int PREFIX_BUCKET_LEN = 12;
 
     private static final String MISSING_BODY =
             "{\"code\":\"unauthorized\",\"message\":\"Authentication required. Provide Authorization: Bearer ichat_...\",\"error\":\"Authentication required\"}";
     private static final String INVALID_BODY =
             "{\"code\":\"unauthorized\",\"message\":\"Invalid, expired, or revoked API key.\",\"error\":\"Invalid, expired, or revoked API key.\"}";
+    private static final String SUSPENDED_MESSAGE =
+            "Your account has been suspended. Contact an administrator if you think this is a mistake.";
+    private static final String SUSPENDED_BODY =
+            "{\"code\":\"account_suspended\",\"message\":\"" + SUSPENDED_MESSAGE + "\",\"error\":\"" + SUSPENDED_MESSAGE + "\"}";
     private static final String RATE_LIMITED_BODY =
             "{\"code\":\"rate_limited\",\"message\":\"Too many invalid API key attempts — slow down.\",\"error\":\"Too many invalid API key attempts — slow down.\"}";
 
@@ -82,26 +96,55 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
         if (clientIp == null) {
             clientIp = "unknown";
         }
-        if (rateLimiter != null && rateLimiter.isOverLimit(
-                clientIp, INVALID_KEY_BUCKET, MAX_INVALID_PER_MINUTE, Duration.ofMinutes(1))) {
+        boolean wellFormed = ApiKeyService.looksLikeApiKey(token);
+        boolean dbEligible = apiKeyService.isEnabled() && wellFormed;
+        // Key on dbEligible (not wellFormed) so when api-keys.enabled=false an attacker spraying
+        // distinct well-formed prefixes collapses into one per-IP ":disabled" bucket instead of
+        // allocating unbounded RateLimiter entries.
+        var prefixKey = clientIp + ":" + (dbEligible
+                ? token.substring(0, Math.min(PREFIX_BUCKET_LEN, token.length()))
+                : (wellFormed ? "disabled" : "malformed"));
+
+        // Check per-(IP + key prefix) FIRST so a single broken agent looping on an expired 1-day
+        // key hits 429 on its own prefix bucket without tripping the shared per-IP bucket for
+        // other valid keys behind the same office NAT, CI runner, or VPN exit IP.
+        // Never use a global pre-auth lockout bucket (which would allow an unauthenticated flood
+        // to DoS all valid API keys server-wide). Malformed/disabled tokens never touch the DB
+        // and only count against their own malformed prefix bucket.
+        var window = Duration.ofMinutes(1);
+        if (rateLimiter != null && (
+                rateLimiter.isOverLimit(prefixKey, INVALID_PREFIX_BUCKET, MAX_INVALID_PER_MINUTE, window)
+                        || (dbEligible && rateLimiter.isOverLimit(clientIp, INVALID_IP_BUCKET, MAX_INVALID_PER_IP_PER_MINUTE, window)))) {
             tooManyRequests(response);
             return;
         }
         // Reject disabled feature or structurally malformed tokens BEFORE entering @Transactional
-        // ApiKeyService.authenticate so invalid-token floods cannot check out primary DB connections.
-        var authenticated = (apiKeyService.isEnabled() && ApiKeyService.looksLikeApiKey(token))
-                ? apiKeyService.authenticate(token)
-                : java.util.Optional.<ApiKeyService.AuthenticatedKey>empty();
-        if (authenticated.isEmpty()) {
-            if (rateLimiter != null && !rateLimiter.tryAcquire(
-                    clientIp, INVALID_KEY_BUCKET, MAX_INVALID_PER_MINUTE, Duration.ofMinutes(1))) {
-                tooManyRequests(response);
-                return;
+        // ApiKeyService.verify so invalid-token floods cannot check out primary DB connections.
+        var result = dbEligible
+                ? apiKeyService.verify(token)
+                : ApiKeyService.VerifyResult.INVALID;
+        if (result instanceof ApiKeyService.VerifyResult.Suspended suspended) {
+            log.info("Refused API key request from suspended account {} to {}",
+                    suspended.user().getUsername(), request.getRequestURI());
+            forbiddenSuspended(response);
+            return;
+        }
+        if (!(result instanceof ApiKeyService.VerifyResult.Valid valid)) {
+            if (rateLimiter != null) {
+                // Short-circuit: if the narrower prefix bucket is already exhausted under
+                // concurrency, do NOT spill into the wider per-IP bucket. And never charge
+                // zero-DB-cost malformed/disabled rejections against the shared per-IP bucket.
+                boolean blocked = !rateLimiter.tryAcquire(prefixKey, INVALID_PREFIX_BUCKET, MAX_INVALID_PER_MINUTE, window)
+                        || (dbEligible && !rateLimiter.tryAcquire(clientIp, INVALID_IP_BUCKET, MAX_INVALID_PER_IP_PER_MINUTE, window));
+                if (blocked) {
+                    tooManyRequests(response);
+                    return;
+                }
             }
             unauthorized(response, "Bearer realm=\"intellistream-chat\", error=\"invalid_token\"", INVALID_BODY);
             return;
         }
-        var auth = authenticated.get();
+        var auth = valid.key();
         var user = auth.user();
         var springAuth = new ApiKeyAuthenticationToken(
                 user.getId(), user.getSubject(), user.getUsername(), auth.keyId());
@@ -128,6 +171,14 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
         response.setHeader("WWW-Authenticate", wwwAuth);
         response.setHeader("Cache-Control", "no-store");
         response.getWriter().write(body);
+    }
+
+    private static void forbiddenSuspended(HttpServletResponse response) throws IOException {
+        response.setStatus(HttpStatus.FORBIDDEN.value());
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        response.setHeader("Cache-Control", "no-store");
+        response.getWriter().write(SUSPENDED_BODY);
     }
 
     private static void tooManyRequests(HttpServletResponse response) throws IOException {

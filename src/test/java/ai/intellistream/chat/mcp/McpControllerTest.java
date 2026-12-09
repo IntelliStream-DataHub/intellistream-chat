@@ -383,4 +383,40 @@ class McpControllerTest {
         verify(convAlerts).alertSelf(selfConv, selfMsg);
         verify(convAlerts, never()).alert(selfConv, selfMsg);
     }
+
+    @Test
+    void disabledMcpReturns404NoStoreAndOuterRateLimitReturns429() throws Exception {
+        var disabledCtrl = new McpController(mock(McpToolDispatcher.class), currentUser, new RateLimiter(), null, false);
+        var disabledMvc = MockMvcBuilders.standaloneSetup(disabledCtrl).build();
+        disabledMvc.perform(get("/mcp").principal(principal()))
+                .andExpect(status().isNotFound())
+                .andExpect(header().string("Cache-Control", "no-store"));
+        disabledMvc.perform(delete("/mcp").principal(principal()))
+                .andExpect(status().isNotFound())
+                .andExpect(header().string("Cache-Control", "no-store"));
+        disabledMvc.perform(post("/mcp")
+                        .principal(principal())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+                .andExpect(status().isNotFound())
+                .andExpect(header().string("Cache-Control", "no-store"));
+
+        // Outer 300/min POST /mcp cap triggers 429 Too Many Requests with Retry-After: 60.
+        var limitedCtrl = new McpController(mock(McpToolDispatcher.class), currentUser, new RateLimiter(), null, true);
+        var limitedMvc = MockMvcBuilders.standaloneSetup(limitedCtrl).build();
+        for (int i = 0; i < 300; i++) {
+            limitedMvc.perform(post("/mcp")
+                            .principal(principal())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+                    .andExpect(status().isOk());
+        }
+        limitedMvc.perform(post("/mcp")
+                        .principal(principal())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"jsonrpc\":\"2.0\",\"id\":301,\"method\":\"ping\"}"))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string("Retry-After", "60"))
+                .andExpect(jsonPath("$.error.code").value(McpProtocol.INVALID_REQUEST));
+    }
 }

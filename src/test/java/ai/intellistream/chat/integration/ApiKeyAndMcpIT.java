@@ -182,13 +182,16 @@ class ApiKeyAndMcpIT {
 
         var mapper = new ObjectMapper();
         var convAlerts = mock(ConversationAlertPublisher.class);
+        var linkPreviews = mock(LinkPreviews.class);
+        org.mockito.Mockito.when(linkPreviews.decorate(any(ai.intellistream.chat.web.dto.MessageDto.class)))
+                .thenAnswer(inv -> inv.getArgument(0));
         var dispatcher = new McpToolDispatcher(
                 channelService, messageService, conversationService, searchService, userService,
                 reactionService, attachmentService, pollService, markdown,
                 mock(SimpMessagingTemplate.class),
                 mock(ChannelAlertPublisher.class),
                 convAlerts,
-                mock(LinkPreviews.class),
+                linkPreviews,
                 new RateLimiter());
 
         // Read-only get_conversation_messages must NOT create a new DM when none exists yet.
@@ -220,5 +223,30 @@ class ApiKeyAndMcpIT {
 
         var convList = dispatcher.call(alice, "list_conversations", mapper.readTree("{}"));
         assertThat(convList.get("content").toString()).contains("\"selfConversation\":true");
+
+        // Detached open-in-view=false coverage for channel thread reply, DM thread reply, add_reaction, search_messages.
+        @SuppressWarnings("unchecked")
+        var chSentText = ((java.util.List<java.util.Map<String, Object>>) chSent.get("content")).getFirst().get("text").toString();
+        long chMsgId = mapper.readTree(chSentText).get("id").asLong();
+
+        var chReply = dispatcher.call(bob, "send_channel_message",
+                mapper.readTree("{\"parent_message_id\":" + chMsgId + ",\"body\":\"Thanks for the deploy!\"}"));
+        assertThat(chReply.get("isError")).isEqualTo(false);
+
+        var reacted = dispatcher.call(bob, "add_reaction",
+                mapper.readTree("{\"message_id\":" + chMsgId + ",\"emoji\":\"🚀\"}"));
+        assertThat(reacted.get("isError")).isEqualTo(false);
+
+        @SuppressWarnings("unchecked")
+        var dmSentText = ((java.util.List<java.util.Map<String, Object>>) toBob.get("content")).getFirst().get("text").toString();
+        long dmMsgId = mapper.readTree(dmSentText).get("id").asLong();
+        var dmReply = dispatcher.call(bob, "send_direct_message",
+                mapper.readTree("{\"parent_message_id\":" + dmMsgId + ",\"body\":\"On it!\"}"));
+        assertThat(dmReply.get("isError")).isEqualTo(false);
+
+        var search = dispatcher.call(bob, "search_messages",
+                mapper.readTree("{\"query\":\"Deploy complete\",\"limit\":10}"));
+        assertThat(search.get("isError")).isEqualTo(false);
+        assertThat(search.get("content").toString()).contains("Deploy complete");
     }
 }

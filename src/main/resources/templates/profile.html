@@ -156,7 +156,7 @@
                 <label class="notification-sound-toggle">
                     <input type="checkbox" id="email-notify-default-enabled"
                            th:checked="${emailNotifyDefault.effectiveEnabled}"/>
-                    <span>Email me when messages in a channel go unread</span>
+                    <span>Email me when messages in a channel or direct messages to yourself go unread</span>
                 </label>
                 <div class="email-notify-grid">
                     <label for="email-notify-default-delay">
@@ -181,9 +181,10 @@
                     saved for when an administrator enables it.
                 </p>
                 <p class="profile-help">
-                    Applies to every channel unless overridden in that channel’s settings (1 minute to
-                    24 hours / 1440 minutes; leave blank for the server default). Muted channels never
-                    email; <em>Mentions only</em> channels email only for unread mentions.
+                    Applies to every channel (unless overridden in that channel’s settings) and to unread
+                    self-DM notifications from agents or reminders (1 minute to 24 hours / 1440 minutes;
+                    leave blank for the server default). Muted rooms never email; <em>Mentions only</em>
+                    channels email only for unread mentions.
                 </p>
             </form>
 

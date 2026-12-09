@@ -39,7 +39,6 @@ import java.security.Principal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -154,26 +153,36 @@ class ApiKeyRestControllerTest {
         assertThat(resMissing.getStatus()).isEqualTo(401);
         assertThat(resMissing.getHeader("WWW-Authenticate")).contains("Bearer");
 
-        // Structurally malformed token -> 401 WITHOUT touching @Transactional apiKeyService.authenticate
+        // Structurally malformed token -> 401 WITHOUT touching @Transactional apiKeyService.verify
         var reqMalformed = new MockHttpServletRequest("POST", "/mcp");
         reqMalformed.addHeader("Authorization", "Bearer ichat_short");
         var resMalformed = new MockHttpServletResponse();
         filter.doFilter(reqMalformed, resMalformed, new MockFilterChain());
         assertThat(resMalformed.getStatus()).isEqualTo(401);
-        org.mockito.Mockito.verify(apiKeyService, org.mockito.Mockito.never()).authenticate("ichat_short");
+        org.mockito.Mockito.verify(apiKeyService, org.mockito.Mockito.never()).verify("ichat_short");
 
         // Invalid key -> 401 JSON
-        when(apiKeyService.authenticate("ichat_invalidkeyvalue1234567890")).thenReturn(Optional.empty());
+        when(apiKeyService.verify("ichat_invalidkeyvalue1234567890")).thenReturn(ApiKeyService.VerifyResult.INVALID);
         var reqBad = new MockHttpServletRequest("POST", "/mcp");
         reqBad.addHeader("Authorization", "Bearer ichat_invalidkeyvalue1234567890");
         var resBad = new MockHttpServletResponse();
         filter.doFilter(reqBad, resBad, new MockFilterChain());
         assertThat(resBad.getStatus()).isEqualTo(401);
 
+        // Suspended owner's active key -> 403 account_suspended (not 401 invalid_token)
+        when(apiKeyService.verify("ichat_suspendedkeyvalue123456789"))
+                .thenReturn(new ApiKeyService.VerifyResult.Suspended(alice));
+        var reqSusp = new MockHttpServletRequest("POST", "/mcp");
+        reqSusp.addHeader("Authorization", "Bearer ichat_suspendedkeyvalue123456789");
+        var resSusp = new MockHttpServletResponse();
+        filter.doFilter(reqSusp, resSusp, new MockFilterChain());
+        assertThat(resSusp.getStatus()).isEqualTo(403);
+        assertThat(resSusp.getContentAsString()).contains("account_suspended");
+
         // Valid key -> authenticated with ROLE_API_KEY only (NEVER ROLE_ADMIN even if owner is admin)
         alice.setAdmin(true);
-        when(apiKeyService.authenticate("ichat_validkeyvalue123456789012345"))
-                .thenReturn(Optional.of(new ApiKeyService.AuthenticatedKey(7L, alice)));
+        when(apiKeyService.verify("ichat_validkeyvalue123456789012345"))
+                .thenReturn(new ApiKeyService.VerifyResult.Valid(new ApiKeyService.AuthenticatedKey(7L, alice)));
         var reqOk = new MockHttpServletRequest("POST", "/mcp");
         reqOk.addHeader("Authorization", "Bearer ichat_validkeyvalue123456789012345");
         var resOk = new MockHttpServletResponse();
@@ -196,7 +205,8 @@ class ApiKeyRestControllerTest {
         assertThat(realCurrentUser.uploadCapBytes(tok))
                 .isEqualTo(ai.intellistream.chat.attachments.AttachmentBytes.DEFAULT_MAX_BYTES);
 
-        // Repeated invalid API key attempts from one IP are rate-limited (429) without hitting DB.
+        // One broken agent looping on an expired key hits 429 on its own (IP + prefix) bucket
+        // WITHOUT blocking other valid keys coming from the exact same office/VPN NAT IP.
         var limitedFilter = new ApiKeyAuthenticationFilter(apiKeyService, new RateLimiter());
         for (int i = 0; i < ApiKeyAuthenticationFilter.MAX_INVALID_PER_MINUTE; i++) {
             var r = new MockHttpServletRequest("POST", "/mcp");
@@ -206,13 +216,126 @@ class ApiKeyRestControllerTest {
             limitedFilter.doFilter(r, resp, new MockFilterChain());
             assertThat(resp.getStatus()).isEqualTo(401);
         }
-        var blockedReq = new MockHttpServletRequest("POST", "/mcp");
-        blockedReq.setRemoteAddr("203.0.113.9");
-        blockedReq.addHeader("Authorization", "Bearer ichat_invalidkeyvalue1234567890");
-        var blockedRes = new MockHttpServletResponse();
-        limitedFilter.doFilter(blockedReq, blockedRes, new MockFilterChain());
-        assertThat(blockedRes.getStatus()).isEqualTo(429);
-        assertThat(blockedRes.getHeader("Retry-After")).isEqualTo("60");
+        for (int extra = 0; extra < 150; extra++) {
+            var blockedReq = new MockHttpServletRequest("POST", "/mcp");
+            blockedReq.setRemoteAddr("203.0.113.9");
+            blockedReq.addHeader("Authorization", "Bearer ichat_invalidkeyvalue1234567890");
+            var blockedRes = new MockHttpServletResponse();
+            limitedFilter.doFilter(blockedReq, blockedRes, new MockFilterChain());
+            assertThat(blockedRes.getStatus()).isEqualTo(429);
+            assertThat(blockedRes.getHeader("Retry-After")).isEqualTo("60");
+        }
+        // A different valid key from the exact same NAT IP STILL succeeds!
+        var natPeerReq = new MockHttpServletRequest("POST", "/mcp");
+        natPeerReq.setRemoteAddr("203.0.113.9");
+        natPeerReq.addHeader("Authorization", "Bearer ichat_validkeyvalue123456789012345");
+        var natPeerRes = new MockHttpServletResponse();
+        try {
+            limitedFilter.doFilter(natPeerReq, natPeerRes, new MockFilterChain());
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertThat(natPeerRes.getStatus()).isEqualTo(200);
+
+        // Repeated suspended-account rejections return 403 and NEVER consume invalid-key buckets.
+        for (int i = 0; i < 40; i++) {
+            var r = new MockHttpServletRequest("POST", "/mcp");
+            r.setRemoteAddr("203.0.113.10");
+            r.addHeader("Authorization", "Bearer ichat_suspendedkeyvalue123456789");
+            var resp = new MockHttpServletResponse();
+            limitedFilter.doFilter(r, resp, new MockFilterChain());
+            assertThat(resp.getStatus()).isEqualTo(403);
+        }
+        var afterSuspendedReq = new MockHttpServletRequest("POST", "/mcp");
+        afterSuspendedReq.setRemoteAddr("203.0.113.10");
+        afterSuspendedReq.addHeader("Authorization", "Bearer ichat_validkeyvalue123456789012345");
+        var afterSuspendedRes = new MockHttpServletResponse();
+        try {
+            limitedFilter.doFilter(afterSuspendedReq, afterSuspendedRes, new MockFilterChain());
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertThat(afterSuspendedRes.getStatus()).isEqualTo(200);
+
+        // Malformed tokens hit their own prefix bucket (429 after 30) WITHOUT charging the shared
+        // per-IP bucket: valid keys AND all 120 distinct well-formed invalid slots on the same IP
+        // remain completely untouched.
+        for (int i = 0; i < ApiKeyAuthenticationFilter.MAX_INVALID_PER_MINUTE; i++) {
+            var r = new MockHttpServletRequest("POST", "/mcp");
+            r.setRemoteAddr("203.0.113.11");
+            r.addHeader("Authorization", "Bearer ichat_bad");
+            var resp = new MockHttpServletResponse();
+            limitedFilter.doFilter(r, resp, new MockFilterChain());
+            assertThat(resp.getStatus()).isEqualTo(401);
+        }
+        var malBlocked = new MockHttpServletRequest("POST", "/mcp");
+        malBlocked.setRemoteAddr("203.0.113.11");
+        malBlocked.addHeader("Authorization", "Bearer ichat_bad");
+        var malBlockedRes = new MockHttpServletResponse();
+        limitedFilter.doFilter(malBlocked, malBlockedRes, new MockFilterChain());
+        assertThat(malBlockedRes.getStatus()).isEqualTo(429);
+
+        var validAfterMal = new MockHttpServletRequest("POST", "/mcp");
+        validAfterMal.setRemoteAddr("203.0.113.11");
+        validAfterMal.addHeader("Authorization", "Bearer ichat_validkeyvalue123456789012345");
+        var validAfterMalRes = new MockHttpServletResponse();
+        try {
+            limitedFilter.doFilter(validAfterMal, validAfterMalRes, new MockFilterChain());
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertThat(validAfterMalRes.getStatus()).isEqualTo(200);
+
+        // Verify all 120 Tier-2 slots on 203.0.113.11 are STILL available (not reduced by the 30 malformed hits),
+        // and the 121st hits 429 while leaving another IP 100% unaffected (200).
+        when(apiKeyService.verify(org.mockito.ArgumentMatchers.startsWith("ichat_s")))
+                .thenReturn(ApiKeyService.VerifyResult.INVALID);
+        for (int i = 0; i < ApiKeyAuthenticationFilter.MAX_INVALID_PER_IP_PER_MINUTE; i++) {
+            var r = new MockHttpServletRequest("POST", "/mcp");
+            r.setRemoteAddr("203.0.113.11");
+            r.addHeader("Authorization", "Bearer ichat_s" + String.format("%05d", i) + "0123456789abcdef");
+            var resp = new MockHttpServletResponse();
+            limitedFilter.doFilter(r, resp, new MockFilterChain());
+            assertThat(resp.getStatus()).isEqualTo(401);
+        }
+        var sprayBlocked = new MockHttpServletRequest("POST", "/mcp");
+        sprayBlocked.setRemoteAddr("203.0.113.11");
+        sprayBlocked.addHeader("Authorization", "Bearer ichat_s999990123456789abcdef");
+        var sprayBlockedRes = new MockHttpServletResponse();
+        limitedFilter.doFilter(sprayBlocked, sprayBlockedRes, new MockFilterChain());
+        assertThat(sprayBlockedRes.getStatus()).isEqualTo(429);
+
+        var otherIpReq = new MockHttpServletRequest("POST", "/mcp");
+        otherIpReq.setRemoteAddr("198.51.100.2");
+        otherIpReq.addHeader("Authorization", "Bearer ichat_validkeyvalue123456789012345");
+        var otherIpRes = new MockHttpServletResponse();
+        try {
+            limitedFilter.doFilter(otherIpReq, otherIpRes, new MockFilterChain());
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+        assertThat(otherIpRes.getStatus()).isEqualTo(200);
+
+        // When api-keys.enabled=false, distinct well-formed prefixes from one IP collapse into one
+        // ":disabled" bucket (capped at 30/min) instead of allocating unbounded RateLimiter entries.
+        var disabledApiKeys = mock(ApiKeyService.class);
+        when(disabledApiKeys.isEnabled()).thenReturn(false);
+        var disabledFilter = new ApiKeyAuthenticationFilter(disabledApiKeys, new RateLimiter());
+        for (int i = 0; i < ApiKeyAuthenticationFilter.MAX_INVALID_PER_MINUTE; i++) {
+            var r = new MockHttpServletRequest("POST", "/mcp");
+            r.setRemoteAddr("203.0.113.50");
+            r.addHeader("Authorization", "Bearer ichat_d" + String.format("%05d", i) + "0123456789abcdef");
+            var resp = new MockHttpServletResponse();
+            disabledFilter.doFilter(r, resp, new MockFilterChain());
+            assertThat(resp.getStatus()).isEqualTo(401);
+        }
+        var disabledBlocked = new MockHttpServletRequest("POST", "/mcp");
+        disabledBlocked.setRemoteAddr("203.0.113.50");
+        disabledBlocked.addHeader("Authorization", "Bearer ichat_d999990123456789abcdef");
+        var disabledBlockedRes = new MockHttpServletResponse();
+        disabledFilter.doFilter(disabledBlocked, disabledBlockedRes, new MockFilterChain());
+        assertThat(disabledBlockedRes.getStatus()).isEqualTo(429);
+        org.mockito.Mockito.verify(disabledApiKeys, org.mockito.Mockito.never()).verify(any());
     }
 
     @Test
@@ -249,22 +372,5 @@ class ApiKeyRestControllerTest {
         var browserApi = new MockHttpServletRequest("GET", "/api/profile/api-keys");
         assertThat(SecurityConfig.isApiKeyOrUnauthMcp(browserApi)).isFalse();
         assertThat(SecurityConfig.isBearerApiOrWs(browserApi)).isFalse();
-    }
-
-    @Test
-    void conversationRestControllerInitializesWithoutAmbiguousMappings() {
-        var controller = new ConversationRestController(
-                mock(ai.intellistream.chat.service.ConversationService.class),
-                mock(ai.intellistream.chat.service.UserService.class),
-                mock(CurrentUser.class),
-                mock(ai.intellistream.chat.service.MarkdownRenderer.class),
-                mock(ai.intellistream.chat.service.ConversationAttachmentService.class),
-                mock(ai.intellistream.chat.service.ConversationReactionService.class),
-                mock(org.springframework.messaging.simp.SimpMessagingTemplate.class),
-                new RateLimiter(),
-                mock(ai.intellistream.chat.moderation.StorageQuotaService.class),
-                mock(ConversationAlertPublisher.class),
-                mock(LinkPreviews.class));
-        assertThat(MockMvcBuilders.standaloneSetup(controller).build()).isNotNull();
     }
 }

@@ -119,11 +119,14 @@ class ApiKeyServiceTest {
         when(keyRepo.findByKeyHashWithUser(hash)).thenReturn(Optional.of(expired));
         assertThat(service.authenticate(token)).isEmpty();
 
-        // Suspended owner is rejected even with an active key.
+        // Suspended owner returns VerifyResult.Suspended (and empty from authenticate) without touching last_used_at.
         var fresh = new ApiKey(alice, "Fresh", "ichat_abcdef", hash, now.minusSeconds(10), now.plusSeconds(3600));
+        ReflectionTestUtils.setField(fresh, "id", 6L);
         alice.suspend(alice, "banned");
         when(keyRepo.findByKeyHashWithUser(hash)).thenReturn(Optional.of(fresh));
+        assertThat(service.verify(token)).isInstanceOf(ApiKeyService.VerifyResult.Suspended.class);
         assertThat(service.authenticate(token)).isEmpty();
+        verify(keyRepo, never()).touchLastUsed(eq(6L), any(), any());
     }
 
     @Test

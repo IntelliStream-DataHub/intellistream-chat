@@ -173,4 +173,35 @@ public interface ConversationMessageRepository extends JpaRepository<Conversatio
     @org.springframework.data.jpa.repository.Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("delete from ConversationMessage m where m.id in :ids")
     int deleteByIdIn(@Param("ids") Collection<Long> ids);
+
+    /**
+     * Most recent qualifying unread messages for a self-DM unread-email digest (newest first;
+     * caller reverses to chronological order). Re-checks membership, suspension, global email
+     * opt-in, mute state, and {@code ConversationMember.lastReadAt} to close the TOCTOU window if
+     * the recipient read or muted the conversation while earlier emails in the sweep were sending.
+     */
+    @Query("""
+            select m from ConversationMessage m
+            join fetch m.author
+            where m.conversation.id = :conversationId
+              and m.createdAt > :after
+              and m.createdAt <= :upTo
+              and exists (
+                  select 1 from ConversationMember cm
+                  where cm.conversation.id = :conversationId
+                    and cm.user.id = :recipientId
+                    and cm.user.suspendedAt is null
+                    and cm.user.emailNotifyEnabled = true
+                    and (case when cm.notifyLevel = ai.intellistream.chat.domain.NotificationLevel.DEFAULT
+                              then cm.user.notifyDmDefault else cm.notifyLevel end)
+                        <> ai.intellistream.chat.domain.NotificationLevel.NONE
+                    and (cm.lastReadAt is null or cm.lastReadAt < m.createdAt)
+              )
+            order by m.createdAt desc, m.id desc
+            """)
+    List<ConversationMessage> findUnreadSelfDmSnippetsForEmail(@Param("conversationId") Long conversationId,
+                                                               @Param("recipientId") Long recipientId,
+                                                               @Param("after") Instant after,
+                                                               @Param("upTo") Instant upTo,
+                                                               Pageable pageable);
 }

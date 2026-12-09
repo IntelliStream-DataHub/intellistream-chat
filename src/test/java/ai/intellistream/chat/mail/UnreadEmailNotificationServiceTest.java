@@ -340,4 +340,91 @@ class UnreadEmailNotificationServiceTest {
         assertThat(service.sendDueNotifications(Instant.now())).isZero();
         verify(memberRepo, never()).findDueEmailNotifications(any(), any(), anyInt(), anyInt(), anyInt());
     }
+
+    @Test
+    void mergesChannelAndSelfDmByOldestUnreadWithoutStarvationAndHandlesSelfDmErrors() throws Exception {
+        var convMemberRepo = mock(ai.intellistream.chat.repository.ConversationMemberRepository.class);
+        var convMsgRepo = mock(ai.intellistream.chat.repository.ConversationMessageRepository.class);
+        var bf = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        bf.addBean("convMembers", convMemberRepo);
+        bf.addBean("convMessages", convMsgRepo);
+        var txManager = new PlatformTransactionManager() {
+            @Override public TransactionStatus getTransaction(TransactionDefinition def) { return new SimpleTransactionStatus(); }
+            @Override public void commit(TransactionStatus status) {}
+            @Override public void rollback(TransactionStatus status) {}
+        };
+        props.setBatchSize(2);
+        var merged = new UnreadEmailNotificationService(
+                memberRepo, messageRepo,
+                bf.getBeanProvider(ai.intellistream.chat.repository.ConversationMemberRepository.class),
+                bf.getBeanProvider(ai.intellistream.chat.repository.ConversationMessageRepository.class),
+                appSettings, props, delivery, txManager, "UTC");
+
+        var now = Instant.parse("2026-12-09T12:00:00Z");
+        var cutoff = now.minusSeconds(48 * 3600L);
+        var wm = Instant.parse("2026-12-09T10:00:00Z");
+        var tOldest = Instant.parse("2026-12-09T11:00:00Z"); // self-DM is oldest
+        var tMid = Instant.parse("2026-12-09T11:10:00Z");    // channel 1
+        var tNewest = Instant.parse("2026-12-09T11:20:00Z"); // channel 2 (should be cut by batchSize=2)
+
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 2))
+                .thenReturn(List.of(
+                        candidateRow(10L, 42L, "general", 7L, "bob@example.com", "ALL", wm, 1L, tMid, tMid),
+                        candidateRow(11L, 42L, "general", 8L, "carol@example.com", "ALL", wm, 1L, tNewest, tNewest)));
+        when(convMemberRepo.findDueSelfDmEmailNotifications(now, cutoff, 15, 120, 2))
+                .thenReturn(List.<Object[]>of(new Object[]{
+                        99L, 500L, 1L, "alice@example.com", "UTC", null, null, wm, 1L, tOldest, tOldest
+                }));
+
+        var alice = new User("kc-alice", "alice", "alice@example.com", "Alice");
+        var selfConv = new ai.intellistream.chat.domain.Conversation(
+                ai.intellistream.chat.domain.ConversationType.DIRECT, null, "1:1", alice);
+        var selfMsg = new ai.intellistream.chat.domain.ConversationMessage(selfConv, alice, "Agent task done");
+        when(convMsgRepo.findUnreadSelfDmSnippetsForEmail(eq(500L), eq(1L), eq(wm), eq(tOldest), any(Pageable.class)))
+                .thenReturn(List.of(selfMsg));
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), eq(7L), eq(wm), eq(tMid), any(Pageable.class)))
+                .thenReturn(List.of(sampleMessage("alice", "channel update")));
+
+        int sent = merged.sendDueNotifications(now);
+
+        // Oldest self-DM (11:00) and channel 1 (11:10) delivered; channel 2 (11:20) cut by batchSize=2.
+        assertThat(sent).isEqualTo(2);
+        verify(convMemberRepo).stampEmailNotified(99L, now, tOldest);
+        verify(memberRepo).stampEmailNotified(10L, now, tMid);
+        verify(memberRepo, never()).stampEmailNotified(eq(11L), any(), any());
+
+        // Self-DM empty snippets -> skipped without sending; AddressException -> stamped rejected;
+        // DataAccessException on stampSelfDmSent -> aborts remaining; MailAuthenticationException -> aborts.
+        var convMemberRepo2 = mock(ai.intellistream.chat.repository.ConversationMemberRepository.class);
+        var convMsgRepo2 = mock(ai.intellistream.chat.repository.ConversationMessageRepository.class);
+        var delivery2 = mock(MailDelivery.class);
+        when(delivery2.isAvailable()).thenReturn(true);
+        var bf2 = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        bf2.addBean("convMembers", convMemberRepo2);
+        bf2.addBean("convMessages", convMsgRepo2);
+        props.setBatchSize(10);
+        var merged2 = new UnreadEmailNotificationService(
+                memberRepo, messageRepo,
+                bf2.getBeanProvider(ai.intellistream.chat.repository.ConversationMemberRepository.class),
+                bf2.getBeanProvider(ai.intellistream.chat.repository.ConversationMessageRepository.class),
+                appSettings, props, delivery2, txManager, "UTC");
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 10)).thenReturn(List.of());
+        when(convMemberRepo2.findDueSelfDmEmailNotifications(now, cutoff, 15, 120, 10))
+                .thenReturn(List.of(
+                        new Object[]{101L, 501L, 1L, "empty@example.com", "UTC", null, null, wm, 1L, tOldest, tOldest},
+                        new Object[]{102L, 502L, 2L, "bad-addr", "UTC", null, null, wm, 1L, tMid, tMid},
+                        new Object[]{103L, 503L, 3L, "auth-abort@example.com", "UTC", null, null, wm, 1L, tNewest, tNewest},
+                        new Object[]{104L, 504L, 4L, "never-reached@example.com", "UTC", null, null, wm, 1L, tNewest.plusSeconds(10), tNewest.plusSeconds(10)}));
+        when(convMsgRepo2.findUnreadSelfDmSnippetsForEmail(eq(501L), any(), any(), any(), any())).thenReturn(List.of());
+        when(convMsgRepo2.findUnreadSelfDmSnippetsForEmail(eq(502L), any(), any(), any(), any())).thenReturn(List.of(selfMsg));
+        when(convMsgRepo2.findUnreadSelfDmSnippetsForEmail(eq(503L), any(), any(), any(), any())).thenReturn(List.of(selfMsg));
+        doThrow(new AddressException("bad")).when(delivery2).send(anyString(), anyString(), eq("bad-addr"), anyString(), anyString(), anyString());
+        doThrow(new MailAuthenticationException("bad creds")).when(delivery2).send(anyString(), anyString(), eq("auth-abort@example.com"), anyString(), anyString(), anyString());
+
+        assertThat(merged2.sendDueNotifications(now)).isZero();
+        verify(convMemberRepo2, never()).stampEmailNotified(eq(101L), any(), any());
+        verify(convMemberRepo2).stampEmailNotified(102L, now, tMid);
+        verify(convMemberRepo2, never()).stampEmailNotified(eq(103L), any(), any());
+        verify(delivery2, never()).send(anyString(), anyString(), eq("never-reached@example.com"), anyString(), anyString(), anyString());
+    }
 }

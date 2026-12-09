@@ -674,7 +674,9 @@
         const err = await res.json().catch(() => ({ error: res.statusText }));
         throw new Error(err.message || err.error || res.statusText);
       }
-      return res.json().catch(() => null);
+      const dto = await res.json().catch(() => null);
+      if (isSoloConversation && dto && dto.id) scheduleMarkRead();
+      return dto;
     },
     renderMessage: renderThreadMessage,
   });
@@ -788,10 +790,12 @@
     }
     appendMessage(payload);
     // A message the viewer is watching arrive is a message they have read — including a thread
-    // reply, which counts toward this conversation's unread the same way a channel's does. Their
-    // own is skipped: posting is not reading, and in a solo conversation the only thing that
-    // writes without them is a fired reminder, which they should still find marked.
-    if (payload && payload.id && payload.authorUsername !== myUsername) {
+    // reply, which counts toward this conversation's unread the same way a channel's does. In a
+    // multi-member conversation the viewer's own messages are skipped (they do not count as unread);
+    // in a solo self-DM ("You"), every message — personal notes, MCP agent updates, and /remind me —
+    // carries myUsername, so foreground arrivals/sends advance last_read_at while background arrivals
+    // stay unread (and eligible for unread-email notifications) until the tab is focused.
+    if (payload && payload.id && (payload.authorUsername !== myUsername || isSoloConversation)) {
       if (isForeground()) scheduleMarkRead();
       else hasUnreadInActiveConv = true;
     }
@@ -974,7 +978,10 @@
         return false;
       }
       const dto = await res.json().catch(() => null);
-      if (dto) appendMessage(dto);
+      if (dto) {
+        appendMessage(dto);
+        if (isSoloConversation && dto.id) scheduleMarkRead();
+      }
       return true;
     } catch (err) {
       alert('Could not send the message: ' + (err?.message || err));

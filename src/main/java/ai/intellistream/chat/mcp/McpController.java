@@ -92,7 +92,9 @@ public class McpController {
     @GetMapping
     public ResponseEntity<Void> getNotSupported() {
         if (!enabled) {
-            return ResponseEntity.notFound().build();
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .cacheControl(CacheControl.noStore())
+                    .build();
         }
         return ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED)
                 .header(HttpHeaders.ALLOW, "POST, DELETE")
@@ -104,7 +106,9 @@ public class McpController {
     @DeleteMapping
     public ResponseEntity<Void> closeSession() {
         if (!enabled) {
-            return ResponseEntity.notFound().build();
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .cacheControl(CacheControl.noStore())
+                    .build();
         }
         return ResponseEntity.noContent()
                 .cacheControl(CacheControl.noStore())

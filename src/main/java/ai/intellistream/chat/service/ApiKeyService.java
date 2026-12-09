@@ -81,6 +81,18 @@ public class ApiKeyService {
 
     public record AuthenticatedKey(Long keyId, User user) {}
 
+    /**
+     * Structured outcome of verifying an API key so callers (notably {@code ApiKeyAuthenticationFilter})
+     * can distinguish an active key belonging to a suspended account (403 {@code account_suspended})
+     * from a missing, revoked, or expired key (401 {@code invalid_token}).
+     */
+    public sealed interface VerifyResult permits VerifyResult.Valid, VerifyResult.Suspended, VerifyResult.Invalid {
+        record Valid(AuthenticatedKey key) implements VerifyResult {}
+        record Suspended(User user) implements VerifyResult {}
+        record Invalid() implements VerifyResult {}
+        Invalid INVALID = new Invalid();
+    }
+
     /** True when {@code rawToken} has the syntactic shape of an IntelliStream Chat personal API key. */
     public static boolean looksLikeApiKey(String rawToken) {
         if (rawToken == null || !rawToken.startsWith(TOKEN_PREFIX)) {
@@ -165,27 +177,42 @@ public class ApiKeyService {
      */
     @Transactional
     public Optional<AuthenticatedKey> authenticate(String rawToken) {
+        return verify(rawToken) instanceof VerifyResult.Valid valid
+                ? Optional.of(valid.key())
+                : Optional.empty();
+    }
+
+    /**
+     * Same verification as {@link #authenticate(String)}, preserving the distinction between a
+     * suspended owner ({@link VerifyResult.Suspended}) and an invalid/expired/revoked key
+     * ({@link VerifyResult.Invalid}).
+     */
+    @Transactional
+    public VerifyResult verify(String rawToken) {
         if (!enabled || !looksLikeApiKey(rawToken)) {
-            return Optional.empty();
+            return VerifyResult.INVALID;
         }
         var now = Instant.now();
         var opt = keys.findByKeyHashWithUser(sha256Hex(rawToken));
         if (opt.isEmpty()) {
-            return Optional.empty();
+            return VerifyResult.INVALID;
         }
         var key = opt.get();
         if (!key.isActive(now)) {
-            return Optional.empty();
+            return VerifyResult.INVALID;
         }
         var user = key.getUser();
-        if (user == null || user.isSuspended()) {
-            return Optional.empty();
+        if (user == null) {
+            return VerifyResult.INVALID;
+        }
+        if (user.isSuspended()) {
+            return new VerifyResult.Suspended(user);
         }
         var staleBefore = now.minus(LAST_USED_THROTTLE);
         if (key.getLastUsedAt() == null || key.getLastUsedAt().isBefore(staleBefore)) {
             keys.touchLastUsed(key.getId(), now, staleBefore);
         }
-        return Optional.of(new AuthenticatedKey(key.getId(), user));
+        return new VerifyResult.Valid(new AuthenticatedKey(key.getId(), user));
     }
 
     public static String sha256Hex(String value) {

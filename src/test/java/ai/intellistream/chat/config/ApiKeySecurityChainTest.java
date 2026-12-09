@@ -49,7 +49,6 @@ import org.springframework.web.context.WebApplicationContext;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
 import javax.sql.DataSource;
-import java.util.Optional;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -75,6 +74,7 @@ class ApiKeySecurityChainTest {
 
     private static final String VALID_KEY = "ichat_validtestkey0123456789abcdef";
     private static final String SUSPENDED_KEY = "ichat_suspendedkey0123456789abcdef";
+    private static final String SUSPENDED_DB_KEY = "ichat_suspendeddbk0123456789abcdef";
     private static final String INVALID_KEY = "ichat_unknownkey000000000000000000";
 
     @Configuration
@@ -164,12 +164,14 @@ class ApiKeySecurityChainTest {
         suspensionRegistry.suspend(banned);
 
         when(apiKeyService.isEnabled()).thenReturn(true);
-        when(apiKeyService.authenticate(VALID_KEY))
-                .thenReturn(Optional.of(new ApiKeyService.AuthenticatedKey(1L, alice)));
-        when(apiKeyService.authenticate(SUSPENDED_KEY))
-                .thenReturn(Optional.of(new ApiKeyService.AuthenticatedKey(2L, banned)));
-        when(apiKeyService.authenticate(INVALID_KEY))
-                .thenReturn(Optional.empty());
+        when(apiKeyService.verify(VALID_KEY))
+                .thenReturn(new ApiKeyService.VerifyResult.Valid(new ApiKeyService.AuthenticatedKey(1L, alice)));
+        when(apiKeyService.verify(SUSPENDED_KEY))
+                .thenReturn(new ApiKeyService.VerifyResult.Valid(new ApiKeyService.AuthenticatedKey(2L, banned)));
+        when(apiKeyService.verify(SUSPENDED_DB_KEY))
+                .thenReturn(new ApiKeyService.VerifyResult.Suspended(banned));
+        when(apiKeyService.verify(INVALID_KEY))
+                .thenReturn(ApiKeyService.VerifyResult.INVALID);
     }
 
     @Test
@@ -263,6 +265,16 @@ class ApiKeySecurityChainTest {
 
         mvc.perform(get("/api/channels").header("Authorization", "Bearer " + SUSPENDED_KEY))
                 .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("account_suspended"));
+
+        // DB-detected suspension (ApiKeyService.VerifyResult.Suspended) also returns 403 account_suspended
+        // rather than 401 invalid_token.
+        mvc.perform(post("/mcp")
+                        .header("Authorization", "Bearer " + SUSPENDED_DB_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isForbidden())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.code").value("account_suspended"));
     }
 
