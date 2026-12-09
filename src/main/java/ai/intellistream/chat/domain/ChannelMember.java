@@ -86,6 +86,35 @@ public class ChannelMember {
     @Column(nullable = false)
     private boolean favourite = false;
 
+    /**
+     * Per-channel unread email override: {@code null} inherits the user's account default,
+     * {@code true} forces enabled, {@code false} disables email notifications for this channel.
+     */
+    @Column(name = "email_notify_enabled")
+    private Boolean emailNotifyEnabled;
+
+    /**
+     * Per-channel unread wait time in minutes (1..1440), or {@code null} to inherit the user's
+     * account/server default.
+     */
+    @Column(name = "email_notify_delay_minutes")
+    private Integer emailNotifyDelayMinutes;
+
+    /**
+     * Per-channel repeat cooldown window in minutes (1..1440), or {@code null} to inherit the
+     * user's account/server default.
+     */
+    @Column(name = "email_notify_repeat_minutes")
+    private Integer emailNotifyRepeatMinutes;
+
+    /** Timestamp when the last unread email was sent for this membership, or null if none yet. */
+    @Column(name = "last_email_notified_at")
+    private Instant lastEmailNotifiedAt;
+
+    /** Created-at timestamp of the newest unread message covered by the last notification email. */
+    @Column(name = "last_email_message_at")
+    private Instant lastEmailMessageAt;
+
     public ChannelMember(Channel channel, User user, ChannelRole role) {
         this.channel = channel;
         this.user = user;
@@ -129,5 +158,38 @@ public class ChannelMember {
      */
     public NotificationLevel effectiveNotifyLevel(NotificationLevel accountDefault) {
         return notifyLevel.resolvedAgainst(accountDefault);
+    }
+
+    /**
+     * Configure per-channel unread email overrides. Any {@code null} field inherits from the user's
+     * account default (and in turn the server default).
+     */
+    public void configureEmailNotify(Boolean enabled, Integer delayMinutes, Integer repeatMinutes) {
+        User.validateEmailMinutes("Email notification delay", delayMinutes);
+        User.validateEmailMinutes("Email repeat delay window", repeatMinutes);
+        this.emailNotifyEnabled = enabled;
+        this.emailNotifyDelayMinutes = delayMinutes;
+        this.emailNotifyRepeatMinutes = repeatMinutes;
+    }
+
+    public boolean effectiveEmailNotifyEnabled(boolean accountDefault) {
+        return emailNotifyEnabled != null ? emailNotifyEnabled : accountDefault;
+    }
+
+    public int effectiveEmailNotifyDelayMinutes(Integer accountDefault, int serverDefault) {
+        if (emailNotifyDelayMinutes != null) return emailNotifyDelayMinutes;
+        return accountDefault != null ? accountDefault : serverDefault;
+    }
+
+    public int effectiveEmailNotifyRepeatMinutes(Integer accountDefault, int serverDefault) {
+        if (emailNotifyRepeatMinutes != null) return emailNotifyRepeatMinutes;
+        return accountDefault != null ? accountDefault : serverDefault;
+    }
+
+    /** Advance {@code lastEmailMessageAt} without setting {@code lastEmailNotifiedAt} (no repeat penalty). */
+    public void advanceEmailMessageWatermark(Instant at) {
+        if (at != null && (this.lastEmailMessageAt == null || at.isAfter(this.lastEmailMessageAt))) {
+            this.lastEmailMessageAt = at;
+        }
     }
 }

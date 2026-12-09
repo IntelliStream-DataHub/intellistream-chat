@@ -151,6 +151,42 @@
                 </p>
             </div>
 
+            <form class="notify-default email-notify-default" id="email-notify-default-form"
+                  th:if="${emailNotifyDefault != null}">
+                <label class="notification-sound-toggle">
+                    <input type="checkbox" id="email-notify-default-enabled"
+                           th:checked="${emailNotifyDefault.effectiveEnabled}"/>
+                    <span>Email me when messages in a channel go unread</span>
+                </label>
+                <div class="email-notify-grid">
+                    <label for="email-notify-default-delay">
+                        <span>Wait before emailing (minutes)</span>
+                        <input type="number" id="email-notify-default-delay" min="1" max="1440" step="1"
+                               th:placeholder="'Server default (' + ${emailNotifyDefault.serverDefaultDelayMinutes} + ' min)'"
+                               th:value="${emailNotifyDefault.delayMinutes}"/>
+                    </label>
+                    <label for="email-notify-default-repeat">
+                        <span>Repeat delay window (minutes)</span>
+                        <input type="number" id="email-notify-default-repeat" min="1" max="1440" step="1"
+                               th:placeholder="'Server default (' + ${emailNotifyDefault.serverDefaultRepeatMinutes} + ' min)'"
+                               th:value="${emailNotifyDefault.repeatMinutes}"/>
+                    </label>
+                </div>
+                <div class="email-notify-actions">
+                    <button type="submit" id="email-notify-default-save">Save email preferences</button>
+                </div>
+                <p id="email-notify-default-feedback" class="profile-help" hidden></p>
+                <p class="profile-help" th:if="${!emailNotifyDefault.mailConfigured}">
+                    Outbound email (SMTP) is not currently enabled on this server; your preferences are
+                    saved for when an administrator enables it.
+                </p>
+                <p class="profile-help">
+                    Applies to every channel unless overridden in that channel’s settings (1 minute to
+                    24 hours / 1440 minutes; leave blank for the server default). Muted channels never
+                    email; <em>Mentions only</em> channels email only for unread mentions.
+                </p>
+            </form>
+
             <div class="sound-prefs">
                 <div class="sound-pref" data-kind="direct">
                     <label class="notification-sound-toggle">

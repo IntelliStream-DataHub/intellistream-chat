@@ -265,6 +265,45 @@ ichat:
     purge-batch-size: 500
     purge-max-batches: 200
 
+  # Unread channel email notifications (configurable SMTP, e.g. AWS SES SMTP over STARTTLS/SSL).
+  # Off by default until ichat.mail.enabled=true with host + from configured. SMTP connection,
+  # sender, subject, base-url, and default delay keys can equally come from Vault under mail.*
+  # (mail.enabled, mail.host, mail.port, mail.username, mail.password, mail.security,
+  # mail.ssl-trust, mail.from, mail.from-name, mail.subject, mail.base-url,
+  # mail.default-unread-delay-minutes, mail.default-repeat-delay-minutes).
+  mail:
+    enabled: ${ICHAT_MAIL_ENABLED:false}
+    host: ${ICHAT_MAIL_HOST:}
+    port: ${ICHAT_MAIL_PORT:587}
+    username: ${ICHAT_MAIL_USERNAME:}
+    password: ${ICHAT_MAIL_PASSWORD:}
+    # STARTTLS (port 587, enforces TLS upgrade), SSL (implicit SSL/TLS, port 465), or NONE (dev).
+    security: ${ICHAT_MAIL_SECURITY:STARTTLS}
+    # Leave blank for public CAs (e.g. AWS SES): setting ssl-trust activates Jakarta Mail's
+    # trusting socket factory and bypasses CA certificate chain verification for those hosts
+    # (intended only for self-signed internal SMTP relays).
+    ssl-trust: ${ICHAT_MAIL_SSL_TRUST:}
+    from: ${ICHAT_MAIL_FROM:}
+    from-name: ${ICHAT_MAIL_FROM_NAME:}
+    # Supported placeholders: {app}, {channel}, {count}, {unit} (message / messages / mention / mentions)
+    # Quoted because the space before `#` in `#{channel}` would otherwise start a YAML comment.
+    subject: "${ICHAT_MAIL_SUBJECT:[{app}] {count} unread in #{channel}}"
+    # External base URL for channel links in notification emails, e.g. https://chat.example.com
+    base-url: ${ICHAT_MAIL_BASE_URL:}
+    # Global defaults (each 1..1440 minutes; users can override globally in /profile or per channel).
+    default-unread-delay-minutes: ${ICHAT_MAIL_DEFAULT_UNREAD_DELAY_MINUTES:15}
+    default-repeat-delay-minutes: ${ICHAT_MAIL_DEFAULT_REPEAT_DELAY_MINUTES:120}
+    # Ignore unread messages older than this window (hours, >= 26) to prevent historical email floods
+    # while leaving headroom above the 24-hour (1440 min) maximum unread wait delay.
+    max-lookback-hours: ${ICHAT_MAIL_MAX_LOOKBACK_HOURS:48}
+    max-snippets: ${ICHAT_MAIL_MAX_SNIPPETS:5}
+    poll-ms: ${ICHAT_MAIL_POLL_MS:60000}
+    scheduler-enabled: ${ICHAT_MAIL_SCHEDULER_ENABLED:true}
+    batch-size: ${ICHAT_MAIL_BATCH_SIZE:100}
+    connect-timeout-ms: ${ICHAT_MAIL_CONNECT_TIMEOUT_MS:10000}
+    read-timeout-ms: ${ICHAT_MAIL_READ_TIMEOUT_MS:10000}
+    write-timeout-ms: ${ICHAT_MAIL_WRITE_TIMEOUT_MS:10000}
+
   # Optional Vault / OpenBao secret backend. Off by default — the env-var → application.yml
   # default chain handles credentials. When enabled=true, VaultEnvironmentPostProcessor reads
   # the KV-v2 record at ${path} (<mount>/<key>, or a bare key under secret/) and overrides
@@ -275,6 +314,9 @@ ichat:
   #   db.replica-enabled / -url / -username / -password - optional read replica
   #   keycloak.client-id / keycloak.client-secret       - OIDC client
   #   keycloak.issuer-uri                              - realm URL (client + resource server)
+  #   mail.enabled / -host / -port / -username / -password / -security / -ssl-trust /
+  #   mail.from / -from-name / -subject / -base-url / -default-unread-delay-minutes /
+  #   mail.default-repeat-delay-minutes                - optional SMTP email notifications
   #
   # Exactly one credential: a token, or an AppRole (role-id + secret-id; either half may come from
   # a file via the -file variant, which is how systemd LoadCredential= hands a secret over). With
@@ -290,6 +332,12 @@ ichat:
     secret-id: ${ICHAT_VAULT_SECRET_ID:}
     secret-id-file: ${ICHAT_VAULT_SECRET_ID_FILE:}
     approle-path: ${ICHAT_VAULT_APPROLE_PATH:approle}
+
+management:
+  health:
+    # Defense-in-depth: keep outbound SMTP checks off unauthenticated /actuator/health.
+    mail:
+      enabled: false
 
 logging:
   level:

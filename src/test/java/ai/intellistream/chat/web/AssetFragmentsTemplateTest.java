@@ -188,6 +188,8 @@ class AssetFragmentsTemplateTest {
                     .contains("/css/vendor/highlight-github.min.css?v=11.12.0")
                     .contains(expectedEmojiPrefix);
 
+            var emailNotifySample = new ai.intellistream.chat.web.dto.EmailNotifyDto(
+                    null, null, null, true, 15, 120, 15, 120, false);
             var channelsActive = holder.render("channels", Map.ofEntries(
                     Map.entry("me", meDark),
                     Map.entry("sidebar", sidebar),
@@ -201,12 +203,15 @@ class AssetFragmentsTemplateTest {
                     Map.entry("pinCount", 0L),
                     Map.entry("notifyLevel", NotificationLevel.DEFAULT),
                     Map.entry("notifyDefault", NotificationLevel.ALL),
+                    Map.entry("emailNotify", emailNotifySample),
+                    Map.entry("accountEmailDefault", emailNotifySample),
                     Map.entry("centeredOnAnchor", false),
                     Map.entry("callsAvailable", true)));
             assertThat(channelsActive)
                     .contains("/css/vendor/highlight-github-dark.min.css?v=11.12.0")
                     .contains(expectedEmojiPrefix)
-                    .contains("#General");
+                    .contains("#General")
+                    .contains("channel-email-notify-form");
 
             // 2. conversation.html
             var convHtml = holder.render("conversation", Map.ofEntries(
@@ -257,8 +262,11 @@ class AssetFragmentsTemplateTest {
                     Map.entry("zoneIsChosen", false),
                     Map.entry("hourCycles", HourCycle.values()),
                     Map.entry("dateStyles", DateStyle.values()),
+                    Map.entry("emailNotifyDefault", emailNotifySample),
                     Map.entry("sampleNow", Instant.parse("2026-03-04T10:15:30Z"))));
-            assertThat(profileHtml).contains("Profile · IntelliStream Chat");
+            assertThat(profileHtml)
+                    .contains("Profile · IntelliStream Chat")
+                    .contains("email-notify-default-form");
 
             // 6. files.html
             var usage = new StorageQuotaService.Usage(1L, "alice", "Alice A", 1024L, null, 2_147_483_648L);

@@ -435,4 +435,78 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
             group by p.id
             """)
     List<Object[]> countRepliesIncludingDeletedByParentIds(@Param("parentIds") Collection<Long> parentIds);
+
+    /**
+     * Most recent qualifying unread messages for an unread-email digest in {@code ALL} mode
+     * (newest first; caller reverses to chronological order for rendering). Re-checks
+     * {@code ChannelRead.lastReadAt} to close the TOCTOU window if the recipient read the channel
+     * while earlier candidates in the sweep were being delivered.
+     */
+    @Query("""
+            select m from Message m
+            join fetch m.author
+            where m.channel.id = :channelId
+              and m.deletedAt is null
+              and m.author.id <> :recipientId
+              and m.createdAt > :after
+              and m.createdAt <= :upTo
+              and exists (
+                  select 1 from ChannelMember cm
+                  where cm.channel.id = :channelId
+                    and cm.user.id = :recipientId
+                    and cm.channel.archivedAt is null
+                    and cm.user.suspendedAt is null
+                    and coalesce(cm.emailNotifyEnabled, cm.user.emailNotifyEnabled) = true
+              )
+              and not exists (
+                  select 1 from ChannelRead cr
+                  where cr.channel.id = :channelId
+                    and cr.user.id = :recipientId
+                    and cr.lastReadAt >= m.createdAt
+              )
+            order by m.createdAt desc, m.id desc
+            """)
+    List<Message> findUnreadSnippetsForEmail(@Param("channelId") Long channelId,
+                                             @Param("recipientId") Long recipientId,
+                                             @Param("after") Instant after,
+                                             @Param("upTo") Instant upTo,
+                                             Pageable pageable);
+
+    /**
+     * Most recent qualifying unread mentions for an unread-email digest in {@code MENTIONS} mode,
+     * also re-checking membership, opt-out, suspension, archive, and {@code ChannelRead.lastReadAt}.
+     */
+    @Query("""
+            select m from Message m
+            join fetch m.author
+            where m.channel.id = :channelId
+              and m.deletedAt is null
+              and m.author.id <> :recipientId
+              and m.createdAt > :after
+              and m.createdAt <= :upTo
+              and exists (
+                  select 1 from ChannelMember cm
+                  where cm.channel.id = :channelId
+                    and cm.user.id = :recipientId
+                    and cm.channel.archivedAt is null
+                    and cm.user.suspendedAt is null
+                    and coalesce(cm.emailNotifyEnabled, cm.user.emailNotifyEnabled) = true
+              )
+              and not exists (
+                  select 1 from ChannelRead cr
+                  where cr.channel.id = :channelId
+                    and cr.user.id = :recipientId
+                    and cr.lastReadAt >= m.createdAt
+              )
+              and exists (
+                  select 1 from MessageMention mn
+                  where mn.message = m and mn.user.id = :recipientId
+              )
+            order by m.createdAt desc, m.id desc
+            """)
+    List<Message> findUnreadMentionSnippetsForEmail(@Param("channelId") Long channelId,
+                                                    @Param("recipientId") Long recipientId,
+                                                    @Param("after") Instant after,
+                                                    @Param("upTo") Instant upTo,
+                                                    Pageable pageable);
 }
