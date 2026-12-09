@@ -35,6 +35,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -120,8 +121,7 @@ public class LinkPreviewService {
                     t.setDaemon(true);
                     return t;
                 },
-                (r, executor) -> log.warn("Link preview queue full ({} waiting); dropping a fetch — the message "
-                        + "is delivered, only its card is missing", props.getQueueCapacity()));
+                new ThreadPoolExecutor.AbortPolicy());
     }
 
     @PostConstruct
@@ -147,23 +147,65 @@ public class LinkPreviewService {
 
     /**
      * For each body, the card to show or null. One query for the lot; a body with no previewable
-     * URL costs nothing.
+     * URL costs nothing — and a page with zero URLs never opens a database transaction at all.
      */
-    @Transactional(readOnly = true)
     public List<LinkPreviewDto> previewsFor(List<String> bodies) {
         if (!props.isEnabled() || bodies.isEmpty()) {
             return nulls(bodies.size());
         }
-        var urls = bodies.stream().map(b -> LinkUrls.firstPreviewable(b).orElse(null)).toList();
-        var hashes = urls.stream().filter(u -> u != null).map(LinkUrls::hash).distinct().toList();
-        if (hashes.isEmpty()) {
+        var urlHashes = new ArrayList<String>(bodies.size());
+        var distinct = new java.util.LinkedHashSet<String>();
+        for (var b : bodies) {
+            var url = LinkUrls.firstPreviewable(b).orElse(null);
+            if (url == null) {
+                urlHashes.add(null);
+            } else {
+                var h = LinkUrls.hash(url);
+                urlHashes.add(h);
+                distinct.add(h);
+            }
+        }
+        if (distinct.isEmpty()) {
             return nulls(bodies.size());
         }
+        return previewsForHashes(urlHashes, distinct);
+    }
+
+    /**
+     * Same as {@link #previewsFor(List)}, accepting pre-extracted previewable URLs (nullable per
+     * element) so callers like {@code LinkPreviews.decorate} don't scan each body twice.
+     */
+    public List<LinkPreviewDto> previewsForUrls(List<String> urls) {
+        if (!props.isEnabled() || urls.isEmpty()) {
+            return nulls(urls.size());
+        }
+        var urlHashes = new ArrayList<String>(urls.size());
+        var distinct = new java.util.LinkedHashSet<String>();
+        for (var url : urls) {
+            if (url == null) {
+                urlHashes.add(null);
+            } else {
+                var h = LinkUrls.hash(url);
+                urlHashes.add(h);
+                distinct.add(h);
+            }
+        }
+        if (distinct.isEmpty()) {
+            return nulls(urls.size());
+        }
+        return previewsForHashes(urlHashes, distinct);
+    }
+
+    private List<LinkPreviewDto> previewsForHashes(List<String> urlHashes, Collection<String> distinct) {
         Map<String, LinkPreviewDto> byHash = new HashMap<>();
-        for (var row : repository.findAllByUrlHashIn(hashes)) {
+        for (var row : repository.findAllByUrlHashIn(distinct)) {
             if (row.isShowable()) byHash.put(row.getUrlHash(), LinkPreviewDto.from(row));
         }
-        return urls.stream().map(u -> u == null ? null : byHash.get(LinkUrls.hash(u))).toList();
+        var out = new ArrayList<LinkPreviewDto>(urlHashes.size());
+        for (var h : urlHashes) {
+            out.add(h == null ? null : byHash.get(h));
+        }
+        return out;
     }
 
     public LinkPreviewDto previewFor(String body) {
@@ -224,7 +266,8 @@ public class LinkPreviewService {
                     }
                 });
             } catch (RuntimeException rejected) {
-                // The rejection handler has already logged; nobody gets a card this time.
+                log.warn("Link preview queue full ({} waiting); dropping a fetch — the message "
+                        + "is delivered, only its card is missing", props.getQueueCapacity());
                 inFlight.remove(h);
                 future.complete(Optional.empty());
             }
@@ -232,12 +275,25 @@ public class LinkPreviewService {
         });
     }
 
+    private static final Duration LAST_SEEN_BUMP_INTERVAL = Duration.ofHours(1);
+
     /** Runs on the pool: consult the cache, maybe fetch, record the outcome, bump last-seen. */
     private Optional<LinkPreviewDto> refresh(String url, String hash) {
-        var existing = tx.execute(status -> repository.findByUrlHash(hash).orElse(null));
-        if (existing != null && isFresh(existing)) {
-            tx.executeWithoutResult(status -> repository.findByUrlHash(hash).ifPresent(LinkPreview::seen));
-            return existing.isShowable() ? Optional.of(LinkPreviewDto.from(existing)) : Optional.empty();
+        // Combine cache-hit lookup and conditional last_seen_at bump into one transaction; skip
+        // writing last_seen_at when already bumped within the last hour (retention is 180 days).
+        var cachedHit = tx.execute(status -> {
+            var existing = repository.findByUrlHash(hash).orElse(null);
+            if (existing == null || !isFresh(existing)) {
+                return null;
+            }
+            if (existing.getLastSeenAt() == null
+                    || Duration.between(existing.getLastSeenAt(), Instant.now()).compareTo(LAST_SEEN_BUMP_INTERVAL) >= 0) {
+                existing.seen();
+            }
+            return existing.isShowable() ? Optional.of(LinkPreviewDto.from(existing)) : Optional.<LinkPreviewDto>empty();
+        });
+        if (cachedHit != null) {
+            return cachedHit;
         }
 
         // Network, outside any transaction.
@@ -329,15 +385,34 @@ public class LinkPreviewService {
     public void purgeStale() {
         if (!props.isEnabled()) return;
         var cutoff = Instant.now().minus(props.getRetention());
-        var stale = tx.execute(status -> {
-            var rows = repository.findAllByLastSeenAtBefore(cutoff);
-            repository.deleteAll(rows);
-            return rows.stream().map(LinkPreview::getImageKey).filter(k -> k != null).toList();
-        });
-        if (stale == null || stale.isEmpty()) return;
-        stale.forEach(this::deleteImageQuietly);
-        log.info("Link previews: purged {} unseen since {}", stale.size(), cutoff);
+        final int batchSize = 500;
+        int totalPurged = 0;
+        while (true) {
+            var batch = tx.execute(status -> {
+                var rows = repository.findStaleBefore(cutoff, org.springframework.data.domain.PageRequest.of(0, batchSize));
+                if (rows.isEmpty()) {
+                    return null;
+                }
+                var ids = rows.stream().map(LinkPreview::getId).toList();
+                var keys = rows.stream().map(LinkPreview::getImageKey).filter(k -> k != null).toList();
+                repository.deleteByIdIn(ids);
+                return new PurgeBatch(rows.size(), keys);
+            });
+            if (batch == null || batch.count() == 0) {
+                break;
+            }
+            batch.imageKeys().forEach(this::deleteImageQuietly);
+            totalPurged += batch.count();
+            if (batch.count() < batchSize) {
+                break;
+            }
+        }
+        if (totalPurged > 0) {
+            log.info("Link previews: purged {} unseen since {}", totalPurged, cutoff);
+        }
     }
+
+    private record PurgeBatch(int count, List<String> imageKeys) {}
 
     /** Every image key a row still references — the live set for the orphan sweep. */
     @Transactional(readOnly = true)

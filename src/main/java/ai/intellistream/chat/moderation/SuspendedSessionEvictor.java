@@ -52,9 +52,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * collision-suffixed derivative of it, and they differ for exactly the email-shaped accounts that a
  * ban is most likely to be aimed at (see the N19 note in {@code ChatWebSocketController}).
  *
- * <p>Eviction scans the map rather than maintaining a per-user index. At 100k connections that is a
- * sub-millisecond walk of a few thousand entries per suspension, a few times a year, and it buys a
- * single structure that cannot disagree with itself about what is open.
+ * <p>A secondary {@code userId → Set<sessionId>} index ({@link #sessionsByUser}), updated
+ * atomically inside {@code sessions.computeIfPresent} and {@code afterConnectionClosed}, keeps
+ * {@link #closeAllFor}, {@link #sessionIdsFor}, and {@link #usernamesFor} O(user's open tabs)
+ * instead of scanning all live sockets.
  */
 @Component
 public class SuspendedSessionEvictor implements WebSocketMessageBrokerConfigurer, WebSocketHandlerDecoratorFactory {
@@ -64,9 +65,11 @@ public class SuspendedSessionEvictor implements WebSocketMessageBrokerConfigurer
     /** 1008 Policy Violation — the standard "you are not allowed to be here" close code. */
     private static final CloseStatus SUSPENDED = CloseStatus.POLICY_VIOLATION.withReason("Account suspended");
 
-    private record Live(WebSocketSession socket, Long userId) {}
+    private record Live(WebSocketSession socket, Long userId, String username) {}
 
     private final ConcurrentHashMap<String, Live> sessions = new ConcurrentHashMap<>();
+    /** Secondary index userId → sessionIds so closeAllFor / sessionIdsFor are O(user's tabs) not O(all sockets). */
+    private final ConcurrentHashMap<Long, java.util.Set<String>> sessionsByUser = new ConcurrentHashMap<>();
 
     /**
      * Registered as a plain {@code WebSocketMessageBrokerConfigurer} bean rather than by editing
@@ -84,13 +87,16 @@ public class SuspendedSessionEvictor implements WebSocketMessageBrokerConfigurer
         return new WebSocketHandlerDecorator(handler) {
             @Override
             public void afterConnectionEstablished(WebSocketSession session) throws Exception {
-                sessions.put(session.getId(), new Live(session, null));
+                sessions.put(session.getId(), new Live(session, null, null));
                 super.afterConnectionEstablished(session);
             }
 
             @Override
             public void afterConnectionClosed(WebSocketSession session, CloseStatus status) throws Exception {
-                sessions.remove(session.getId());
+                var removed = sessions.remove(session.getId());
+                if (removed != null && removed.userId() != null) {
+                    unindexUserSession(removed.userId(), session.getId());
+                }
                 super.afterConnectionClosed(session, status);
             }
         };
@@ -102,30 +108,66 @@ public class SuspendedSessionEvictor implements WebSocketMessageBrokerConfigurer
      * with a disconnect resolves as "not there, nothing to tag".
      */
     public void bind(String sessionId, Long userId) {
-        if (sessionId == null || userId == null) return;
-        sessions.computeIfPresent(sessionId,
-                (id, live) -> userId.equals(live.userId()) ? live : new Live(live.socket(), userId));
+        bind(sessionId, userId, null);
     }
 
     /**
-     * Close every open socket belonging to {@code userId}. Returns how many were closed, which the
-     * caller records in the audit trail — "suspended alice, closed 3 live sessions" is the line that
-     * answers whether the ban actually took effect.
-     *
-     * <p>Failures are logged and counted as not-closed rather than propagated: a socket that cannot
-     * be closed (already half-dead, peer gone) must not abort a suspension, and the frame-level
-     * refusal in {@code StompAuthorizationConfig} covers it regardless.
+     * Tag a live socket with the account (and optionally domain handle) that owns it. Idempotent,
+     * and a no-op for a session that has already gone away. Maintains {@link #sessionsByUser}
+     * atomically inside {@code sessions.computeIfPresent} so a concurrent close cannot leak an
+     * orphan session id into the index.
+     */
+    public void bind(String sessionId, Long userId, String username) {
+        if (sessionId == null || userId == null) return;
+        sessions.computeIfPresent(sessionId, (id, live) -> {
+            var resolvedName = username != null ? username : live.username();
+            if (userId.equals(live.userId()) && java.util.Objects.equals(resolvedName, live.username())) {
+                return live;
+            }
+            if (live.userId() != null && !userId.equals(live.userId())) {
+                unindexUserSession(live.userId(), sessionId);
+            }
+            sessionsByUser.compute(userId, (uid, set) -> {
+                if (set == null) set = ConcurrentHashMap.newKeySet(2);
+                set.add(sessionId);
+                return set;
+            });
+            return new Live(live.socket(), userId, resolvedName);
+        });
+    }
+
+    private void unindexUserSession(Long userId, String sessionId) {
+        sessionsByUser.computeIfPresent(userId, (uid, set) -> {
+            set.remove(sessionId);
+            return set.isEmpty() ? null : set;
+        });
+    }
+
+    /**
+     * Close every open socket belonging to {@code userId} with {@link #SUSPENDED}. O(user's open tabs).
      */
     public int closeAllFor(Long userId) {
+        return closeAllFor(userId, SUSPENDED);
+    }
+
+    /**
+     * Close every open socket belonging to {@code userId} with the given {@link CloseStatus}
+     * (e.g. {@link #SUSPENDED} on ban, or {@code CloseStatus.NORMAL} on logout).
+     */
+    public int closeAllFor(Long userId, CloseStatus status) {
         if (userId == null) return 0;
+        var closeStatus = status != null ? status : SUSPENDED;
+        var ids = sessionsByUser.get(userId);
+        if (ids == null || ids.isEmpty()) return 0;
         int closed = 0;
-        for (var live : sessions.values()) {
-            if (!userId.equals(live.userId())) continue;
+        for (var sessionId : java.util.List.copyOf(ids)) {
+            var live = sessions.get(sessionId);
+            if (live == null || !userId.equals(live.userId())) continue;
             try {
-                live.socket().close(SUSPENDED);
+                live.socket().close(closeStatus);
                 closed++;
             } catch (Exception e) {
-                log.warn("Could not close WebSocket session {} for suspended user {}",
+                log.warn("Could not close WebSocket session {} for user {}",
                         live.socket().getId(), userId, e);
             }
         }
@@ -133,26 +175,31 @@ public class SuspendedSessionEvictor implements WebSocketMessageBrokerConfigurer
     }
 
     /**
-     * The STOMP session ids currently open for {@code userId} on this node.
-     *
-     * <p>Read-only, and here rather than in a second map of its own because this class already holds
-     * exactly this association and a duplicate would be a second source of truth for "which sockets
-     * belong to whom". Its other consumer is channel-membership revocation
-     * ({@code ChannelSubscriptionRevoker}), which needs to find a departing member's subscriptions
-     * and has no other way to get from a domain user id to a session id. (Since
-     * {@code DomainHandleHandshakeHandler} a session's principal name is the domain handle, so a name
-     * could be matched as well; an id still cannot drift, and it is what the caller holds.)
-     *
-     * <p>Same scan-rather-than-index tradeoff as {@link #closeAllFor}, for the same reason: a
-     * sub-millisecond walk on a rare event buys one structure that cannot disagree with itself.
+     * The STOMP session ids currently open for {@code userId} on this node, in O(user's tabs).
      */
     public java.util.Set<String> sessionIdsFor(Long userId) {
         if (userId == null) return java.util.Set.of();
-        var out = new java.util.HashSet<String>();
-        sessions.forEach((sessionId, live) -> {
-            if (userId.equals(live.userId())) out.add(sessionId);
-        });
-        return out;
+        var ids = sessionsByUser.get(userId);
+        return ids == null || ids.isEmpty() ? java.util.Set.of() : java.util.Set.copyOf(ids);
+    }
+
+    /**
+     * All distinct non-null domain handles recorded across {@code userId}'s open sockets.
+     * Returning every handle (not just the first) ensures a live username rename never causes
+     * subscription revocation to miss an older session still registered under the previous handle.
+     */
+    public java.util.Set<String> usernamesFor(Long userId) {
+        if (userId == null) return java.util.Set.of();
+        var ids = sessionsByUser.get(userId);
+        if (ids == null || ids.isEmpty()) return java.util.Set.of();
+        var names = new java.util.HashSet<String>(2);
+        for (var sessionId : ids) {
+            var live = sessions.get(sessionId);
+            if (live != null && live.username() != null) {
+                names.add(live.username());
+            }
+        }
+        return names.isEmpty() ? java.util.Set.of() : java.util.Set.copyOf(names);
     }
 
     /** How many sockets this process currently holds open. Diagnostics and tests. */

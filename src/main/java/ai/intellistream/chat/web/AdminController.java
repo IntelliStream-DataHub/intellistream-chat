@@ -125,6 +125,16 @@ public class AdminController {
         timeFormats.into(model, me, locale);
         var s = settings.current();
 
+        // Batched aggregate counts replace 2*C + U per-row queries with 3 queries total.
+        var memberCounts = new HashMap<Long, Long>();
+        for (var r : members.countMembersPerChannel()) {
+            memberCounts.put((Long) r[0], ((Number) r[1]).longValue());
+        }
+        var messageCounts = new HashMap<Long, Long>();
+        for (var r : messages.countTopLevelLivePerChannel()) {
+            messageCounts.put((Long) r[0], ((Number) r[1]).longValue());
+        }
+
         // Channel summary: id, name, type, memberCount, messageCount.
         var channelRows = channels.findAll().stream()
                 .map(c -> {
@@ -132,15 +142,9 @@ public class AdminController {
                     row.put("id", c.getId());
                     row.put("name", c.getName());
                     row.put("type", c.getType().name());
-                    row.put("memberCount", members.countByChannel(c));
-                    row.put("messageCount", messages.countByChannelAndParentIsNull(c));
+                    row.put("memberCount", memberCounts.getOrDefault(c.getId(), 0L));
+                    row.put("messageCount", messageCounts.getOrDefault(c.getId(), 0L));
                     row.put("createdAt", c.getCreatedAt());
-                    // Archived channels are hidden from the sidebar and from channel search, so this
-                    // table is the one place in the product that lists every channel there is. Which
-                    // makes it the only place a workspace admin can see what has been archived — and
-                    // the only route back for a PRIVATE archived channel whose admins have all left,
-                    // since it cannot be joined and its page renders the "ask for an invitation"
-                    // screen for a non-member.
                     row.put("archived", c.isArchived());
                     row.put("archivedAt", c.getArchivedAt());
                     row.put("archivedBy", c.getArchivedByUsername());
@@ -149,7 +153,9 @@ public class AdminController {
                 .toList();
 
         var exposeEmails = s.isExposeUserEmails();
-        var userRows = users.findAll().stream()
+        var allUsers = users.findAll();
+        var usageByUser = storageQuotas.usageForAll(allUsers);
+        var userRows = allUsers.stream()
                 .map(u -> {
                     var row = new HashMap<String, Object>();
                     row.put("id", u.getId());
@@ -164,7 +170,7 @@ public class AdminController {
                     row.put("suspended", u.isSuspended());
                     row.put("suspendedAt", u.getSuspendedAt());
                     row.put("suspensionNote", u.getSuspensionNote());
-                    var usage = storageQuotas.usageFor(u);
+                    var usage = usageByUser.get(u.getId());
                     row.put("bytesUsed", usage.bytesUsed());
                     row.put("quotaBytes", usage.quotaBytes());
                     row.put("effectiveQuotaBytes", usage.effectiveQuotaBytes());

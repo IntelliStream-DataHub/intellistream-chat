@@ -17,18 +17,28 @@
 package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.service.AppSettingsService;
+import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.ControllerAdvice;
 import org.springframework.web.bind.annotation.ModelAttribute;
 
 /**
  * Exposes the admin-editable branding (title + logo URL) to every Thymeleaf template via
- * {@code ${appTitle}} and {@code ${appLogoUrl}} model attributes.
+ * {@code ${appTitle}}, {@code ${appLogoUrl}}, {@code ${appHasCustomLogo}} and
+ * {@code ${appFaviconUrl}} model attributes.
  *
- * <p>The logo URL points at {@code /branding/logo} (which redirects to the bundled default
- * when no custom upload exists), with a {@code ?v=...} cache-buster so the browser picks up
- * a fresh upload immediately.
+ * <p>Scoped strictly to MVC view controllers so REST API endpoints pay zero model-attribute
+ * overhead, and populates all four attributes from a single {@link AppSettingsService#current()}
+ * lookup.
  */
-@ControllerAdvice(basePackages = "ai.intellistream.chat.web")
+@ControllerAdvice(assignableTypes = {
+        HomeController.class,
+        AdminController.class,
+        ProfileController.class,
+        FilesController.class,
+        SavedController.class,
+        SearchPageController.class,
+        SecretSharePageController.class
+})
 public class BrandingModelAdvice {
 
     private final AppSettingsService settings;
@@ -37,33 +47,17 @@ public class BrandingModelAdvice {
         this.settings = settings;
     }
 
-    @ModelAttribute("appTitle")
-    public String title() {
-        return settings.current().getTitle();
-    }
-
-    @ModelAttribute("appLogoUrl")
-    public String logoUrl() {
+    @ModelAttribute
+    public void addBranding(Model model) {
         var s = settings.current();
-        return s.hasCustomLogo()
-                ? "/branding/logo?v=" + s.logoVersion()
-                : "/img/logo.svg";
-    }
-
-    @ModelAttribute("appHasCustomLogo")
-    public boolean hasCustomLogo() {
-        // Templates inline the bundled default mark (theme-aware SVG, fragments/logo.html)
-        // and only fall back to an <img> when an admin has uploaded a custom logo.
-        return settings.current().hasCustomLogo();
-    }
-
-    @ModelAttribute("appFaviconUrl")
-    public String faviconUrl() {
-        var s = settings.current();
+        var customLogo = s.hasCustomLogo();
+        var customUrl = customLogo ? "/branding/logo?v=" + s.logoVersion() : null;
+        model.addAttribute("appTitle", s.getTitle());
+        model.addAttribute("appLogoUrl", customLogo ? customUrl : "/img/logo.svg");
+        model.addAttribute("appHasCustomLogo", customLogo);
         // The bundled default logo is animated and detailed — tabs get a static,
-        // 16px-optimised variant instead. A custom uploaded logo serves both roles.
-        return s.hasCustomLogo()
-                ? "/branding/logo?v=" + s.logoVersion()
-                : "/img/favicon.svg";
+        // 16px-optimised variant instead. Versioned with ?v=1 so StaticAssetCacheConfig marks it
+        // immutable and favicon-alert.js pulsing never triggers 304 churn.
+        model.addAttribute("appFaviconUrl", customLogo ? customUrl : "/img/favicon.svg?v=1");
     }
 }

@@ -67,6 +67,30 @@ public class MessageForwardRestController {
     private final RateLimiter rateLimiter;
     private final ConversationAlertPublisher alerts;
     private final LinkPreviews linkPreviews;
+    private final ChannelAlertPublisher channelAlerts;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public MessageForwardRestController(MessageForwardService forwards,
+                                        ChannelService channelService,
+                                        ConversationService conversationService,
+                                        MarkdownRenderer markdown,
+                                        CurrentUser currentUser,
+                                        SimpMessagingTemplate broker,
+                                        RateLimiter rateLimiter,
+                                        ConversationAlertPublisher alerts,
+                                        LinkPreviews linkPreviews,
+                                        ChannelAlertPublisher channelAlerts) {
+        this.linkPreviews = linkPreviews;
+        this.channelAlerts = channelAlerts;
+        this.forwards = forwards;
+        this.channelService = channelService;
+        this.conversationService = conversationService;
+        this.markdown = markdown;
+        this.currentUser = currentUser;
+        this.broker = broker;
+        this.rateLimiter = rateLimiter;
+        this.alerts = alerts;
+    }
 
     public MessageForwardRestController(MessageForwardService forwards,
                                         ChannelService channelService,
@@ -77,15 +101,8 @@ public class MessageForwardRestController {
                                         RateLimiter rateLimiter,
                                         ConversationAlertPublisher alerts,
                                         LinkPreviews linkPreviews) {
-        this.linkPreviews = linkPreviews;
-        this.forwards = forwards;
-        this.channelService = channelService;
-        this.conversationService = conversationService;
-        this.markdown = markdown;
-        this.currentUser = currentUser;
-        this.broker = broker;
-        this.rateLimiter = rateLimiter;
-        this.alerts = alerts;
+        this(forwards, channelService, conversationService, markdown, currentUser, broker,
+                rateLimiter, alerts, linkPreviews, null);
     }
 
     @PostMapping("/{id}/forward")
@@ -117,6 +134,7 @@ public class MessageForwardRestController {
             // before its insert commits is a message everyone saw and nobody has.
             posted.whenDurable(() -> {
                 broker.convertAndSend("/topic/channels/" + target.getId(), MessageEvent.created(dto));
+                if (channelAlerts != null) channelAlerts.alertMessage(dto);
                 linkPreviews.unfurl(dto);
             });
             return Map.of("kind", "channel", "channelId", target.getId(), "message", dto);

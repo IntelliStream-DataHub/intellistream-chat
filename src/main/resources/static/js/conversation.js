@@ -65,58 +65,27 @@
   } = window.ChatKit;
   backfillAvatarColors();
 
+  const MAX_LIVE_MESSAGES = 400;
+
+  // O(1) tail lookup walking backwards from lastElementChild instead of querySelectorAll().
   const lastMessageEl = () => {
-    const items = messagesEl.querySelectorAll('li.message');
-    return items.length ? items[items.length - 1] : null;
+    for (let el = messagesEl?.lastElementChild; el; el = el.previousElementSibling) {
+      if (el.classList.contains('message')) return el;
+    }
+    return null;
   };
 
-/**
-   * Append several messages as one piece of work: measure once, insert them all, scroll once.
-   *
-   * appendMessage is right for a live message — one arrives, one is drawn. In a loop it is not:
-   * each call reads scrollHeight/scrollTop after the previous call inserted, so the browser must
-   * lay the whole list out again before it can answer, once per message.
-   */
-  const appendMessages = (rows) => {
-    if (!rows || rows.length === 0) return;
-    const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
-    let last = null;
-    rows.forEach((msg) => { last = appendMessage(msg, { batched: true }) || last; });
-    if (last && (nearBottom || rows.some((m) => m.authorUsername === myUsername))) {
-      last.scrollIntoView({ block: 'end' });
-    }
+  const trimOldestIfAtTail = () => {
+    if (!messagesEl) return;
+    const rows = messagesEl.querySelectorAll(':scope > li.message');
+    if (rows.length <= MAX_LIVE_MESSAGES) return;
+    const dropCount = rows.length - MAX_LIVE_MESSAGES;
+    for (let i = 0; i < dropCount; i++) rows[i].remove();
   };
 
-  /**
-   * @param opts.batched set by {@link appendMessages}; see there.
-   * @return the appended <li>, or undefined when the message was a duplicate or a thread reply
-   */
-  const appendMessage = (msg, opts) => {
-    if (!msg || !msg.id) return;
-    // A reply belongs in its thread, not in the feed. Its parent's "N replies" indicator moves
-    // either way — that is the only trace a thread leaves in the conversation, and it has to move
-    // whether or not the panel happens to be open on it.
-    if (msg.parentId) {
-      threadPanel?.appendReply(msg);
-      bumpThreadIndicator(msg.parentId, +1);
-      return;
-    }
-    // De-dupe across WS replays (and the upcoming local-append optimisation).
-    if (messagesEl.querySelector('li.message[data-id="' + msg.id + '"]')) return;
-    // Measure BEFORE appending: only follow the tail if the reader is already near it, or the
-    // message is their own — otherwise don't yank someone reading history down (BUG-15). A batch
-    // (see appendMessages) has already measured for the whole run, so it does not measure here:
-    // this read comes after the previous message's insert, and would force a fresh layout each time.
-    const batched = !!(opts && opts.batched);
-    const nearBottom = batched
-        ? false
-        : messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+  const buildMessageLi = (msg, prevDay, prevAuthor) => {
     const created = new Date(msg.createdAt);
     const curDay = dayKey(created);
-    const prev = lastMessageEl();
-    const prevDay = prev ? prev.dataset.day : null;
-    const prevAuthor = prev ? prev.dataset.author : null;
-
     const sameAuthor = prevAuthor === msg.authorUsername && curDay === prevDay;
     const li = document.createElement('li');
     li.className = 'message' + (sameAuthor ? ' grouped' : '');
@@ -158,7 +127,6 @@
       right.appendChild(body);
     }
 
-    // The link card, if the DTO carries one; a live message's arrives as a `link-preview` frame.
     const preview = window.ChatKit.buildLinkPreviewEl(msg.linkPreview);
     if (preview) right.appendChild(preview);
 
@@ -174,14 +142,70 @@
     }
 
     li.append(avatar, right);
+    return { li, curDay };
+  };
+
+  /**
+   * Append several messages as one piece of work: measure once, build off-document in a single
+   * DocumentFragment with O(1) Set dedupe, insert once, scroll once.
+   */
+  const appendMessages = (rows) => {
+    if (!rows || rows.length === 0 || !messagesEl) return;
+    const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+    const seen = new Set();
+    messagesEl.querySelectorAll('li.message[data-id]').forEach((li) => seen.add(li.dataset.id));
+    const prevEl = lastMessageEl();
+    let prevDay = prevEl ? prevEl.dataset.day : null;
+    let prevAuthor = prevEl ? prevEl.dataset.author : null;
+    const frag = document.createDocumentFragment();
+    const attached = [];
+    let last = null;
+    for (const msg of rows) {
+      if (!msg || !msg.id) continue;
+      if (msg.parentId) {
+        threadPanel?.appendReply(msg);
+        bumpThreadIndicator(msg.parentId, +1);
+        continue;
+      }
+      const key = String(msg.id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const { li, curDay } = buildMessageLi(msg, prevDay, prevAuthor);
+      frag.appendChild(li);
+      attached.push(li);
+      last = li;
+      prevDay = curDay;
+      prevAuthor = msg.authorUsername;
+    }
+    if (!attached.length) return;
+    messagesEl.appendChild(frag);
+    attached.forEach(attachActions);
+    if (nearBottom) trimOldestIfAtTail();
+    if (last && (nearBottom || rows.some((m) => m.authorUsername === myUsername))) {
+      last.scrollIntoView({ block: 'end' });
+    }
+  };
+
+  /**
+   * @return the appended <li>, or undefined when the message was a duplicate or a thread reply
+   */
+  const appendMessage = (msg) => {
+    if (!msg || !msg.id || !messagesEl) return;
+    if (msg.parentId) {
+      threadPanel?.appendReply(msg);
+      bumpThreadIndicator(msg.parentId, +1);
+      return;
+    }
+    if (messagesEl.querySelector('li.message[data-id="' + CSS.escape(String(msg.id)) + '"]')) return;
+    const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+    const prev = lastMessageEl();
+    const prevDay = prev ? prev.dataset.day : null;
+    const prevAuthor = prev ? prev.dataset.author : null;
+    const { li } = buildMessageLi(msg, prevDay, prevAuthor);
     messagesEl.appendChild(li);
     attachActions(li);
-    if (batched) return li;
+    if (nearBottom) trimOldestIfAtTail();
     if (nearBottom || msg.authorUsername === myUsername) {
-      // Scroll now and again as each image lands. An image attachment has no height until its
-      // bytes arrive, so a single scroll stops at what is momentarily the bottom and the picture
-      // then pushes itself below the fold. The first-paint path below already accounts for this;
-      // the live append path did not.
       const stick = () => li.scrollIntoView({ block: 'end' });
       stick();
       li.querySelectorAll('img').forEach((img) => {
@@ -190,6 +214,7 @@
         img.addEventListener('error', stick, { once: true });
       });
     }
+    return li;
   };
 
   // ---------- Server-rendered timestamps ----------
@@ -208,7 +233,7 @@
    * value it already had.
    */
   const rekeyServerDays = () => {
-    if (!messagesEl) return;
+    if (!messagesEl || !window.ChatTime?.adopted) return;
     messagesEl.querySelectorAll('li.message[data-created-at]').forEach((li) => {
       li.dataset.day = dayKey(new Date(li.dataset.createdAt));
     });
@@ -263,9 +288,10 @@
       const ids = await res.json();
       if (!Array.isArray(ids)) return;
       savedMessageIds.clear();
+      if (ids.length === 0) return; // skip tearing down & rebuilding all toolbars when none saved
       for (const id of ids) savedMessageIds.add(String(id));
-      // The rows on screen were drawn before the answer arrived; repaint their toolbars.
-      repaintActions();
+      // Repaint only the rows that are actually saved.
+      for (const id of savedMessageIds) repaintActions(id);
     } catch (_) {
       // A failed lookup leaves every bookmark drawn as "not saved". Clicking one still saves,
       // which is idempotent server-side, so the worst case is a wrong-looking icon.
@@ -352,13 +378,13 @@
     const right = li.querySelector(':scope > div');
     if (!right) return;
     const isEdit = (msg.bodyMarkdown || '') !== (li.dataset.bodyMarkdown || '');
-    // If the author has an edit form open and this update is only a reaction/attachment change
-    // (not a body edit), refresh just those trays — removing .message-edit here would destroy
-    // their unsaved draft the moment anyone reacts (BUG-14).
-    if (right.querySelector('.message-edit') && !isEdit) {
-      right.querySelectorAll('.message-reactions, .message-attachments').forEach(n => n.remove());
-      if (msg.attachments && msg.attachments.length) right.appendChild(window.ChatKit.buildAttachmentTray(msg.attachments));
+    // Non-edit updates (reactions, attachments): preserve .message-body, .link-preview, and any
+    // open .message-edit draft untouched so code blocks / Mermaid diagrams aren't torn down.
+    if (!isEdit) {
+      right.querySelectorAll('.message-reactions, .message-attachments, .thread-indicator').forEach(n => n.remove());
       if (msg.reactions && msg.reactions.length) right.appendChild(renderReactionTray(msg.reactions));
+      if (msg.attachments && msg.attachments.length) right.appendChild(window.ChatKit.buildAttachmentTray(msg.attachments));
+      if (msg.replyCount > 0) right.appendChild(window.ChatKit.buildThreadIndicator(msg.replyCount));
       return;
     }
     li.dataset.bodyMarkdown = msg.bodyMarkdown || '';
@@ -621,10 +647,13 @@
   // Presence.stompOptions() is not optional: it is the worker-driven heartbeat that keeps this
   // socket alive in a background tab, and the idle-ms header that keeps a reconnect from reading
   // as activity. Same shape as chat/index.js; keep the two identical.
-  const stomp = new StompJs.Client(Object.assign({
+  const stompOpts = Object.assign({
     brokerURL: wsUrl,
     reconnectDelay: 4000,
-  }, window.Presence ? window.Presence.stompOptions() : {}));
+  }, window.Presence ? window.Presence.stompOptions() : {});
+  const stomp = window.SharedStomp
+      ? window.SharedStomp.create(stompOpts)
+      : new StompJs.Client(stompOpts);
 
   // The conversation topic carries ConversationMessageDto (new message) and lightweight
   // ConversationEvent envelopes (member-added, message-updated, message-deleted, link-preview).
@@ -634,14 +663,33 @@
   // conversation left open in a background tab must NOT silently mark incoming messages read: that
   // would wipe the sidebar badge and the toast for messages nobody looked at. Same rule the channel
   // page follows, and the reason the refocus catch-up below exists.
-  const markRead = () => {
-    fetch('/api/conversations/' + conversationId + '/read',
-        { method: 'POST', headers: headers() }).catch(() => {});
+  // Debounced read-marker advance + dirty refocus catch-up: coalesces live bursts into at most
+  // 1 POST per 1.5s and skips no-op focus/visibilitychange POSTs when nothing arrived unfocused.
+  let hasUnreadInActiveConv = false;
+  let markReadTimer = null;
+  const flushMarkRead = (keepalive) => {
+    if (markReadTimer) { clearTimeout(markReadTimer); markReadTimer = null; }
+    hasUnreadInActiveConv = false;
+    fetch('/api/conversations/' + conversationId + '/read', {
+      method: 'POST',
+      headers: headers(),
+      keepalive: !!keepalive,
+    }).catch(() => {});
+  };
+  const scheduleMarkRead = () => {
+    if (markReadTimer) return;
+    markReadTimer = setTimeout(() => flushMarkRead(false), 1500);
   };
   const isForeground = () => document.visibilityState === 'visible' && document.hasFocus();
-  const catchUpRead = () => { if (isForeground()) markRead(); };
+  const catchUpRead = () => {
+    if (!hasUnreadInActiveConv || !isForeground()) return;
+    flushMarkRead(false);
+  };
   document.addEventListener('visibilitychange', catchUpRead);
   window.addEventListener('focus', catchUpRead);
+  window.addEventListener('pagehide', () => {
+    if (markReadTimer) flushMarkRead(true);
+  });
 
   /**
    * Move one sidebar DM row's unread badge. The count lives in `data-unread` rather than being read
@@ -685,8 +733,9 @@
     // reply, which counts toward this conversation's unread the same way a channel's does. Their
     // own is skipped: posting is not reading, and in a solo conversation the only thing that
     // writes without them is a fired reminder, which they should still find marked.
-    if (payload && payload.id && payload.authorUsername !== myUsername && isForeground()) {
-      markRead();
+    if (payload && payload.id && payload.authorUsername !== myUsername) {
+      if (isForeground()) scheduleMarkRead();
+      else hasUnreadInActiveConv = true;
     }
   }
 
@@ -770,10 +819,54 @@
       } catch (e) { /* ignore malformed */ }
     });
     if (window.Presence) window.Presence.attachStomp(stomp);
+    // Live channel unread/mention alerts on the DM page too (O(1) single user queue).
+    stomp.subscribe('/user/queue/channel-alerts', (frame) => {
+      try {
+        const ev = JSON.parse(frame.body);
+        if (!ev || ev.type !== 'created' || ev.authorUsername === myUsername) return;
+        const mentioned = !!(ev.mentions || []).includes(myUsername);
+        const li = document.querySelector('.sidebar .channel-list li[data-channel-id="'
+            + CSS.escape(String(ev.channelId)) + '"]');
+        if (li) {
+          const unread = Number(li.dataset.unread || 0) + 1;
+          const mentions = Number(li.dataset.mentions || 0) + (mentioned ? 1 : 0);
+          const muted = li.dataset.muted === 'true';
+          li.dataset.unread = String(unread);
+          li.dataset.mentions = String(mentions);
+          li.dataset.unreadCue = mentions > 0 ? 'count' : (unread > 0 && !muted ? 'bold' : 'none');
+          li.classList.add('has-unread');
+          if (mentions > 0) {
+            const a = li.querySelector('a');
+            let badge = a?.querySelector('.unread-badge');
+            if (a && !badge) {
+              badge = document.createElement('span');
+              badge.className = 'unread-badge mention' + (muted ? ' muted' : '');
+              a.appendChild(badge);
+            }
+            if (badge) badge.textContent = mentions > 99 ? '99+' : String(mentions);
+          }
+        }
+        if (mentioned && window.MentionInbox) window.MentionInbox.notifyMention();
+        if (mentioned) window.FaviconAlert?.pulse();
+      } catch (e) { /* ignore malformed */ }
+    });
     // Incoming calls and the signalling for one already in progress. calls.js no-ops when the
     // panel is absent, which is what a deployment with no TURN server configured looks like.
-    if (window.Calls) window.Calls.attachStomp(stomp);
+    callsAttachedForConn = false;
+    attachCalls();
   };
+  let callsAttachedForConn = false;
+  const attachCalls = () => {
+    if (!callsAttachedForConn && stomp.connected && window.Calls) {
+      callsAttachedForConn = true;
+      window.Calls.attachStomp(stomp);
+    }
+  };
+  // All deferred bundles (including calls) finish executing before DOMContentLoaded, so if STOMP
+  // connected while the deferred calls bundle was still downloading, attach it now.
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', attachCalls, { once: true });
+  }
   // Surface failures so the user can spot a CSP / handshake / auth issue in devtools
   // instead of an opaque "Not connected" with no clue why.
   stomp.onWebSocketError = (e) => console.warn('[DM] WebSocket error', e);
@@ -1195,6 +1288,7 @@
         list.appendChild(empty);
         return;
       }
+      const frag = document.createDocumentFragment();
       for (const m of members) {
         const li = document.createElement('li');
         const name = m.displayName || m.username;
@@ -1221,8 +1315,9 @@
           badge.textContent = 'admin';
           meta.appendChild(badge);
         }
-        list.appendChild(li);
+        frag.appendChild(li);
       }
+      list.appendChild(frag);
     };
 
     const loadMembers = async () => {
@@ -1276,11 +1371,7 @@
       await loadMembers();
     });
 
-    // Eagerly populate the count badge so the panel header shows "Members (N)" before
-    // the user opens it. Cheap — same endpoint as the open-panel fetch.
-    loadMembers();
-    // Expose for the STOMP member-added handler defined above; one tiny window-level
-    // surface beats threading the function through closure boundaries.
-    window.__refreshGroupMembers = loadMembers;
+    // Count badge is server-rendered by HomeController; full member list loads lazily on panel open.
+    window.__refreshGroupMembers = () => { if (loaded) loadMembers(); };
   }
 })();

@@ -172,6 +172,7 @@ presenceMenu.init();
       // unconditionally would clutter the panel for plain members.
       const viewerIsAdmin = members.some(
           (m) => m.username === myUsername && m.role === 'ADMIN');
+      const frag = document.createDocumentFragment();
       for (const m of members) {
         const li = document.createElement('li');
         const name = m.displayName || m.username;
@@ -286,8 +287,9 @@ presenceMenu.init();
           });
           meta.appendChild(remove);
         }
-        membersList.appendChild(li);
+        frag.appendChild(li);
       }
+      membersList.appendChild(frag);
     };
 
     const loadMembers = async () => {
@@ -321,9 +323,7 @@ presenceMenu.init();
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && isMembersOpen()) setMembersOpen(false);
     });
-
-    // Eagerly populate the count badge so the button shows "👥 N" before opening.
-    loadMembers();
+    // Count badge is server-rendered by HomeController; full member list loads lazily on panel open.
   }
 
   // ---------- Pinned messages panel ----------
@@ -343,8 +343,10 @@ presenceMenu.init();
     const pinsCountEl = document.getElementById('channel-pins-count');
 
     if (pinsToggle && pinsPanel && pinsList && activeChannelId) {
+      let pinsLoaded = false;
       const isPinsOpen = () => !pinsPanel.hidden;
       const setPinsOpen = (open) => {
+        if (open && !pinsLoaded) refreshPins();
         pinsPanel.hidden = !open;
         pinsToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
       };
@@ -426,6 +428,7 @@ presenceMenu.init();
               { headers: { 'Accept': 'application/json' }, credentials: 'same-origin' });
           if (!res.ok) throw new Error('pins load failed: ' + res.status);
           renderPins(await res.json());
+          pinsLoaded = true;
         } catch (e) {
           pinsList.innerHTML = '<li class="dm-empty">Could not load pinned messages.</li>';
         }
@@ -444,10 +447,7 @@ presenceMenu.init();
       document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && isPinsOpen()) setPinsOpen(false);
       });
-
-      // One request on load: it fills the badge and is also what the panel renders, so opening it
-      // costs nothing.
-      refreshPins();
+      // Pin badge count is server-rendered; full pin bodies load lazily when the panel opens.
     }
   }
 
@@ -1167,10 +1167,13 @@ presenceMenu.init();
     // Presence.stompOptions() is not optional: it is the worker-driven heartbeat that keeps this
     // socket alive in a background tab, and the idle-ms header that keeps a reconnect from reading
     // as activity. Same shape as conversation.js; keep the two identical.
-    const stomp = new StompJs.Client(Object.assign({
+    const stompOpts = Object.assign({
       brokerURL: wsUrl,
       reconnectDelay: 4000,
-    }, window.Presence ? window.Presence.stompOptions() : {}));
+    }, window.Presence ? window.Presence.stompOptions() : {});
+    const stomp = window.SharedStomp
+        ? window.SharedStomp.create(stompOpts)
+        : new StompJs.Client(stompOpts);
 
     const myUsername = meta('me-username');
     let stompConnectedBefore = false;
@@ -1228,46 +1231,42 @@ presenceMenu.init();
           noteTyping(t.username, t.displayName || t.username);
         }
       });
-      // One subscription per joined channel, so a message anywhere the user is a member reaches
-      // them — badge, chime, toast, bell — without a page load. Driven by joinedChannelIds (the
-      // server's membership list), never by what the sidebar rendered.
-      //
-      // Cost, since this is N frames on connect: every SUBSCRIBE is authorised by
-      // StompAuthorizationConfig, which resolves the channel through ChannelAccessCache (a map hit
-      // after the first user of that channel) and then calls requireMember — free for a PUBLIC
-      // channel, one cached membership check for a PRIVATE one. The per-session SUBSCRIBE rate cap
-      // was raised to match, because at 200 channels the old 200/min silently dropped the tail.
-      // A reconnect re-runs this block; the previous handles died with the socket.
+      // Single per-user queue for all non-active joined channels (unread badges, mentions, thread
+      // replies, renames, archives, deletes) — O(1) subscriptions per tab instead of O(joined_channels).
       channelSubscriptions.clear();
-      joinedChannelIds.forEach((id) => {
-        if (id === activeChannelId) return; // already subscribed above, with the full handler
-        channelSubscriptions.set(id, stomp.subscribe('/topic/channels/' + id, (frame) => {
+      stomp.subscribe('/user/queue/channel-alerts', (frame) => {
+        try {
           const ev = JSON.parse(frame.body);
-          // A channel renamed elsewhere has a sidebar row here that must move with it, even though
-          // this handler otherwise exists only to count unread.
-          if (ev.type && ev.type.startsWith('channel-')) { applyChannelEvent(ev); return; }
+          if (!ev) return;
+          if (ev.type && ev.type.startsWith('channel-')) {
+            if (String(ev.id) !== String(activeChannelId)) applyChannelEvent(ev);
+            return;
+          }
           if (ev.type !== 'created') return;
-          if (ev.message?.authorUsername === myUsername) return;
-          const mentioned = !!(ev.message?.mentions || []).includes(myUsername);
-          // Thread replies used to be dropped here (`|| ev.parentId` on the guard above), so a
-          // reply in another channel produced nothing at all. They count as ordinary unread — a
-          // reply is a message in the channel — and the server's unread query now agrees.
-          //
-          // The badge is not the notification: an unread count still reflects reality in a muted
-          // channel, it just does not interrupt. Muting means "stop telling me", not "pretend
-          // nothing happened".
+          const id = String(ev.channelId);
+          if (id === String(activeChannelId)) return; // already handled by active channel topic
+          if (ev.authorUsername === myUsername) return;
+          const mentioned = !!(ev.mentions || []).includes(myUsername);
           bumpSidebarUnread(id, mentioned);
+          const msgLike = {
+            id: ev.id,
+            parentId: ev.parentId || null,
+            authorUsername: ev.authorUsername,
+            authorDisplayName: ev.authorDisplayName,
+            bodyMarkdown: ev.preview || '',
+            mentions: ev.mentions || [],
+            threadParticipants: ev.threadParticipants || [],
+          };
           if (mentioned) {
-            if (shouldNotify(id, true)) maybeNotify(ev.message, id, false, 'mention');
+            if (shouldNotify(id, true)) maybeNotify(msgLike, id, false, 'mention');
           } else if (ev.parentId) {
-            // Only the people in the thread; everyone else gets the unread cue and nothing more.
-            if (inThread(ev.message) && shouldNotifyThreadReply(id)) {
-              maybeNotify(ev.message, id, false, 'thread');
+            if (inThread(msgLike) && shouldNotifyThreadReply(id)) {
+              maybeNotify(msgLike, id, false, 'thread');
             }
           } else if (shouldNotify(id, false)) {
-            maybeNotify(ev.message, id, false, 'channel');
+            maybeNotify(msgLike, id, false, 'channel');
           }
-        }));
+        } catch (e) { /* ignore malformed */ }
       });
       stomp.subscribe('/topic/users', (frame) => {
         const ev = JSON.parse(frame.body);
@@ -1330,18 +1329,44 @@ presenceMenu.init();
       if (window.Calls) window.Calls.attachStomp(stomp);
     };
 
-    // Catch-up read when the tab returns to the foreground: while backgrounded we deliberately
-    // don't mark live traffic read (see handleMessageEvent), so on refocus advance the marker
-    // once for the channel the user is actually looking at now.
-    const catchUpRead = () => {
+    // Debounced read-marker advance + dirty refocus catch-up: coalesces active-room bursts into
+    // at most 1 POST per 1.5s, skips no-op focus/visibilitychange POSTs when nothing arrived while
+    // unfocused, and only refreshes MentionInbox when a mention actually arrived or cleared.
+    let hasUnreadInActiveChannel = false;
+    let pendingMentionRefresh = false;
+    let markReadTimer = null;
+    const isForeground = () => document.visibilityState === 'visible' && document.hasFocus();
+
+    const flushMarkRead = (keepalive) => {
+      if (markReadTimer) { clearTimeout(markReadTimer); markReadTimer = null; }
       if (!activeChannelId) return;
-      if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
-      fetch('/api/channels/' + activeChannelId + '/read', { method: 'POST', headers: headers() })
-        .then(() => { if (window.MentionInbox) window.MentionInbox.refresh(); })
+      const shouldRefreshBell = !keepalive && (pendingMentionRefresh || !!window.MentionInbox?.hasUnread?.());
+      hasUnreadInActiveChannel = false;
+      pendingMentionRefresh = false;
+      fetch('/api/channels/' + activeChannelId + '/read', {
+        method: 'POST',
+        headers: headers(),
+        keepalive: !!keepalive,
+      })
+        .then(() => { if (shouldRefreshBell && window.MentionInbox) window.MentionInbox.refresh(); })
         .catch(() => {});
+    };
+
+    const scheduleMarkRead = (mentioned) => {
+      if (mentioned) pendingMentionRefresh = true;
+      if (markReadTimer) return;
+      markReadTimer = setTimeout(() => flushMarkRead(false), 1500);
+    };
+
+    const catchUpRead = () => {
+      if (!activeChannelId || !hasUnreadInActiveChannel || !isForeground()) return;
+      flushMarkRead(false);
     };
     document.addEventListener('visibilitychange', catchUpRead);
     window.addEventListener('focus', catchUpRead);
+    window.addEventListener('pagehide', () => {
+      if (markReadTimer) flushMarkRead(true);
+    });
 
     /**
      * Drop a transient banner above the composer for a few seconds. Reuses the
@@ -1481,14 +1506,13 @@ presenceMenu.init();
           // messages they watched arrive. Same foreground-only rule as a top-level message: a tab
           // left open in the background must not silently mark traffic read.
           if (event.message?.authorUsername !== myUsername) {
-            if (document.visibilityState === 'visible' && document.hasFocus()) {
-              fetch('/api/channels/' + activeChannelId + '/read', {
-                method: 'POST', headers: headers(),
-              })
-                .then(() => { if (window.MentionInbox) window.MentionInbox.refresh(); })
-                .catch(() => {});
-            }
             const mentioned = !!(event.message?.mentions || []).includes(myUsername);
+            if (isForeground()) {
+              scheduleMarkRead(mentioned);
+            } else {
+              hasUnreadInActiveChannel = true;
+              if (mentioned) pendingMentionRefresh = true;
+            }
             if (mentioned) {
               if (shouldNotify(activeChannelId, true)) {
                 maybeNotify(event.message, activeChannelId, true, 'mention');
@@ -1514,14 +1538,13 @@ presenceMenu.init();
           // silently mark incoming traffic read (that would wipe sidebar badges, the bell, and
           // unseen mention rows the user never looked at). The catch-up read fires on refocus.
           if (event.message?.authorUsername !== myUsername) {
-            if (document.visibilityState === 'visible' && document.hasFocus()) {
-              fetch('/api/channels/' + activeChannelId + '/read', {
-                method: 'POST', headers: headers(),
-              })
-                .then(() => { if (window.MentionInbox) window.MentionInbox.refresh(); })
-                .catch(() => {});
-            }
             const mentioned = !!(event.message?.mentions || []).includes(myUsername);
+            if (isForeground()) {
+              scheduleMarkRead(mentioned);
+            } else {
+              hasUnreadInActiveChannel = true;
+              if (mentioned) pendingMentionRefresh = true;
+            }
             if (shouldNotify(activeChannelId, mentioned)) {
               maybeNotify(event.message, activeChannelId, /* isActiveChannel */ true,
                   mentioned ? 'mention' : 'channel');
@@ -1863,9 +1886,12 @@ presenceMenu.init();
   // "Tuesday" partway through Monday evening.
   const formatDay = (d) => ChatTime.formatDay(d);
 
+  // O(1) tail lookup walking backwards from lastElementChild instead of querySelectorAll().
   const lastMessageEl = () => {
-    const items = messagesEl.querySelectorAll('li.message');
-    return items.length ? items[items.length - 1] : null;
+    for (let el = messagesEl?.lastElementChild; el; el = el.previousElementSibling) {
+      if (el.classList.contains('message')) return el;
+    }
+    return null;
   };
 
   /**
@@ -1962,35 +1988,106 @@ presenceMenu.init();
     });
   };
 
-  /**
-   * Append several messages as one piece of work: measure once, insert them all, scroll once.
-   *
-   * appendMessage on its own is right for a live message — one arrives, one is drawn. Called in a
-   * loop it is not: each call reads scrollHeight/scrollTop to decide whether to follow the tail,
-   * and that read comes after the previous call's insert, so the browser must lay the whole message
-   * list out again before it can answer. Fifty messages meant fifty layouts. Here the decision is
-   * taken once, before anything is inserted, and the dividers are repositioned once at the end.
-   */
-  const appendMessages = (rows) => {
-    if (!rows || rows.length === 0) return;
-    const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
-    let last = null;
-    rows.forEach((msg) => { last = appendMessage(msg, { batched: true }) || last; });
-    if (last && (nearBottom || rows.some((m) => m.authorUsername === myUsernameMeta))) {
-      stickToBottomThroughImageLoads(last);
-    }
-    positionDayDividers();
+  const MAX_LIVE_MESSAGES = 400;
+
+  /** Build an inline <li class="day-divider"> that sits directly inside <ol id="messages">. */
+  const buildDayDividerLi = (created) => {
+    const li = document.createElement('li');
+    li.className = 'day-divider';
+    li.setAttribute('role', 'separator');
+    li.dataset.day = dayKey(created);
+    const span = document.createElement('span');
+    span.textContent = formatDay(created);
+    li.append(span);
+    return li;
   };
 
   /**
-   * @param opts.batched set by {@link appendMessages}: skip this message's own tail measurement,
-   *        scroll and divider pass, because the batch does each of them once for the whole run.
+   * Cap live-tail DOM growth on long-lived tabs: when the user is pinned near the bottom and
+   * tailing live history, trim oldest rows above MAX_LIVE_MESSAGES and re-arm infinite scroll
+   * so scrolling up still loads them back from the server.
+   */
+  const trimOldestIfAtTail = () => {
+    if (!messagesEl || !infiniteScrollDownDone) return;
+    const rows = messagesEl.querySelectorAll(':scope > li.message');
+    if (rows.length <= MAX_LIVE_MESSAGES) return;
+    const dropCount = rows.length - MAX_LIVE_MESSAGES;
+    for (let i = 0; i < dropCount; i++) {
+      rows[i].remove();
+    }
+    // Remove all leading day dividers before the new first message, then ensure the new top row
+    // is never left headless (.grouped) and carries its own day divider.
+    const firstMsg = messagesEl.querySelector(':scope > li.message');
+    if (firstMsg) {
+      let cursor = firstMsg.previousElementSibling;
+      while (cursor) {
+        const prev = cursor.previousElementSibling;
+        if (cursor.classList.contains('day-divider')) cursor.remove();
+        cursor = prev;
+      }
+      firstMsg.classList.remove('grouped');
+      firstMsg.classList.add('first-of-day');
+      if (firstMsg.dataset.createdAt) {
+        messagesEl.insertBefore(buildDayDividerLi(new Date(firstMsg.dataset.createdAt)), firstMsg);
+      }
+      oldestLoadedAt = firstMsg.dataset.createdAt || oldestLoadedAt;
+      if (infiniteScrollDone) {
+        infiniteScrollDone = false;
+        setupInfiniteScroll();
+      }
+    }
+  };
+
+  /**
+   * Append several messages as one piece of work: measure once, build off-document in a single
+   * DocumentFragment with O(1) Set dedupe, insert once, scroll once.
+   */
+  const appendMessages = (rows) => {
+    if (!rows || rows.length === 0 || !messagesEl) return;
+    const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+    const seen = renderedMessageIds();
+    const prevEl = lastMessageEl();
+    let prevDay = prevEl ? prevEl.dataset.day : null;
+    let prevAuthor = prevEl ? prevEl.dataset.author : null;
+    const frag = document.createDocumentFragment();
+    const attached = [];
+    let last = null;
+    for (const msg of rows) {
+      if (!msg || !msg.id) continue;
+      const key = String(msg.id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const created = new Date(msg.createdAt);
+      const curDay = dayKey(created);
+      const isFirstOfDay = curDay !== prevDay;
+      if (isFirstOfDay) frag.append(buildDayDividerLi(created));
+      const sameAuthor = !isFirstOfDay && prevAuthor === msg.authorUsername;
+      const li = buildMessageLi(msg);
+      if (sameAuthor) li.classList.add('grouped');
+      if (isFirstOfDay) li.classList.add('first-of-day');
+      frag.append(li);
+      attached.push(li);
+      last = li;
+      prevDay = curDay;
+      prevAuthor = msg.authorUsername;
+    }
+    if (!attached.length) return;
+    messagesEl.append(frag);
+    attached.forEach(attachActions);
+    if (nearBottom) trimOldestIfAtTail();
+    if (last && (nearBottom || rows.some((m) => m.authorUsername === myUsernameMeta))) {
+      stickToBottomThroughImageLoads(last);
+    }
+  };
+
+  /**
    * @return the appended <li>, or undefined when the message was a duplicate
    */
-  const appendMessage = (msg, opts) => {
+  const appendMessage = (msg) => {
+    if (!msg || !msg.id || !messagesEl) return;
     // De-dupe: a live broadcast can race the final infinite-scroll page (which flips
     // infiniteScrollDownDone) and arrive for a message already rendered — without this
-    // guard it would append a duplicate <li> and a duplicate day-divider anchor.
+    // guard it would append a duplicate <li> and a duplicate day-divider.
     if (messagesEl.querySelector('li.message[data-id="' + CSS.escape(String(msg.id)) + '"]')) return;
     const created = new Date(msg.createdAt);
     const curDay = dayKey(created);
@@ -1999,74 +2096,53 @@ presenceMenu.init();
     const prevAuthor = prev ? prev.dataset.author : null;
 
     const isFirstOfDay = curDay !== prevDay;
-    if (isFirstOfDay) {
-      addDayDividerForNewMessage(msg.id, created);
-    }
-
     const sameAuthor = prevAuthor === msg.authorUsername && curDay === prevDay;
     const li = buildMessageLi(msg);
     if (sameAuthor) li.classList.add('grouped');
     if (isFirstOfDay) li.classList.add('first-of-day');
 
-    // Only follow the tail if the reader is already near the bottom; otherwise a live
-    // message would yank someone reading history straight down. (The prepend/history path
-    // preserves the viewport separately.) Measure BEFORE appending — and not at all when a batch
-    // has already measured for the whole run.
-    const batched = !!(opts && opts.batched);
-    const nearBottom = batched
-        ? false
-        : messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+    // Measure BEFORE appending so we only follow the tail if the reader is already near it.
+    const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+    if (isFirstOfDay) messagesEl.append(buildDayDividerLi(created));
     messagesEl.append(li);
     attachActions(li);
     flagAsAppearing(li);
-    if (!batched) {
-      if (nearBottom || msg.authorUsername === myUsernameMeta) {
-        stickToBottomThroughImageLoads(li);
-      }
-      positionDayDividers();
+    if (nearBottom) trimOldestIfAtTail();
+    if (nearBottom || msg.authorUsername === myUsernameMeta) {
+      stickToBottomThroughImageLoads(li);
     }
     return li;
   };
 
   /**
-   * Walk the current message list top-to-bottom and reset the {@code first-of-day} +
-   * {@code grouped} classes plus the day-divider layer to match. Called after a prepend
-   * so the day-of-week labels and run-grouping for the boundary message and its prior
-   * neighbour stay correct. O(N) over the visible message count, which is bounded by
-   * however many pages the user has scrolled through — fine in practice.
+   * Walk the current message list top-to-bottom and reset {@code first-of-day}, {@code grouped},
+   * and inline {@code <li class="day-divider">} elements to match. Called after a prepend/delete
+   * or timezone adoption.
    */
   const refreshDayDividers = () => {
     if (!messagesEl) return;
-    if (dividerLayer) {
-      dividerLayer.querySelectorAll('.day-divider').forEach((d) => d.remove());
-    }
+    messagesEl.querySelectorAll(':scope > li.day-divider').forEach((d) => d.remove());
     let prevDay = null;
     let prevAuthor = null;
-    messagesEl.querySelectorAll('li.message').forEach((li) => {
+    messagesEl.querySelectorAll(':scope > li.message').forEach((li) => {
       const curDay = li.dataset.day;
       const curAuthor = li.dataset.author;
       const isFirstOfDay = curDay !== prevDay;
       const isGrouped = !isFirstOfDay && curAuthor === prevAuthor;
       li.classList.toggle('first-of-day', isFirstOfDay);
       li.classList.toggle('grouped', isGrouped);
-      if (isFirstOfDay) {
-        addDayDividerForNewMessage(li.dataset.id, new Date(li.dataset.createdAt));
+      if (isFirstOfDay && li.dataset.createdAt) {
+        messagesEl.insertBefore(buildDayDividerLi(new Date(li.dataset.createdAt)), li);
       }
       prevDay = curDay;
       prevAuthor = curAuthor;
     });
-    positionDayDividers();
   };
 
-  // The server now renders data-day and <time> in the viewer's own zone (TimeView), so this is no
-  // longer papering over a server/client split — <time> text is already handled generically by
-  // ChatTime.rewriteAll(). What still has to happen here is the *keys*: when the browser's detected
-  // zone overrules the zone the server had (a fresh account whose zone was only guessed from
-  // Accept-Language, or somebody who has travelled), data-day was computed for the old zone, and a
-  // stale key puts the divider and the run-grouping on the wrong message. Re-key from
-  // data-created-at and rebuild.
+  // Re-key server-rendered timestamps and rebuild dividers ONLY when the browser's detected zone
+  // actually overruled the server's zone; when they agree (the common case), server HTML is final.
   const hydrateServerTimestamps = () => {
-    if (!messagesEl) return;
+    if (!messagesEl || !window.ChatTime?.adopted) return;
     messagesEl.querySelectorAll('li.message').forEach((li) => {
       if (!li.dataset.createdAt) return;
       const created = new Date(li.dataset.createdAt);
@@ -2317,63 +2393,9 @@ presenceMenu.init();
     }
   };
 
-  // ---------- Day-divider layer ----------
-  // Day-dividers live as siblings of .messages (inside .messages-stack) so the mask on
-  // .messages doesn't fade them. Each divider is anchored to the first message of its day;
-  // we keep them aligned to that message by setting `top` from anchor.offsetTop - scrollTop.
-  const dividerLayer = document.getElementById('day-divider-layer');
-
-  const addDayDividerForNewMessage = (messageId, created) => {
-    if (!dividerLayer) return;
-    const div = document.createElement('div');
-    div.className = 'day-divider';
-    div.dataset.anchorId = messageId;
-    div.dataset.day = dayKey(created);
-    const span = document.createElement('span');
-    span.textContent = formatDay(created);
-    div.append(span);
-    dividerLayer.appendChild(div);
-  };
-
-  let dividerRaf = 0;
-  const positionDayDividers = () => {
-    if (!dividerLayer || !messagesEl) return;
-    if (dividerRaf) return;
-    dividerRaf = requestAnimationFrame(() => {
-      dividerRaf = 0;
-      // Read every position first, then write every position. Interleaving them — measure this
-      // divider's anchor, move this divider, measure the next — makes each measurement force a
-      // layout, because the write before it dirtied the one the browser had just computed. Two
-      // passes cost one layout for the whole row of dividers, however many there are, and this runs
-      // on every scroll frame.
-      const scrollTop = messagesEl.scrollTop;
-      const placements = [];
-      dividerLayer.querySelectorAll('.day-divider').forEach((div) => {
-        const anchorId = div.dataset.anchorId;
-        const anchor = anchorId
-            ? messagesEl.querySelector('li.message[data-id="' + CSS.escape(anchorId) + '"]')
-            : null;
-        // Center the divider in the gap created by .first-of-day's margin-top (≈2.5rem ≈ 40px).
-        placements.push({ div: div, top: anchor ? anchor.offsetTop - scrollTop - 32 : null });
-      });
-      placements.forEach((p) => {
-        if (p.top === null) {
-          p.div.style.visibility = 'hidden';
-          return;
-        }
-        p.div.style.top = p.top + 'px';
-        p.div.style.visibility = 'visible';
-      });
-    });
-  };
-  messagesEl?.addEventListener('scroll', positionDayDividers, { passive: true });
-  window.addEventListener('resize', positionDayDividers);
-  // Re-key server-rendered timestamps into the browser's timezone before the first layout.
+  // Day dividers are ordinary inline <li class="day-divider"> items inside <ol id="messages">;
+  // no scroll/resize JS positioning loop is needed.
   hydrateServerTimestamps();
-  // Re-measure after the page settles (fonts/images may shift offsets).
-  setTimeout(positionDayDividers, 50);
-  setTimeout(positionDayDividers, 300);
-  positionDayDividers();
 
   // Add the .appearing class so CSS plays the slide-in + accent stripe, then strip it after the
   // longest animation completes so subsequent re-renders (edits, reactions) don't replay it.
@@ -2442,12 +2464,15 @@ presenceMenu.init();
       const ids = await res.json();
       if (!Array.isArray(ids)) return;
       savedMessageIds.clear();
+      if (ids.length === 0) return; // common case: skip tearing down & rebuilding all 50 toolbars
       for (const id of ids) savedMessageIds.add(String(id));
-      // The rows on screen were drawn before the answer arrived; repaint their toolbars.
-      document.querySelectorAll('li.message').forEach((li) => {
-        li.querySelector('.message-actions')?.remove();
-        attachActions(li);
-      });
+      // Only repaint the rows that are actually saved.
+      for (const id of savedMessageIds) {
+        document.querySelectorAll('li.message[data-id="' + CSS.escape(id) + '"]').forEach((li) => {
+          li.querySelector('.message-actions')?.remove();
+          attachActions(li);
+        });
+      }
     } catch (_) {
       // A failed lookup leaves every bookmark drawn as "not saved". Clicking one still saves,
       // which is idempotent server-side, so the worst case is a wrong-looking icon.
@@ -2934,30 +2959,27 @@ presenceMenu.init();
   const replaceMessageDom = (msg, target) => {
     const li = target || findMessageEl(msg.id);
     if (!li) return;
-    // Detect an actual body edit (vs. a reaction-only update) so we only flash on edits.
+    // Detect an actual body edit (vs. a reaction/pin/attachment update) so we skip destroying
+    // .message-body (and re-running highlight.js / Mermaid!) when the body did not change.
     const prevBody = li.dataset.bodyMarkdown || '';
     const newBody = msg.bodyMarkdown || '';
     const isEdit = newBody !== prevBody;
-    // Somebody else pinned or unpinned this: our copy of the pin list is now wrong, and the header
-    // badge with it. Checked here because the broadcast carries no "what changed" — an `updated`
-    // frame is the same frame whether it followed a reaction, an edit or a pin.
-    if ((li.dataset.pinned === 'true') !== !!msg.pinnedAt) refreshPins();
+    const pinChanged = (li.dataset.pinned === 'true') !== !!msg.pinnedAt;
+    if (pinChanged) refreshPins();
     const right = li.querySelector(':scope > div');
     if (!right) return;
-    // If the author has an edit form open and this update is only a reaction/attachment/poll
-    // change (not a body change), refresh just those trays — blowing away .message-edit here
-    // would destroy their unsaved draft the moment anyone reacts.
-    if (right.querySelector('.message-edit') && !isEdit) {
+    // Fast path for non-edit updates (reactions, pins, attachments, polls): preserve .message-body,
+    // .link-preview, and any open .message-edit draft untouched.
+    if (!isEdit) {
       right.querySelectorAll('.message-attachments, .message-reactions, .poll-widget').forEach(n => n.remove());
       if (msg.poll) right.appendChild(renderPollWidget(msg.poll));
       if (msg.attachments && msg.attachments.length) right.appendChild(ChatKit.buildAttachmentTray(msg.attachments));
       if (msg.reactions && msg.reactions.length) right.appendChild(renderReactionTray(msg.reactions));
-      // Someone else pinning this message while its author has the edit box open is not a reason
-      // to lose their draft, but it is still a reason to show the marker.
-      applyPinFlag(li, msg.pinnedAt);
-      li.querySelector('.message-actions')?.remove();
-      attachActions(li);
-      positionDayDividers();
+      if (pinChanged) {
+        applyPinFlag(li, msg.pinnedAt);
+        li.querySelector('.message-actions')?.remove();
+        attachActions(li);
+      }
       return;
     }
     li.dataset.bodyMarkdown = newBody;
@@ -2997,7 +3019,6 @@ presenceMenu.init();
     // Refresh action toolbar so edit visibility tracks the new body
     li.querySelector('.message-actions')?.remove();
     attachActions(li);
-    positionDayDividers();
   };
 
   const flashEdited = (bodyEl) => {
@@ -3009,9 +3030,6 @@ presenceMenu.init();
   const removeMessageDom = (id) => {
     const li = findMessageEl(id);
     if (li) li.remove();
-    // Drop any divider that was anchored to this message (orphans).
-    document.querySelectorAll('#day-divider-layer .day-divider[data-anchor-id="' + CSS.escape(id) + '"]')
-        .forEach(d => d.remove());
     // Remove from thread panel if present, and close if the parent itself got deleted.
     document.querySelectorAll('#thread-replies li[data-id="' + CSS.escape(id) + '"]').forEach(el => el.remove());
     const tp = document.querySelector('#thread-parent [data-id]');
@@ -3260,7 +3278,9 @@ presenceMenu.init();
     threadParentEl.innerHTML = '';
     threadRepliesEl.innerHTML = '';
     threadParentEl.appendChild(renderThreadMessage(data.parent, true));
-    for (const r of data.replies) threadRepliesEl.appendChild(renderThreadMessage(r, false));
+    const frag = document.createDocumentFragment();
+    for (const r of data.replies) frag.appendChild(renderThreadMessage(r, false));
+    threadRepliesEl.appendChild(frag);
     threadPanel.hidden = false;
     document.body.classList.add('thread-open');
     threadInput?.focus();

@@ -31,6 +31,10 @@ public interface MessageMentionRepository extends JpaRepository<MessageMention, 
 
     void deleteAllByMessage(Message message);
 
+    @org.springframework.data.jpa.repository.Modifying
+    @Query("delete from MessageMention mn where mn.message.id in :messageIds")
+    int deleteByMessageIdIn(@Param("messageIds") Collection<Long> messageIds);
+
     @Query("select mn.user.username from MessageMention mn where mn.message = :message")
     List<String> usernamesByMessage(@Param("message") Message message);
 
@@ -52,7 +56,7 @@ public interface MessageMentionRepository extends JpaRepository<MessageMention, 
              where mn.user_id = :userId
                and msg.channel_id in (:channelIds)
                and msg.deleted_at is null
-               and (cr.last_read_at is null or msg.created_at > cr.last_read_at)
+               and msg.created_at > coalesce(cr.last_read_at, '-infinity'::timestamptz)
                and (exists (select 1 from channels ch
                              where ch.id = msg.channel_id and ch.type = 'PUBLIC')
                     or exists (select 1 from channel_members cm
@@ -76,7 +80,7 @@ public interface MessageMentionRepository extends JpaRepository<MessageMention, 
                      on cr.channel_id = msg.channel_id and cr.user_id = mn.user_id
              where mn.user_id = :userId
                and msg.deleted_at is null
-               and (cr.last_read_at is null or msg.created_at > cr.last_read_at)
+               and msg.created_at > coalesce(cr.last_read_at, '-infinity'::timestamptz)
                and (exists (select 1 from channels ch
                              where ch.id = msg.channel_id and ch.type = 'PUBLIC')
                     or exists (select 1 from channel_members cm
@@ -101,7 +105,7 @@ public interface MessageMentionRepository extends JpaRepository<MessageMention, 
                      on cr.channel_id = msg.channel_id and cr.user_id = mn.user_id
              where mn.user_id = :userId
                and msg.deleted_at is null
-               and (cr.last_read_at is null or msg.created_at > cr.last_read_at)
+               and msg.created_at > coalesce(cr.last_read_at, '-infinity'::timestamptz)
                and (ch.type = 'PUBLIC'
                     or exists (select 1 from channel_members cm
                                 where cm.channel_id = msg.channel_id and cm.user_id = :userId))

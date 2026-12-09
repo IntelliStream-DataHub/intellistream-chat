@@ -30,7 +30,15 @@ import org.springframework.web.bind.annotation.ModelAttribute;
  * in {@code application-dev.properties}; operators can also flip the flag at runtime
  * via the env var without redeploying.
  */
-@ControllerAdvice(basePackages = "ai.intellistream.chat.web")
+@ControllerAdvice(assignableTypes = {
+        HomeController.class,
+        AdminController.class,
+        ProfileController.class,
+        FilesController.class,
+        SavedController.class,
+        SearchPageController.class,
+        SecretSharePageController.class
+})
 public class DevToolsModelAdvice {
 
     private final boolean enabled;

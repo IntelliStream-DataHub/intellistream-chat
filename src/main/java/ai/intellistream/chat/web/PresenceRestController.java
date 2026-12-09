@@ -58,17 +58,25 @@ public class PresenceRestController {
 
     private final PresenceService presenceService;
     private final CurrentUser currentUser;
-    private final SimpMessagingTemplate broker;
+    private final PresenceBroadcaster broadcaster;
     private final RateLimiter rateLimiter;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public PresenceRestController(PresenceService presenceService,
+                                  CurrentUser currentUser,
+                                  PresenceBroadcaster broadcaster,
+                                  RateLimiter rateLimiter) {
+        this.presenceService = presenceService;
+        this.currentUser = currentUser;
+        this.broadcaster = broadcaster;
+        this.rateLimiter = rateLimiter;
+    }
 
     public PresenceRestController(PresenceService presenceService,
                                   CurrentUser currentUser,
                                   SimpMessagingTemplate broker,
                                   RateLimiter rateLimiter) {
-        this.presenceService = presenceService;
-        this.currentUser = currentUser;
-        this.broker = broker;
-        this.rateLimiter = rateLimiter;
+        this(presenceService, currentUser, PresenceBroadcaster.immediate(broker), rateLimiter);
     }
 
     @GetMapping
@@ -86,7 +94,7 @@ public class PresenceRestController {
         var me = currentUser.resolve(principal);
         requireRate(me);
         var dto = presenceService.setStatus(me, body.emoji(), body.text(), body.clearAt());
-        broker.convertAndSend("/topic/presence", dto);
+        broadcaster.publish(dto);
         return dto;
     }
 
@@ -95,7 +103,7 @@ public class PresenceRestController {
         var me = currentUser.resolve(principal);
         requireRate(me);
         var dto = presenceService.clearStatus(me);
-        broker.convertAndSend("/topic/presence", dto);
+        broadcaster.publish(dto);
         return dto;
     }
 
@@ -110,7 +118,7 @@ public class PresenceRestController {
         requireRate(me);
         var kind = body == null || body.kind() == null ? PresenceKind.ACTIVE : body.kind();
         var dto = presenceService.setKind(me, kind);
-        broker.convertAndSend("/topic/presence", dto);
+        broadcaster.publish(dto);
         return dto;
     }
 
@@ -119,7 +127,7 @@ public class PresenceRestController {
         var me = currentUser.resolve(principal);
         requireRate(me);
         var dto = presenceService.clearKind(me);
-        broker.convertAndSend("/topic/presence", dto);
+        broadcaster.publish(dto);
         return dto;
     }
 

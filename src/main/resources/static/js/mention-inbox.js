@@ -41,6 +41,7 @@
   if (!btn || !panel || !list) return;
 
   let lastFetched = [];
+  let unreadCount = 0;
   let refreshPending = null;
 
   function csrfHeaders(extra) {
@@ -52,9 +53,10 @@
   }
 
   function setCount(n) {
-    if (n > 0) {
+    unreadCount = Math.max(0, Number(n) || 0);
+    if (unreadCount > 0) {
       countBadge.hidden = false;
-      countBadge.textContent = n > 99 ? '99+' : String(n);
+      countBadge.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
       btn.classList.add('has-mentions');
     } else {
       countBadge.hidden = true;
@@ -117,7 +119,25 @@
     list.replaceChildren(rows);
   }
 
-  async function refresh() {
+  async function refreshCount() {
+    try {
+      const countRes = await fetch('/api/mentions/count', {
+        headers: csrfHeaders(),
+        credentials: 'same-origin',
+      });
+      const count = countRes.ok ? await countRes.json().catch(() => null) : null;
+      if (count) setCount(count.unread || 0);
+    } catch (e) {
+      // Network error — leave the existing badge in place.
+    }
+  }
+
+  async function refresh(forceList) {
+    // Only pull the 20-item dropdown payload when the panel is open (or explicitly opening);
+    // closed-panel refreshes only need the lightweight /api/mentions/count integer.
+    if (!forceList && panel.hidden) {
+      return refreshCount();
+    }
     try {
       const [inboxRes, countRes] = await Promise.all([
         fetch('/api/mentions?limit=' + FETCH_LIMIT, { headers: csrfHeaders(), credentials: 'same-origin' }),
@@ -188,7 +208,7 @@
   function open() {
     panel.hidden = false;
     btn.setAttribute('aria-expanded', 'true');
-    refresh();
+    refresh(true);
   }
 
   function close() {
@@ -198,6 +218,10 @@
 
   function toggle() {
     if (panel.hidden) open(); else close();
+  }
+
+  function hasUnread() {
+    return unreadCount > 0;
   }
 
   btn.addEventListener('click', (e) => {
@@ -223,8 +247,8 @@
     if (e.key === 'Escape' && !panel.hidden) close();
   });
 
-  window.MentionInbox = { refresh, notifyMention, bumpCount, markAllRead, open, close };
+  window.MentionInbox = { refresh, notifyMention, bumpCount, markAllRead, open, close, hasUnread };
 
-  // Prime the badge on page load so the bell is correct before any WS event.
-  refresh();
+  // Prime only the count badge on page load; the 20-item list loads lazily when opened.
+  refreshCount();
 })();

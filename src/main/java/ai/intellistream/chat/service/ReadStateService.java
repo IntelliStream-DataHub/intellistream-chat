@@ -50,13 +50,10 @@ public class ReadStateService {
 
     /** Mark all current messages in {@code channel} as read for {@code user}. */
     @Transactional
-    public ChannelRead markRead(Channel channel, User user) {
+    public void markRead(Channel channel, User user) {
         // Single-statement upsert (N1): ON CONFLICT DO UPDATE handles both the first read and the
-        // concurrent-first-read race atomically. The old saveAndFlush + catch-and-reread could not
-        // recover on Postgres — the failed INSERT aborts the transaction, so the re-read threw and
-        // the loser still 500'd. markRead fires on every live message, so this race is realistic.
+        // concurrent-first-read race atomically. No read-back SELECT: no caller inspects the row.
         readRepo.upsertLastReadAt(channel.getId(), user.getId(), Instant.now());
-        return readRepo.findByChannelAndUser(channel, user).orElseThrow();
     }
 
     /**

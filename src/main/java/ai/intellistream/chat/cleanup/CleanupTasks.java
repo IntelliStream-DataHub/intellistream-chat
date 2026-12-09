@@ -62,7 +62,9 @@ public class CleanupTasks {
     private final ConversationMessageRepository conversationMessageRepo;
     private final MessageIndexService messageIndex;
     private final ai.intellistream.chat.linkpreview.LinkPreviewService linkPreviews;
+    private final org.springframework.transaction.support.TransactionTemplate primaryTx;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public CleanupTasks(CleanupProperties props,
                         AttachmentService attachmentService,
                         AvatarService avatarService,
@@ -72,7 +74,8 @@ public class CleanupTasks {
                         MessageRepository messageRepo,
                         ConversationMessageRepository conversationMessageRepo,
                         MessageIndexService messageIndex,
-                        ai.intellistream.chat.linkpreview.LinkPreviewService linkPreviews) {
+                        ai.intellistream.chat.linkpreview.LinkPreviewService linkPreviews,
+                        org.springframework.transaction.PlatformTransactionManager transactionManager) {
         this.linkPreviews = linkPreviews;
         this.props = props;
         this.attachmentService = attachmentService;
@@ -83,6 +86,28 @@ public class CleanupTasks {
         this.messageRepo = messageRepo;
         this.conversationMessageRepo = conversationMessageRepo;
         this.messageIndex = messageIndex;
+        // Default propagation / readOnly=false so reconcile DB reads always hit the primary,
+        // while keeping Lucene scans and fsync commits completely outside any open DB transaction.
+        this.primaryTx = transactionManager == null
+                ? null : new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+    }
+
+    public CleanupTasks(CleanupProperties props,
+                        AttachmentService attachmentService,
+                 AvatarService avatarService,
+                 AttachmentRepository attachmentRepo,
+                 ConversationAttachmentRepository convAttachmentRepo,
+                 UserRepository userRepo,
+                 MessageRepository messageRepo,
+                 ConversationMessageRepository conversationMessageRepo,
+                 MessageIndexService messageIndex,
+                 ai.intellistream.chat.linkpreview.LinkPreviewService linkPreviews) {
+        this(props, attachmentService, avatarService, attachmentRepo, convAttachmentRepo, userRepo,
+                messageRepo, conversationMessageRepo, messageIndex, linkPreviews, null);
+    }
+
+    private <T> T readPrimary(java.util.function.Supplier<T> work) {
+        return primaryTx == null ? work.get() : primaryTx.execute(status -> work.get());
     }
 
     /** CLEAN-1 + CLEAN-2: delete on-disk attachment/avatar files that no DB row references. */
@@ -150,24 +175,24 @@ public class CleanupTasks {
     /** CLEAN-3: reconcile the Lucene index with the messages table — index the missing, drop the stale. */
     @Scheduled(fixedDelayString = "${ichat.cleanup.reconcile-ms:3600000}",
                initialDelayString = "${ichat.cleanup.initial-delay-ms:300000}")
-    // Deliberately NOT readOnly = true. This method reads nothing but it deletes on what it read,
-    // and readOnly is what routes a transaction to the read replica when one is configured
-    // (ReadReplicaDataSourceConfig). A replica lags; a message committed a moment ago is in the
-    // index and not yet in the replica's copy of `messages`, which reads here as "stale" — and
-    // the sweep would delete the search document for a message that exists. The read ordering
-    // below (N3) closes the same window for the primary; only a primary read closes it at all.
-    @Transactional
+    // DB reads deliberately run through readPrimary (non-readOnly TransactionTemplate), never
+    // readOnly = true. This method writes nothing to Postgres, but it deletes from Lucene on what
+    // it read, and readOnly routes to the read replica when configured (ReadReplicaDataSourceConfig).
+    // A replica lags; a message committed a moment ago is in the index and not yet in the replica's
+    // copy of `messages`, which would read as "stale" and delete the search document for a live
+    // message. Scoping each DB read in readPrimary also keeps Lucene scans and fsync commits
+    // completely outside any open DB transaction.
     public void reconcileSearchIndex() {
         if (!props.isEnabled()) return;
-        // Snapshot the INDEX first, then the DB (N3). A message posted+indexed between the two reads
-        // is then absent from indexIds but present in dbIds → classified "missing" → re-indexed
-        // (an idempotent no-op), instead of the reverse order which classified it "stale" and
-        // DELETED its fresh doc. The stale direction stays correct: a message genuinely removed
-        // from the DB is in indexIds but not dbIds → dropped.
+        // Snapshot the INDEX first, then the primary DB (N3). A message posted+indexed between the
+        // two reads is then absent from indexIds but present in dbIds -> classified "missing" ->
+        // re-indexed (an idempotent no-op), instead of the reverse order which classified it "stale"
+        // and DELETED its fresh doc. The stale direction stays correct: a message genuinely removed
+        // from the DB is in indexIds but not dbIds -> dropped.
         var indexIds = messageIndex.allIndexedIds();
         Set<Long> dbIds;
         try {
-            dbIds = new HashSet<>(messageRepo.findAllMessageIds());
+            dbIds = readPrimary(() -> new HashSet<>(messageRepo.findAllMessageIds()));
         } catch (RuntimeException e) {
             log.warn("[cleanup:lucene] skipping reconcile — DB read failed", e);
             return;
@@ -191,18 +216,18 @@ public class CleanupTasks {
         }
         for (int i = 0; i < missing.size(); i += REINDEX_BATCH) {
             var batch = missing.subList(i, Math.min(i + REINDEX_BATCH, missing.size()));
-            // The attachment filenames belong to the document as much as the body does. A sweep
-            // that rebuilt these without them would be the worst version of this bug: correct on
-            // the day it ships, and quietly stripping files out of search an hour later.
-            var filenames = MessageIndexService.groupFilenames(
-                    messageRepo.findIndexFilenamesByIds(batch));
-            var docs = new ArrayList<MessageIndexService.IndexedMessage>(batch.size());
-            for (var m : messageRepo.findAllByIdWithAuthor(batch)) {
-                docs.add(new MessageIndexService.IndexedMessage(m.getId(), m.getChannel().getId(),
-                        m.getAuthor().getUsername(), m.getBodyMarkdown(),
-                        filenames.getOrDefault(m.getId(), List.of())));
-            }
-            messageIndex.reindex(docs); // one commit per batch, not per document (N26)
+            var docs = readPrimary(() -> {
+                var filenames = MessageIndexService.groupFilenames(
+                        messageRepo.findIndexFilenamesByIds(batch));
+                var out = new ArrayList<MessageIndexService.IndexedMessage>(batch.size());
+                for (var m : messageRepo.findAllByIdWithAuthor(batch)) {
+                    out.add(new MessageIndexService.IndexedMessage(m.getId(), m.getChannel().getId(),
+                            m.getAuthor().getUsername(), m.getBodyMarkdown(),
+                            filenames.getOrDefault(m.getId(), List.of())));
+                }
+                return out;
+            });
+            messageIndex.reindex(docs); // Lucene commit runs OUTSIDE any DB transaction
         }
         log.info("[cleanup:lucene] reconciled: indexed {} missing, removed {} stale",
                 missing.size(), stale.size());
@@ -216,16 +241,16 @@ public class CleanupTasks {
      */
     @Scheduled(fixedDelayString = "${ichat.cleanup.reconcile-ms:3600000}",
                initialDelayString = "${ichat.cleanup.initial-delay-ms:300000}")
-    // Not readOnly = true, for the reason spelled out on reconcileSearchIndex above: this one
-    // deletes too, so it has to read the primary.
-    @Transactional
+    // Uses readPrimary (not readOnly = true) for the reason spelled out on reconcileSearchIndex
+    // above: this sweep deletes from Lucene too, so it must read the primary while keeping Lucene
+    // scans and commits outside any open DB transaction.
     public void reconcileConversationSearchIndex() {
         if (!props.isEnabled()) return;
-        // Index first, then the DB — see reconcileSearchIndex above (N3).
+        // Index first, then the primary DB — see reconcileSearchIndex above (N3).
         var indexIds = messageIndex.allIndexedConversationIds();
         Set<Long> dbIds;
         try {
-            dbIds = new HashSet<>(conversationMessageRepo.findAllMessageIds());
+            dbIds = readPrimary(() -> new HashSet<>(conversationMessageRepo.findAllMessageIds()));
         } catch (RuntimeException e) {
             log.warn("[cleanup:lucene-dm] skipping reconcile — DB read failed", e);
             return;
@@ -249,10 +274,11 @@ public class CleanupTasks {
         }
         for (int i = 0; i < missing.size(); i += REINDEX_BATCH) {
             var batch = missing.subList(i, Math.min(i + REINDEX_BATCH, missing.size()));
-            messageIndex.reindexConversations(MessageIndexService.IndexedConversationMessage
+            var docs = readPrimary(() -> MessageIndexService.IndexedConversationMessage
                     .fromRows(conversationMessageRepo.findIndexRowsByIds(batch),
                             MessageIndexService.groupFilenames(
                                     conversationMessageRepo.findIndexFilenamesByIds(batch))));
+            messageIndex.reindexConversations(docs); // Lucene commit runs OUTSIDE any DB transaction
         }
         log.info("[cleanup:lucene-dm] reconciled: indexed {} missing, removed {} stale",
                 missing.size(), stale.size());

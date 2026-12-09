@@ -103,6 +103,7 @@
     // Nothing behind the dialog is usable any more, so take it out of reach of the keyboard and
     // assistive tech as well as the pointer.
     Array.from(document.body.children).forEach((el) => el.setAttribute('inert', ''));
+    document.body.classList.add('has-idle-modal');
     document.body.appendChild(backdrop);
     // The one thing there is to do; keep Tab from leaving it.
     button.focus();

@@ -51,6 +51,8 @@
       const img = document.createElement('img');
       img.className = 'avatar-image';
       img.alt = '';
+      img.loading = 'lazy';
+      img.decoding = 'async';
       const v = opts.avatarVersion ? '?v=' + opts.avatarVersion : '';
       img.src = '/api/users/' + encodeURIComponent(opts.username) + '/avatar' + v;
       img.addEventListener('error', () => img.remove());
@@ -598,6 +600,42 @@
    * block is content, not chrome — nothing breaks by skipping it) get a one-time console warning
    * instead of a hard dependency.
    */
+  const hasExplicitLanguage = (block) => {
+    for (const cls of block.classList) {
+      if (cls.startsWith('language-') || cls.startsWith('lang-')) return true;
+    }
+    return false;
+  };
+
+  const highlightOneBlock = (block) => {
+    if (block.dataset.highlighted === 'yes') return;
+    // Plain ``` fences without a language-* class would run highlightAuto() across all 36 bundled
+    // grammars on the main thread. Style them as plain code blocks instead.
+    if (!hasExplicitLanguage(block)) {
+      block.dataset.highlighted = 'yes';
+      block.classList.add('hljs');
+      return;
+    }
+    try {
+      window.hljs.highlightElement(block);
+    } catch (err) {
+      console.warn('[hljs] failed to highlight a block:', err);
+    }
+  };
+
+  let hljsObserver = null;
+  const getHljsObserver = () => {
+    if (hljsObserver || typeof IntersectionObserver !== 'function') return hljsObserver;
+    hljsObserver = new IntersectionObserver((entries, obs) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        obs.unobserve(entry.target);
+        highlightOneBlock(entry.target);
+      }
+    }, { rootMargin: '400px 0px' });
+    return hljsObserver;
+  };
+
   const highlightCode = (root) => {
     if (!root) return;
     // Mermaid sources are not code to colour; renderDiagrams turns them into pictures, and
@@ -614,13 +652,14 @@
       }
       return;
     }
+    // Defer offscreen blocks on full-page initial sweeps so long histories don't stall first paint.
+    const obs = (root === document && blocks.length > 6) ? getHljsObserver() : null;
     blocks.forEach((block) => {
-      // hljs v11 marks processed blocks with data-highlighted="yes"; re-running just spams a warning.
       if (block.dataset.highlighted === 'yes') return;
-      try {
-        window.hljs.highlightElement(block);
-      } catch (err) {
-        console.warn('[hljs] failed to highlight a block:', err);
+      if (obs && hasExplicitLanguage(block)) {
+        obs.observe(block);
+      } else {
+        highlightOneBlock(block);
       }
     });
   };
@@ -933,27 +972,43 @@
     document.removeEventListener('mousedown', onPickerOutside, { capture: true });
   };
 
+  let emojiDataPromise = null;
+  const loadEmojiData = () => {
+    if (window.EMOJI_DATA && window.EMOJI_DATA.groups) return Promise.resolve(window.EMOJI_DATA);
+    if (emojiDataPromise) return emojiDataPromise;
+    const url = document.querySelector('meta[name="emoji-data-url"]')?.content;
+    if (!url) return Promise.resolve(null);
+    emojiDataPromise = new Promise((resolve) => {
+      const script = document.createElement('script');
+      script.src = url;
+      script.async = true;
+      script.onload = () => { emojiByChar = null; resolve(window.EMOJI_DATA || null); };
+      script.onerror = () => { emojiDataPromise = null; resolve(null); };
+      document.head.append(script);
+    });
+    return emojiDataPromise;
+  };
+
   /**
    * Categorised + searchable emoji picker. Data comes from {@code window.EMOJI_DATA}
-   * (loaded by emoji-data.js). If that's missing we fall back to the small reaction-only
-   * set. {@code anchor} is the button the popover floats above; {@code onPick(emoji)}
-   * fires on selection.
+   * (loaded lazily from emoji-data.js on first open). If that's missing we fall back to the
+   * small reaction-only set while it loads. {@code anchor} is the button the popover floats
+   * above; {@code onPick(emoji)} fires on selection.
    */
   const openEmojiPicker = (anchor, onPick) => {
     closeEmojiPicker();
     if (!anchor) return;
-    const groups = (window.EMOJI_DATA && window.EMOJI_DATA.groups)
+    let groups = (window.EMOJI_DATA && window.EMOJI_DATA.groups)
       ? window.EMOJI_DATA.groups
       : [{ name: 'Common', icon: '😀', emojis: REACTION_PICKER_EMOJI.map((c) => ({ c, n: c, k: [] })) }];
 
-    // Read on every open, not once at load: a pick made in another picker (or another tab) should
-    // be at the top the next time this one opens.
-    const recent = readRecentEmoji();
-    // With nothing used yet there is no section and no tab — the picker is exactly what it was.
-    // A "Recently used (empty)" header would be a promise of a feature rather than the feature.
-    const displayGroups = recent.length
-      ? [{ name: 'Recently used', icon: '🕘', emojis: recent.map(emojiEntry) }, ...groups]
-      : groups;
+    const buildDisplayGroups = () => {
+      const recent = readRecentEmoji();
+      return recent.length
+        ? [{ name: 'Recently used', icon: '🕘', emojis: recent.map(emojiEntry) }, ...groups]
+        : groups;
+    };
+    let displayGroups = buildDisplayGroups();
 
     const picker = document.createElement('div');
     picker.className = 'emoji-picker';
@@ -971,32 +1026,43 @@
 
     const tabs = document.createElement('div');
     tabs.className = 'emoji-picker-tabs';
-    displayGroups.forEach((g, i) => {
-      const tab = document.createElement('button');
-      tab.type = 'button';
-      tab.className = 'emoji-picker-tab' + (i === 0 ? ' active' : '');
-      tab.dataset.group = String(i);
-      tab.textContent = g.icon;
-      tab.title = g.name;
-      tabs.appendChild(tab);
-    });
+    const renderTabs = () => {
+      const frag = document.createDocumentFragment();
+      displayGroups.forEach((g, i) => {
+        const tab = document.createElement('button');
+        tab.type = 'button';
+        tab.className = 'emoji-picker-tab' + (i === 0 ? ' active' : '');
+        tab.dataset.group = String(i);
+        tab.textContent = g.icon;
+        tab.title = g.name;
+        frag.appendChild(tab);
+      });
+      tabs.replaceChildren(frag);
+    };
+    renderTabs();
     picker.appendChild(tabs);
 
     const results = document.createElement('div');
     results.className = 'emoji-picker-results';
     picker.appendChild(results);
 
+    // Single delegated click handler instead of 652 per-button closures.
+    results.addEventListener('click', (ev) => {
+      const b = ev.target.closest('.emoji-picker-btn');
+      if (!b) return;
+      const char = b.dataset.emoji || b.textContent;
+      rememberEmoji(char);
+      closeEmojiPicker();
+      onPick(char);
+    });
+
     const buildEmojiBtn = (e) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'emoji-picker-btn';
+      b.dataset.emoji = e.c;
       b.textContent = e.c;
       b.title = e.n;
-      b.addEventListener('click', () => {
-        rememberEmoji(e.c);
-        closeEmojiPicker();
-        onPick(e.c);
-      });
       return b;
     };
     const matches = (emoji, lower) => {
@@ -1025,7 +1091,6 @@
       results.replaceChildren(sections);
     };
     const renderSearch = (q) => {
-      results.innerHTML = '';
       const lower = q.toLowerCase();
       const grid = document.createElement('div');
       grid.className = 'emoji-picker-grid';
@@ -1044,9 +1109,9 @@
         const empty = document.createElement('div');
         empty.className = 'emoji-picker-empty';
         empty.textContent = 'No emoji found.';
-        results.appendChild(empty);
+        results.replaceChildren(empty);
       } else {
-        results.appendChild(grid);
+        results.replaceChildren(grid);
       }
     };
 
@@ -1058,14 +1123,20 @@
       const section = results.querySelector('.emoji-picker-section[data-group="' + idx + '"]');
       if (section) section.scrollIntoView({ behavior: 'auto', block: 'start' });
     });
+    let scrollRaf = 0;
     results.addEventListener('scroll', () => {
-      const sections = results.querySelectorAll('.emoji-picker-section');
-      const top = results.scrollTop;
-      let active = sections[0];
-      sections.forEach((s) => { if (s.offsetTop - 20 <= top) active = s; });
-      const idx = active?.dataset.group;
-      tabs.querySelectorAll('.emoji-picker-tab').forEach((t) => {
-        t.classList.toggle('active', t.dataset.group === idx);
+      if (scrollRaf) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        const sections = results.querySelectorAll('.emoji-picker-section');
+        if (!sections.length) return;
+        const top = results.scrollTop;
+        let active = sections[0];
+        for (const s of sections) { if (s.offsetTop - 20 <= top) active = s; }
+        const idx = active?.dataset.group;
+        tabs.querySelectorAll('.emoji-picker-tab').forEach((t) => {
+          t.classList.toggle('active', t.dataset.group === idx);
+        });
       });
     }, { passive: true });
 
@@ -1084,17 +1155,30 @@
 
     renderGroups();
     document.body.appendChild(picker);
-    // Measure the anchor and the picker once each, then write. Reading offsetHeight and then
-    // offsetWidth after each style write made the browser lay the page out three times to place
-    // one popup; one rect read answers both questions.
-    const rect = anchor.getBoundingClientRect();
-    picker.style.position = 'fixed';
-    const size = picker.getBoundingClientRect();
-    const desiredTop = rect.top - size.height - 6;
-    picker.style.top = Math.max(8, desiredTop) + 'px';
-    const desiredLeft = rect.left - size.width + rect.width;
-    picker.style.left = Math.max(8, Math.min(desiredLeft, window.innerWidth - size.width - 8)) + 'px';
+    const positionPicker = () => {
+      const rect = anchor.getBoundingClientRect();
+      picker.style.position = 'fixed';
+      const size = picker.getBoundingClientRect();
+      const desiredTop = rect.top - size.height - 6;
+      picker.style.top = Math.max(8, desiredTop) + 'px';
+      const desiredLeft = rect.left - size.width + rect.width;
+      picker.style.left = Math.max(8, Math.min(desiredLeft, window.innerWidth - size.width - 8)) + 'px';
+    };
+    positionPicker();
     emojiPickerEl = picker;
+    // Lazy-load the full emoji dataset on first open and hydrate the open picker in place.
+    if (!(window.EMOJI_DATA && window.EMOJI_DATA.groups)) {
+      loadEmojiData().then((data) => {
+        if (!data || !data.groups || emojiPickerEl !== picker) return;
+        groups = data.groups;
+        displayGroups = buildDisplayGroups();
+        renderTabs();
+        const q = search.value.trim();
+        if (q.length === 0) renderGroups();
+        else renderSearch(q);
+        positionPicker();
+      });
+    }
     // Autofocus the search on desktop only — on touch devices it would pop the
     // software keyboard over the picker the moment it opens.
     if (!touchOnly.matches) setTimeout(() => search.focus());
@@ -1505,8 +1589,9 @@
     const video = document.createElement('video');
     video.className = 'attachment-video-player';
     video.controls = true;
-    // Enough for the duration and, on most browsers, the first frame — not the whole file.
-    video.preload = 'metadata';
+    // Defer byte fetches until the reader actually presses Play so offscreen videos don't trigger
+    // eager range requests on channel open.
+    video.preload = 'none';
     video.playsInline = true;
     video.setAttribute('aria-label', card.title || 'Video');
     const href = card.getAttribute('href');
@@ -2142,7 +2227,9 @@
       parentEl.innerHTML = '';
       repliesEl.innerHTML = '';
       parentEl.appendChild(opts.renderMessage(data.parent, true));
-      for (const r of data.replies || []) repliesEl.appendChild(opts.renderMessage(r, false));
+      const frag = document.createDocumentFragment();
+      for (const r of data.replies || []) frag.appendChild(opts.renderMessage(r, false));
+      repliesEl.appendChild(frag);
       panel.hidden = false;
       document.body.classList.add('thread-open');
       input?.focus();

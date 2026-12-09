@@ -67,6 +67,44 @@ public class ChannelRestController {
     private final ai.intellistream.chat.slash.SlashCommandService slashCommands;
     private final ChannelDestruction channelDestruction;
     private final LinkPreviews linkPreviews;
+    private final ChannelAlertPublisher channelAlerts;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ChannelRestController(ChannelService channelService,
+                                 MessageService messageService,
+                                 ai.intellistream.chat.slash.SlashCommandService slashCommands,
+                                 AttachmentService attachmentService,
+                                 ReactionService reactionService,
+                                 ReadStateService readStateService,
+                                 UserService userService,
+                                 PollService pollService,
+                                 MarkdownRenderer markdown,
+                                 CurrentUser currentUser,
+                                 RateLimiter rateLimiter,
+                                 SimpMessagingTemplate broker,
+                                 MessageMentionRepository mentionRepository,
+                                 ai.intellistream.chat.service.SidebarService sidebarService,
+                                 ChannelDestruction channelDestruction,
+                                 LinkPreviews linkPreviews,
+                                 ChannelAlertPublisher channelAlerts) {
+        this.sidebarService = sidebarService;
+        this.channelDestruction = channelDestruction;
+        this.linkPreviews = linkPreviews;
+        this.channelAlerts = channelAlerts;
+        this.slashCommands = slashCommands;
+        this.channelService = channelService;
+        this.messageService = messageService;
+        this.attachmentService = attachmentService;
+        this.reactionService = reactionService;
+        this.readStateService = readStateService;
+        this.userService = userService;
+        this.pollService = pollService;
+        this.markdown = markdown;
+        this.currentUser = currentUser;
+        this.rateLimiter = rateLimiter;
+        this.broker = broker;
+        this.mentionRepository = mentionRepository;
+    }
 
     public ChannelRestController(ChannelService channelService,
                                  MessageService messageService,
@@ -84,22 +122,9 @@ public class ChannelRestController {
                                  ai.intellistream.chat.service.SidebarService sidebarService,
                                  ChannelDestruction channelDestruction,
                                  LinkPreviews linkPreviews) {
-        this.sidebarService = sidebarService;
-        this.channelDestruction = channelDestruction;
-        this.linkPreviews = linkPreviews;
-        this.slashCommands = slashCommands;
-        this.channelService = channelService;
-        this.messageService = messageService;
-        this.attachmentService = attachmentService;
-        this.reactionService = reactionService;
-        this.readStateService = readStateService;
-        this.userService = userService;
-        this.pollService = pollService;
-        this.markdown = markdown;
-        this.currentUser = currentUser;
-        this.rateLimiter = rateLimiter;
-        this.broker = broker;
-        this.mentionRepository = mentionRepository;
+        this(channelService, messageService, slashCommands, attachmentService, reactionService,
+                readStateService, userService, pollService, markdown, currentUser, rateLimiter,
+                broker, mentionRepository, sidebarService, channelDestruction, linkPreviews, null);
     }
 
     @GetMapping
@@ -187,8 +212,9 @@ public class ChannelRestController {
         }
         var channel = channelService.requireById(id);
         var updated = channelService.rename(channel, body.name(), body.description(), me);
-        broker.convertAndSend("/topic/channels/" + id,
-                ai.intellistream.chat.web.dto.ChannelEvent.updated(updated));
+        var event = ai.intellistream.chat.web.dto.ChannelEvent.updated(updated);
+        broker.convertAndSend("/topic/channels/" + id, event);
+        if (channelAlerts != null) channelAlerts.alertChannelEvent(id, event);
         return ChannelDto.from(updated);
     }
 
@@ -209,8 +235,9 @@ public class ChannelRestController {
     public ChannelDto archive(@PathVariable Long id, Principal principal) {
         var me = currentUser.resolve(principal);
         var archived = channelService.archive(channelService.requireById(id), me);
-        broker.convertAndSend("/topic/channels/" + id,
-                ai.intellistream.chat.web.dto.ChannelEvent.archived(archived));
+        var event = ai.intellistream.chat.web.dto.ChannelEvent.archived(archived);
+        broker.convertAndSend("/topic/channels/" + id, event);
+        if (channelAlerts != null) channelAlerts.alertChannelEvent(id, event);
         return ChannelDto.from(archived);
     }
 
@@ -226,8 +253,9 @@ public class ChannelRestController {
     public ChannelDto unarchive(@PathVariable Long id, Principal principal) {
         var me = currentUser.resolve(principal);
         var live = channelService.unarchive(channelService.requireById(id), me);
-        broker.convertAndSend("/topic/channels/" + id,
-                ai.intellistream.chat.web.dto.ChannelEvent.unarchived(live));
+        var event = ai.intellistream.chat.web.dto.ChannelEvent.unarchived(live);
+        broker.convertAndSend("/topic/channels/" + id, event);
+        if (channelAlerts != null) channelAlerts.alertChannelEvent(id, event);
         return ChannelDto.from(live);
     }
 
@@ -415,8 +443,10 @@ public class ChannelRestController {
         var replyCounts = messageService.threadReplyCounts(rows);
         // Batch-load polls so /poll-host messages render their vote widget on first paint.
         var polls = pollService.pollsForMessages(rows, me);
+        var knownMentions = markdown.resolveMentionUsernames(
+                rows.stream().map(ai.intellistream.chat.domain.Message::getBodyMarkdown).toList());
         return linkPreviews.decorate(rows.stream()
-                .map(m -> MessageDto.from(m, markdown.render(m.getBodyMarkdown()),
+                .map(m -> MessageDto.from(m, markdown.render(m.getBodyMarkdown(), knownMentions),
                         attachments.getOrDefault(m.getId(), List.of()),
                         reactions.getOrDefault(m.getId(), List.of()),
                         replyCounts.getOrDefault(m.getId(), 0L),
@@ -448,8 +478,10 @@ public class ChannelRestController {
         var reactions = reactionService.groupingsFor(rows, me);
         var replyCounts = messageService.threadReplyCounts(rows);
         var polls = pollService.pollsForMessages(rows, me);
+        var knownMentions = markdown.resolveMentionUsernames(
+                rows.stream().map(ai.intellistream.chat.domain.Message::getBodyMarkdown).toList());
         return linkPreviews.decorate(rows.stream()
-                .map(m -> MessageDto.from(m, markdown.render(m.getBodyMarkdown()),
+                .map(m -> MessageDto.from(m, markdown.render(m.getBodyMarkdown(), knownMentions),
                         attachments.getOrDefault(m.getId(), List.of()),
                         reactions.getOrDefault(m.getId(), List.of()),
                         replyCounts.getOrDefault(m.getId(), 0L),
@@ -474,8 +506,11 @@ public class ChannelRestController {
     public List<MessageDto> pins(@PathVariable Long id, Principal principal) {
         var me = currentUser.resolve(principal);
         var channel = channelService.requireById(id);
-        return messageService.pinned(channel, me).stream()
-                .map(m -> MessageDto.from(m, markdown.render(m.getBodyMarkdown())))
+        var pinned = messageService.pinned(channel, me);
+        var knownMentions = markdown.resolveMentionUsernames(
+                pinned.stream().map(ai.intellistream.chat.domain.Message::getBodyMarkdown).toList());
+        return pinned.stream()
+                .map(m -> MessageDto.from(m, markdown.render(m.getBodyMarkdown(), knownMentions)))
                 .toList();
     }
 
@@ -513,6 +548,7 @@ public class ChannelRestController {
             var commandDto = MessageDto.from(slashed.message(),
                     markdown.render(slashed.message().getBodyMarkdown()));
             broker.convertAndSend("/topic/channels/" + id, MessageEvent.created(commandDto));
+            if (channelAlerts != null) channelAlerts.alertMessage(commandDto);
             return commandDto;
         }
         var posted = messageService.postWithMentions(channel, me, body.body());
@@ -524,6 +560,7 @@ public class ChannelRestController {
         // @mention notifications — mirroring the WS send path (N6). Without this, a message posted
         // via HTTP was invisible until reload.
         broker.convertAndSend("/topic/channels/" + id, MessageEvent.created(dto));
+        if (channelAlerts != null) channelAlerts.alertMessage(dto);
         linkPreviews.unfurl(dto);
         return dto;
     }

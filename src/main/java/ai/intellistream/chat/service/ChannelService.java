@@ -216,6 +216,22 @@ public class ChannelService {
     }
 
     @Transactional(readOnly = true)
+    public List<Long> listChannelIdsForUser(User user) {
+        return memberRepository.findChannelIdsForUser(user);
+    }
+
+    /** Single-row membership lookup carrying existence, role, and notification level at once. */
+    @Transactional(readOnly = true)
+    public java.util.Optional<ChannelMember> membership(Channel channel, User user) {
+        return memberRepository.findByChannelAndUser(channel, user);
+    }
+
+    @Transactional(readOnly = true)
+    public long memberCount(Channel channel) {
+        return memberRepository.countByChannel(channel);
+    }
+
+    @Transactional(readOnly = true)
     public List<ChannelMember> members(Channel channel) {
         return memberRepository.findAllByChannelOrderByJoinedAtAsc(channel);
     }
@@ -244,6 +260,8 @@ public class ChannelService {
         if (memberRepository.findByChannelAndRoleForUpdate(channel, ChannelRole.ADMIN).isEmpty()) {
             membership.setRole(ChannelRole.ADMIN);
         }
+        var channelId = channel.getId();
+        afterCommit(() -> accessCache.evictMemberUsernames(channelId));
         return membership;
     }
 
@@ -386,6 +404,8 @@ public class ChannelService {
         requireWriteAccess(channel, actor);
         // Insert-or-ignore then read (N1) — race-free without a poisoned-tx catch block.
         memberRepository.insertMemberIgnore(channel.getId(), invitee.getId());
+        var channelId = channel.getId();
+        afterCommit(() -> accessCache.evictMemberUsernames(channelId));
         return memberRepository.findByChannelAndUser(channel, invitee).orElseThrow();
     }
 

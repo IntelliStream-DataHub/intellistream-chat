@@ -243,12 +243,10 @@ public class SearchService {
         return searchPage(viewer, query, ScopeKind.ACCESSIBLE, null, null, 0, limit).hits();
     }
 
-    /** Channel ids the viewer belongs to. */
+    /** Channel ids the viewer belongs to (index-only id projection, no Channel hydration). */
     @Transactional(readOnly = true)
     public Set<Long> joinedChannelIds(User viewer) {
-        return memberRepository.findChannelsForUser(viewer).stream()
-                .map(Channel::getId)
-                .collect(Collectors.toCollection(LinkedHashSet::new));
+        return new LinkedHashSet<>(memberRepository.findChannelIdsForUser(viewer));
     }
 
     /** Joined ∪ every PUBLIC channel — the read rule of {@link ChannelService#requireMember}, as ids. */
@@ -314,9 +312,8 @@ public class SearchService {
         }
         var p = parsed(query);
         if (p == null) return ResultPage.empty(pageNumber, size);
-        // Joined is read separately from readable, not derived from it: it is what marks a hit as
-        // coming from a room the viewer has never opened, and that has to be true per channel.
-        Set<Long> joinedIds = joinedChannelIds(viewer);
+        // Joined channel ids are only needed for channel-scoped / cross-room scopes; skip for DMs.
+        Set<Long> joinedIds = (scope == ScopeKind.CONVERSATION) ? Set.of() : joinedChannelIds(viewer);
         var raw = switch (scope) {
             case CHANNEL -> channelScopedPage(channel, viewer, p, offset, size);
             case CONVERSATION -> conversationScopedPage(conversation, p, offset, size);

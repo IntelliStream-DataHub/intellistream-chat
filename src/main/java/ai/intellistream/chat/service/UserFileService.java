@@ -190,18 +190,42 @@ public class UserFileService {
         var channelRows = channelFiles.findUploadedBy(owner, pattern, window);
         var conversationRows = conversationFiles.findUploadedBy(owner, pattern, window);
 
-        var merged = new ArrayList<UserFileDto>(channelRows.size() + conversationRows.size());
-        merged.addAll(toChannelDtos(channelRows));
-        merged.addAll(toConversationDtos(owner, conversationRows));
-        // Newest first, id as the tiebreaker so two uploads sharing a timestamp keep a stable order
-        // across pages instead of swapping and hiding one of themselves.
-        merged.sort(Comparator.comparing(UserFileDto::createdAt).reversed()
-                .thenComparing(Comparator.comparing(UserFileDto::id).reversed()));
+        // Sort lightweight references and slice to the requested page BEFORE querying counterparts
+        // and building DTOs (avoids hydrating up to 2,000 rows to return 50).
+        record Entry(java.time.Instant createdAt, long id, Attachment channelFile, ConversationAttachment convFile) {}
+        var entries = new ArrayList<Entry>(channelRows.size() + conversationRows.size());
+        for (var a : channelRows) entries.add(new Entry(a.getCreatedAt(), a.getId(), a, null));
+        for (var a : conversationRows) entries.add(new Entry(a.getCreatedAt(), a.getId(), null, a));
+        entries.sort(Comparator.comparing(Entry::createdAt).reversed()
+                .thenComparing(Comparator.comparingLong(Entry::id).reversed()));
 
-        long total = channelFiles.countUploadedBy(owner, pattern)
-                + conversationFiles.countUploadedBy(owner, pattern);
-        var slice = merged.subList(Math.min(offset, merged.size()),
-                Math.min(offset + PAGE_SIZE, merged.size()));
+        int from = Math.min(offset, entries.size());
+        int to = Math.min(offset + PAGE_SIZE, entries.size());
+        var pageEntries = entries.subList(from, to);
+
+        var pageChannelRows = new ArrayList<Attachment>();
+        var pageConvRows = new ArrayList<ConversationAttachment>();
+        for (var e : pageEntries) {
+            if (e.channelFile() != null) pageChannelRows.add(e.channelFile());
+            else pageConvRows.add(e.convFile());
+        }
+        var chDtos = toChannelDtos(pageChannelRows);
+        var convDtos = toConversationDtos(owner, pageConvRows);
+        var chIdx = 0;
+        var convIdx = 0;
+        var slice = new ArrayList<UserFileDto>(pageEntries.size());
+        for (var e : pageEntries) {
+            slice.add(e.channelFile() != null ? chDtos.get(chIdx++) : convDtos.get(convIdx++));
+        }
+
+        // Skip count queries whenever the fetched window already contains every matching row.
+        long chTotal = channelRows.size() < take
+                ? channelRows.size()
+                : channelFiles.countUploadedBy(owner, pattern);
+        long convTotal = conversationRows.size() < take
+                ? conversationRows.size()
+                : conversationFiles.countUploadedBy(owner, pattern);
+        long total = chTotal + convTotal;
         return new FilePage(List.copyOf(slice), total, totalBytes(owner),
                 usage.bytesUsed(), usage.effectiveQuotaBytes(), safePage, PAGE_SIZE,
                 offset + PAGE_SIZE < Math.min(total, MAX_ROWS));
@@ -349,27 +373,11 @@ public class UserFileService {
 
     private List<UserFileDto> toChannelDtos(List<Attachment> rows) {
         if (rows.isEmpty()) return List.of();
-        // Reply counts for the page's top-level messages in one query — a reply cannot itself be
-        // replied to, so anything with a parent is safe by construction.
-        var parentIds = rows.stream()
-                .map(a -> a.getMessage())
-                .filter(m -> m.getParent() == null)
-                .map(m -> m.getId())
-                .distinct()
-                .toList();
-        Map<Long, Long> replyCounts = new HashMap<>();
-        if (!parentIds.isEmpty()) {
-            for (var row : messages.countRepliesIncludingDeletedByParentIds(parentIds)) {
-                replyCounts.put((Long) row[0], ((Number) row[1]).longValue());
-            }
-        }
-
         var out = new ArrayList<UserFileDto>(rows.size());
         for (var a : rows) {
             var message = a.getMessage();
             var channel = message.getChannel();
             var parent = message.getParent();
-            long replies = parent == null ? replyCounts.getOrDefault(message.getId(), 0L) : 0L;
             var block = blockReasonFor(message);
             // Anchor on the thread parent for a reply: the channel page's ?m= anchor rejects
             // thread-reply ids and would silently fall back to "latest 50", losing the link's point.

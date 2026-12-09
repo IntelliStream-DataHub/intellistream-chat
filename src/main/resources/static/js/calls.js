@@ -426,11 +426,12 @@
     if (state === 'incoming') declineCall();
   });
 
-  // A tab closing mid-call must not leave the other side watching a timer. The server's disconnect
-  // hook covers this too, but only after the socket actually closes; this is the fast path.
+  // A tab closing mid-call must not leave the other side watching a timer. Capture phase ensures
+  // hangUp() publishes /app/calls/{id}/hangup BEFORE shared-stomp.js's bubble-phase pagehide
+  // sends tab-close to the SharedWorker.
   window.addEventListener('pagehide', () => {
     if (state !== 'idle') hangUp();
-  });
+  }, { capture: true });
 
   document.querySelectorAll('[data-call-start]').forEach((btn) => {
     btn.addEventListener('click', () => {

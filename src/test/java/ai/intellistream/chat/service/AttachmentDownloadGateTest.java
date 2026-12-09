@@ -77,7 +77,7 @@ class AttachmentDownloadGateTest {
     void aLiveMessagesAttachmentIsReturnedOnceTheViewerMayReadTheChannel() {
         var channel = channel(ChannelType.PUBLIC);
         var attachment = attachmentOn(new Message(channel, alice, "here you go"));
-        when(attachmentRepository.findById(7L)).thenReturn(Optional.of(attachment));
+        when(attachmentRepository.findByIdWithMessageAndChannel(7L)).thenReturn(Optional.of(attachment));
 
         assertThat(service.requireForDownload(7L, bob)).isSameAs(attachment);
 
@@ -88,7 +88,7 @@ class AttachmentDownloadGateTest {
     void anAttachmentOnARemovedMessageIsNotFound() {
         var message = new Message(channel(ChannelType.PUBLIC), alice, "regrettable");
         message.softDelete(bob);
-        when(attachmentRepository.findById(7L)).thenReturn(Optional.of(attachmentOn(message)));
+        when(attachmentRepository.findByIdWithMessageAndChannel(7L)).thenReturn(Optional.of(attachmentOn(message)));
 
         assertThatThrownBy(() -> service.requireForDownload(7L, bob))
                 .isInstanceOf(ResourceNotFoundException.class);
@@ -100,7 +100,7 @@ class AttachmentDownloadGateTest {
         // the gate open on precisely the channels with the widest audience.
         var message = new Message(channel(ChannelType.PUBLIC), alice, "regrettable");
         message.softDelete(bob);
-        when(attachmentRepository.findById(7L)).thenReturn(Optional.of(attachmentOn(message)));
+        when(attachmentRepository.findByIdWithMessageAndChannel(7L)).thenReturn(Optional.of(attachmentOn(message)));
 
         assertThatThrownBy(() -> service.requireForDownload(7L, bob))
                 .isInstanceOf(ResourceNotFoundException.class);
@@ -117,7 +117,7 @@ class AttachmentDownloadGateTest {
         admin.setAdmin(true);
         var message = new Message(channel(ChannelType.PRIVATE), alice, "regrettable");
         message.softDelete(admin);
-        when(attachmentRepository.findById(7L)).thenReturn(Optional.of(attachmentOn(message)));
+        when(attachmentRepository.findByIdWithMessageAndChannel(7L)).thenReturn(Optional.of(attachmentOn(message)));
 
         assertThatThrownBy(() -> service.requireForDownload(7L, admin))
                 .isInstanceOf(ResourceNotFoundException.class);
@@ -129,7 +129,7 @@ class AttachmentDownloadGateTest {
         // oracle that tells a caller "this used to exist" about content that was taken down.
         var message = new Message(channel(ChannelType.PUBLIC), alice, "regrettable");
         message.softDelete(bob);
-        when(attachmentRepository.findById(7L)).thenReturn(Optional.of(attachmentOn(message)));
+        when(attachmentRepository.findByIdWithMessageAndChannel(7L)).thenReturn(Optional.of(attachmentOn(message)));
 
         assertThatThrownBy(() -> service.requireForDownload(7L, bob))
                 .isNotInstanceOf(AccessDeniedException.class)
@@ -139,7 +139,7 @@ class AttachmentDownloadGateTest {
     @Test
     void membershipIsStillEnforcedOnALiveMessage() {
         var channel = channel(ChannelType.PRIVATE);
-        when(attachmentRepository.findById(7L))
+        when(attachmentRepository.findByIdWithMessageAndChannel(7L))
                 .thenReturn(Optional.of(attachmentOn(new Message(channel, alice, "private"))));
         doThrow(new AccessDeniedException("Not a member of this channel."))
                 .when(channelService).requireMember(channel, bob);
@@ -150,7 +150,7 @@ class AttachmentDownloadGateTest {
 
     @Test
     void anUnknownAttachmentIdIsNotFound() {
-        when(attachmentRepository.findById(7L)).thenReturn(Optional.empty());
+        when(attachmentRepository.findByIdWithMessageAndChannel(7L)).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> service.requireForDownload(7L, bob))
                 .isInstanceOf(ResourceNotFoundException.class);

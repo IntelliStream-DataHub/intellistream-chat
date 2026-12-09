@@ -267,6 +267,65 @@ class LinkPreviewFetcherTest {
     }
 
     @Test
+    void declaredOversizedImageFailsImmediatelyInsteadOfWaitingForTimeout() {
+        var bytesWritten = new AtomicInteger();
+        server.createContext("/gigantic.png", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "image/png");
+            ex.sendResponseHeaders(200, 100_000_000L);
+            // Flush headers (Sun HttpServer buffers headers on fixed-length responses until flush/write),
+            // then stream slowly; the client must cancel immediately on Content-Length.
+            try (var out = ex.getResponseBody()) {
+                out.flush();
+                byte[] chunk = new byte[1024];
+                for (int i = 0; i < 40; i++) {
+                    out.write(chunk);
+                    out.flush();
+                    bytesWritten.addAndGet(chunk.length);
+                    Thread.sleep(100);
+                }
+            } catch (IOException | InterruptedException ignored) {
+                // Expected: client closed the connection immediately after cancelling.
+            }
+        });
+        var f = new LinkPreviewFetcher(new OutboundUrlGuard(true), 1 << 20, 4096, Duration.ofSeconds(5), "test-agent");
+        long startNanos = System.nanoTime();
+        assertThatThrownBy(() -> f.get(URI.create(base + "/gigantic.png"), "image/*", 4096, false))
+                .isInstanceOf(LinkPreviewFetcher.TooLargeException.class);
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        assertThat(elapsedMs).as("must abort immediately rather than timing out after 5s").isLessThan(1500L);
+        assertThat(bytesWritten.get()).as("must not drain the 100MB body").isLessThan(16_384);
+    }
+
+    @Test
+    void nonHtmlResponseCancelsBodyImmediatelyInsteadOfDraining() {
+        var bytesWritten = new AtomicInteger();
+        server.createContext("/archive.bin", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "application/octet-stream");
+            ex.sendResponseHeaders(200, 100_000_000L);
+            try (var out = ex.getResponseBody()) {
+                out.flush();
+                byte[] chunk = new byte[1024];
+                for (int i = 0; i < 40; i++) {
+                    out.write(chunk);
+                    out.flush();
+                    bytesWritten.addAndGet(chunk.length);
+                    Thread.sleep(100);
+                }
+            } catch (IOException | InterruptedException ignored) {
+                // Expected: client closed the connection immediately after cancelling.
+            }
+        });
+        var f = new LinkPreviewFetcher(new OutboundUrlGuard(true), 1 << 20, 4096, Duration.ofSeconds(5), "test-agent");
+        long startNanos = System.nanoTime();
+        assertThatThrownBy(() -> f.fetchPage(base + "/archive.bin"))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("not HTML");
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        assertThat(elapsedMs).as("must cancel non-HTML stream immediately").isLessThan(1500L);
+        assertThat(bytesWritten.get()).as("must not drain the non-HTML body").isLessThan(16_384);
+    }
+
+    @Test
     void longFieldsAreClippedNotRejected() {
         assertThat(LinkPreviewFetcher.clip("  a   b  ", 100)).isEqualTo("a b");
         assertThat(LinkPreviewFetcher.clip("x".repeat(500), 300)).hasSize(300).endsWith("…");

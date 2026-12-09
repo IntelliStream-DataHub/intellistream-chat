@@ -60,7 +60,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * End-to-end Postgres integration tests for V17 unread-channel email notifications:
+ * End-to-end Postgres integration tests for V18 unread-channel email notifications:
  * Flyway + Hibernate validation, three-tier preference inheritance, native Postgres candidate
  * discovery, repeat cooldown & read-reset, {@code notify_level} filtering, lookback cutoff,
  * rejoin watermark, exclusions (archived / suspended / blank email / disabled), TOCTOU snippet

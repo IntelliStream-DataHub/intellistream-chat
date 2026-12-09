@@ -56,11 +56,12 @@ public class PresenceAwaySweeper {
      * person who stepped away a minute ago are the same person to anybody reading the sidebar.
      */
     private static final long SWEEP_MS = 15_000;
+    private static final int BATCH_SIZE = 500;
 
     private final PresenceTracker tracker;
     private final PresenceService presenceService;
     private final UserRepository users;
-    private final SimpMessagingTemplate broker;
+    private final PresenceBroadcaster broadcaster;
 
     /**
      * The last idle-state we told everybody about, per user. Not the last state we computed —
@@ -69,19 +70,37 @@ public class PresenceAwaySweeper {
      */
     private final ConcurrentHashMap<String, Boolean> published = new ConcurrentHashMap<>();
 
+    @org.springframework.beans.factory.annotation.Autowired
+    public PresenceAwaySweeper(PresenceTracker tracker,
+                               PresenceService presenceService,
+                               UserRepository users,
+                               PresenceBroadcaster broadcaster) {
+        this.tracker = tracker;
+        this.presenceService = presenceService;
+        this.users = users;
+        this.broadcaster = broadcaster;
+    }
+
     public PresenceAwaySweeper(PresenceTracker tracker,
                                PresenceService presenceService,
                                UserRepository users,
                                SimpMessagingTemplate broker) {
-        this.tracker = tracker;
-        this.presenceService = presenceService;
-        this.users = users;
-        this.broker = broker;
+        this(tracker, presenceService, users, PresenceBroadcaster.immediate(broker));
+    }
+
+    /**
+     * Called by {@link PresenceWebSocketController#activity} when it has already broadcast a
+     * return-from-AWAY edge, so the next sweep does not re-broadcast ACTIVE a second time.
+     */
+    public void markActive(String username) {
+        if (username != null) {
+            published.put(username, Boolean.FALSE);
+        }
     }
 
     @Scheduled(fixedDelay = SWEEP_MS, initialDelay = SWEEP_MS)
     public void sweep() {
-        var online = tracker.onlineUsernames();
+        var online = tracker.onlineUsernamesView();
         // Somebody who disconnected is handled by PresenceEventListener, which broadcasts OFFLINE.
         // All this has to do is forget them, so that reconnecting starts from a clean slate rather
         // than from whatever they were when they vanished.
@@ -89,17 +108,23 @@ public class PresenceAwaySweeper {
 
         var now = Instant.now();
         var threshold = presenceService.awayThreshold();
+        var transitioned = new java.util.ArrayList<String>();
         for (var username : online) {
             var idle = tracker.isIdle(username, threshold, now);
             var previous = published.put(username, idle);
             if (previous != null && previous == idle) continue;
             // First sighting is not news either way: PresenceEventListener announced the state on
             // connect, and since a connect carries the client's idle time that announcement is
-            // already AWAY for a redialled background tab. Only publish a real edge, and only the
-            // one this class owns.
+            // already AWAY for a redialled background tab. Only publish a real edge.
             if (previous == null) continue;
-            users.findByUsernameIgnoreCase(username).ifPresent(user ->
-                    broker.convertAndSend("/topic/presence", presenceService.presenceFor(user)));
+            transitioned.add(username);
+        }
+        if (transitioned.isEmpty()) return;
+
+        // Batch all transitioned users in chunks instead of 2 sequential DB queries per user.
+        for (int from = 0; from < transitioned.size(); from += BATCH_SIZE) {
+            var chunk = transitioned.subList(from, Math.min(from + BATCH_SIZE, transitioned.size()));
+            broadcaster.publishAll(presenceService.presenceFor(chunk));
         }
     }
 }

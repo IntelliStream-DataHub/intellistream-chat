@@ -271,7 +271,11 @@ public class NotificationPreferenceService {
      */
     @Transactional(readOnly = true)
     public Map<Long, NotificationLevel> effectiveLevelsFor(Conversation conversation) {
-        var rows = conversationMemberRepository.findAllByConversationOrderByJoinedAtAsc(conversation);
+        return effectiveLevelsFor(conversationMemberRepository.findAllByConversationOrderByJoinedAtAsc(conversation));
+    }
+
+    /** Compute effective levels from an already-loaded member list (zero DB queries). */
+    public Map<Long, NotificationLevel> effectiveLevelsFor(java.util.List<ai.intellistream.chat.domain.ConversationMember> rows) {
         var out = new HashMap<Long, NotificationLevel>(rows.size());
         for (var m : rows) {
             // accountDmDefault, not accountDefault: a conversation inherits the conversation

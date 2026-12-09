@@ -121,17 +121,16 @@ public class HomeController {
         var me = currentUser.resolve(principal);
         timeFormats.into(model, me, locale);
         var channel = channelService.requireById(id);
-        var member = channelService.isMember(channel, me);
-        var admin = channelService.isAdmin(channel, me);
+        // Single membership lookup supplies existence, role, and channel notify level together.
+        var membershipOpt = channelService.membership(channel, me);
+        var member = membershipOpt.isPresent();
+        var admin = membershipOpt.map(m -> m.getRole() == ai.intellistream.chat.domain.ChannelRole.ADMIN).orElse(false);
 
         List<MessageDto> messages = List.of();
         boolean centeredOnAnchor = false;
+        long pinCount = 0L;
         if (member || channel.getType().name().equals("PUBLIC")) {
             try {
-                // ?m=<id> renders 25 before + the anchor + 25 after instead of "latest 50",
-                // so a search-result permalink to message N of a 100k-message channel actually
-                // shows the user that message in context. Falls back to recent() if the anchor
-                // is missing or in another channel — better than 404'ing the page.
                 var rows = (anchorMessageId != null)
                         ? safeAround(channel, me, anchorMessageId)
                         : null;
@@ -144,14 +143,17 @@ public class HomeController {
                 var reactions = reactionService.groupingsFor(rows, me);
                 var replyCounts = messageService.threadReplyCounts(rows);
                 var polls = pollService.pollsForMessages(rows, me);
+                var knownMentions = markdown.resolveMentionUsernames(
+                        rows.stream().map(ai.intellistream.chat.domain.Message::getBodyMarkdown).toList());
                 messages = linkPreviews.decorate(rows.stream()
-                        .map(m -> MessageDto.from(m, markdown.render(m.getBodyMarkdown()),
+                        .map(m -> MessageDto.from(m, markdown.render(m.getBodyMarkdown(), knownMentions),
                                 attachments.getOrDefault(m.getId(), List.of()),
                                 reactions.getOrDefault(m.getId(), List.of()),
                                 replyCounts.getOrDefault(m.getId(), 0L),
                                 List.of(),
                                 polls.get(m.getId())))
                         .toList());
+                pinCount = messageService.pinnedCount(channel);
             } catch (AccessDeniedException ignored) {
                 // private channel, not a member -> render join screen
             }
@@ -172,22 +174,14 @@ public class HomeController {
         model.addAttribute("messages", messages);
         model.addAttribute("isMember", member);
         model.addAttribute("isAdmin", admin);
-        // The notification picker's two inputs, so opening a channel costs no extra request:
-        // the RAW level for this channel (DEFAULT when it follows the account default, null when
-        // the viewer isn't a member and so has no setting), and the account default it may be
-        // inheriting. Raw, not resolved — the picker shows "Default" as a selectable option, and a
-        // resolved value would make an inherited MENTIONS indistinguishable from a pinned one.
-        model.addAttribute("notifyLevel", member ? notificationPreferences.levelFor(channel, me) : null);
+        model.addAttribute("memberCount", channelService.memberCount(channel));
+        model.addAttribute("pinCount", pinCount);
+        model.addAttribute("notifyLevel", membershipOpt.map(ai.intellistream.chat.domain.ChannelMember::getNotifyLevel).orElse(null));
         model.addAttribute("notifyDefault", notificationPreferences.accountDefault(me));
         model.addAttribute("emailNotify", member ? notificationPreferences.emailFor(channel, me) : null);
         model.addAttribute("accountEmailDefault", notificationPreferences.accountEmailDefault(me));
-        // Tells the template "you're not at the latest" so the JS can render a Jump to latest
-        // banner; also drives whether infinite-scroll is enabled in BOTH directions vs. only up.
         model.addAttribute("centeredOnAnchor", centeredOnAnchor);
         model.addAttribute("anchorMessageId", centeredOnAnchor ? anchorMessageId : null);
-        if (admin) {
-            model.addAttribute("members", channelService.members(channel));
-        }
         return "channels";
     }
 
@@ -223,68 +217,68 @@ public class HomeController {
         var attachmentMap = conversationAttachmentService.findForMessages(rows);
         var reactionMap = conversationReactionService.groupingsFor(rows, me);
         var replyCounts = conversationService.threadReplyCounts(rows);
+        var knownMentions = markdown.resolveMentionUsernames(
+                rows.stream().map(ai.intellistream.chat.domain.ConversationMessage::getBodyMarkdown).toList());
         var messages = linkPreviews.decorateConversation(rows.stream()
                 .map(m -> ConversationMessageDto.from(m,
-                        markdown.renderInConversation(m.getBodyMarkdown()),
+                        markdown.renderInConversation(m.getBodyMarkdown(), knownMentions),
                         attachmentMap.getOrDefault(m.getId(), List.of()),
                         reactionMap.getOrDefault(m.getId(), List.of()),
                         replyCounts.getOrDefault(m.getId(), 0L),
                         List.of()))
                 .toList());
 
+        // Load active conversation members ONCE and derive both the counterpart and solo check.
+        var activeMembers = conversationService.members(conversation);
         var other = conversation.getType() == ConversationType.DIRECT
-                ? conversationService.members(conversation).stream()
+                ? activeMembers.stream()
                         .map(cm -> cm.getUser())
                         .filter(u -> !u.getId().equals(me.getId()))
                         .findFirst().orElse(null)
                 : null;
 
-        // Where the reader left off, read BEFORE the stamp below moves it. This is what the client
-        // draws the "new messages" divider from, and after markRead there is nothing left to draw
-        // it from — the marker would say "now", and everything would be read.
-        var lastReadAt = conversationService.lastReadAt(conversation, me);
-        // Stamp the read marker so the next sidebar render shows zero unread for this DM.
-        conversationService.markRead(conversation, me);
+        // Read previous marker and advance to now in one transaction instead of two.
+        var lastReadAt = conversationService.markReadReturningPrevious(conversation, me);
 
+        var levels = conversationService.notifyLevelsFor(me);
         model.addAttribute("me", me);
         model.addAttribute("sidebar", sidebarService.joinedFor(me));
-        model.addAttribute("conversations", listDirectConversations(me));
+        model.addAttribute("conversations", listDirectConversations(me, levels));
         model.addAttribute("activeConversationId", conversation.getId());
-        // Null here, but present: the shared sidebar fragment reads both ids to decide which row
-        // is highlighted, and a page that silently omits one is how the two sidebars drifted apart
-        // in the first place.
         model.addAttribute("activeChannelId", null);
-        var notifyLevel = conversationService.notifyLevelsFor(me).get(conversation.getId());
+        var notifyLevel = levels.get(conversation.getId());
         model.addAttribute("activeConversation",
                 ConversationDto.of(conversation, other, 0L, notifyLevel));
         model.addAttribute("conversationNotifyLevel",
                 notifyLevel == null ? ai.intellistream.chat.domain.NotificationLevel.DEFAULT : notifyLevel);
         model.addAttribute("messages", messages);
         model.addAttribute("lastReadAt", lastReadAt);
-        // A conversation with one member — a DM with yourself, where /remind me delivers. Its own
-        // messages count as unread to it (there is nobody else to write them), so the divider has
-        // to know, and it cannot work it out from the member list it does not have.
-        model.addAttribute("conversationIsSolo", conversationService.members(conversation).size() == 1);
+        model.addAttribute("conversationIsSolo", activeMembers.size() == 1);
+        model.addAttribute("memberCount", activeMembers.size());
         model.addAttribute("isAdmin", me.isAdmin());
         return "conversation";
     }
 
     private List<ConversationDto> listDirectConversations(ai.intellistream.chat.domain.User me) {
+        return listDirectConversations(me, conversationService.notifyLevelsFor(me));
+    }
+
+    private List<ConversationDto> listDirectConversations(
+            ai.intellistream.chat.domain.User me,
+            java.util.Map<Long, ai.intellistream.chat.domain.NotificationLevel> levels) {
         var convs = conversationService.listForUser(me);
         var ids = convs.stream().map(ai.intellistream.chat.domain.Conversation::getId).toList();
         var unread = conversationService.unreadCounts(me, ids);
-        var levels = conversationService.notifyLevelsFor(me);
+        var directIds = convs.stream()
+                .filter(c -> c.getType() == ConversationType.DIRECT)
+                .map(ai.intellistream.chat.domain.Conversation::getId)
+                .toList();
+        var counterparts = conversationService.counterpartUsersFor(directIds, me);
         return convs.stream()
-                .map(c -> {
-                    var other = c.getType() == ConversationType.DIRECT
-                            ? conversationService.members(c).stream()
-                                    .map(cm -> cm.getUser())
-                                    .filter(u -> !u.getId().equals(me.getId()))
-                                    .findFirst().orElse(null)
-                            : null;
-                    return ConversationDto.of(c, other, unread.getOrDefault(c.getId(), 0L),
-                            levels.get(c.getId()));
-                })
+                .map(c -> ConversationDto.of(c,
+                        c.getType() == ConversationType.DIRECT ? counterparts.get(c.getId()) : null,
+                        unread.getOrDefault(c.getId(), 0L),
+                        levels.get(c.getId())))
                 .toList();
     }
 }

@@ -30,6 +30,10 @@ public interface AttachmentRepository extends JpaRepository<Attachment, Long> {
 
     List<Attachment> findByMessageInOrderByCreatedAtAsc(Collection<Message> messages);
 
+    @org.springframework.data.jpa.repository.Modifying
+    @org.springframework.data.jpa.repository.Query("delete from Attachment a where a.message.id in :messageIds")
+    int deleteByMessageIdIn(@org.springframework.data.repository.query.Param("messageIds") Collection<Long> messageIds);
+
     /**
      * Every <b>live</b> attachment in a channel, with its message and that message's author loaded —
      * captured before channel deletion so the files can be reaped and their bytes credited back.
@@ -81,8 +85,18 @@ public interface AttachmentRepository extends JpaRepository<Attachment, Long> {
     List<Attachment> findByMessageIdsIncludingReplies(
             @org.springframework.data.repository.query.Param("messageIds") Collection<Long> messageIds);
 
-    /** Every attachment storage key — the live set for the orphan-attachment sweep (CLEAN-1). */
-    @org.springframework.data.jpa.repository.Query("select a.storageKey from Attachment a")
+    /** Single-query download lookup: loads the carrying message and its channel in one round trip. */
+    @org.springframework.data.jpa.repository.Query("""
+            select a from Attachment a
+            join fetch a.message m
+            join fetch m.channel
+            where a.id = :id
+            """)
+    java.util.Optional<Attachment> findByIdWithMessageAndChannel(
+            @org.springframework.data.repository.query.Param("id") Long id);
+
+    /** Every live attachment storage key — tombstoned rows have already had their files deleted. */
+    @org.springframework.data.jpa.repository.Query("select a.storageKey from Attachment a where a.deletedAt is null")
     java.util.List<String> findAllStorageKeys();
 
     // ------------------------------------------------------------------ file manager (GET /files)

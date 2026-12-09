@@ -88,11 +88,22 @@ public interface ConversationMemberRepository extends JpaRepository<Conversation
                    on mc.conversation_id = msg.conversation_id
              where msg.conversation_id in (:convIds)
                and (msg.author_id <> :userId or mc.member_count = 1)
-               and (cmem.last_read_at is null or msg.created_at > cmem.last_read_at)
+               and msg.created_at > coalesce(cmem.last_read_at, '-infinity'::timestamptz)
              group by msg.conversation_id
             """, nativeQuery = true)
     List<Object[]> countUnreadPerConversation(@Param("userId") Long userId,
                                               @Param("convIds") Collection<Long> convIds);
+
+    /** Batch counterpart users for DIRECT conversations — avoids N+1 members() queries on sidebar load. */
+    @Query("""
+            select cm.conversation.id, u
+            from ConversationMember cm
+            join cm.user u
+            where cm.conversation.id in :conversationIds and u.id <> :excludeUserId
+            """)
+    List<Object[]> findCounterpartUsers(
+            @Param("conversationIds") Collection<Long> conversationIds,
+            @Param("excludeUserId") Long excludeUserId);
 
     /**
      * The other participants of the given conversations — rows of

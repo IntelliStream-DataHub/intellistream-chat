@@ -17,8 +17,8 @@
 package ai.intellistream.chat.config;
 
 import ai.intellistream.chat.domain.User;
-import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.moderation.AccountSuspendedException;
+import ai.intellistream.chat.security.CurrentUser;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.server.ServerHttpRequest;
@@ -27,11 +27,13 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.AuthorityUtils;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
+import org.springframework.web.socket.WebSocketExtension;
 import org.springframework.web.socket.WebSocketHandler;
 
 import java.security.Principal;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -39,14 +41,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * A WebSocket session has to be named the way the application addresses people, or messages sent to
- * one person arrive at another.
- *
- * <p>Spring delivers {@code /user/**} destinations to the sessions whose principal carries that
- * name. Every {@code convertAndSendToUser} in this application passes the domain handle, so that is
- * what the session must be called — not Keycloak's {@code preferred_username}, which for an
- * email-shaped or collision-suffixed login is a different string belonging, possibly, to somebody
- * else.
+ * Verifies that WebSocket sessions are named by domain handle, drop heavyweight OIDC/JWT token
+ * graphs into a compact {@link DomainHandleHandshakeHandler.StompPrincipal}, and strip
+ * {@code permessage-deflate} by default.
  */
 class DomainHandleHandshakeHandlerTest {
 
@@ -79,21 +76,17 @@ class DomainHandleHandshakeHandlerTest {
 
     @Test
     void anEmailShapedLoginIsNamedByItsHandle() {
-        // The bug in one line: the login is olav@example.com, every notice is addressed to "olav".
         var auth = login("olav@example.com");
         when(currentUser.resolve(auth)).thenReturn(user("olav"));
 
         var principal = determineUser(auth);
 
-        assertThat(principal).isNotNull();
+        assertThat(principal).isInstanceOf(DomainHandleHandshakeHandler.StompPrincipal.class);
         assertThat(principal.getName()).isEqualTo("olav");
-        assertThat(principal).isInstanceOf(Authentication.class);
     }
 
     @Test
     void aCollisionSuffixedAccountKeepsItsOwnHandleAndCannotTakeAnothersMessages() {
-        // The second "bob" to arrive holds the login bob and the handle bob-kc1. Named by its login
-        // it would receive the first bob's DM previews, call invitations and notices.
         var auth = login("bob");
         when(currentUser.resolve(auth)).thenReturn(user("bob-kc1"));
 
@@ -101,52 +94,52 @@ class DomainHandleHandshakeHandlerTest {
     }
 
     @Test
-    void anOrdinaryAccountIsLeftExactlyAsItWas() {
-        var auth = login("alice");
-        when(currentUser.resolve(auth)).thenReturn(user("alice"));
-
-        // Same object, not a wrapper: nothing to go wrong for the overwhelming majority of accounts.
-        assertThat(determineUser(auth)).isSameAs(auth);
-    }
-
-    @Test
-    void theRenamedPrincipalStillCarriesEverythingElse() {
-        var auth = login("olav@example.com");
-        auth.setDetails("session-details");
-        when(currentUser.resolve(auth)).thenReturn(user("olav"));
-
-        var renamed = (Authentication) determineUser(auth);
-
-        assertThat(renamed.getPrincipal()).isEqualTo(auth.getPrincipal());
-        assertThat(renamed.getCredentials()).isEqualTo(auth.getCredentials());
-        assertThat(renamed.getDetails()).isEqualTo("session-details");
-        assertThat(renamed.getAuthorities()).isEqualTo(auth.getAuthorities());
-        assertThat(renamed.isAuthenticated()).isTrue();
-        assertThat(((DomainHandleHandshakeHandler.HandleNamed) renamed).loginName()).isEqualTo("olav@example.com");
-    }
-
-    @Test
-    void aRenamedJwtSessionCanStillBeResolvedByCurrentUser() {
-        // CurrentUser matches on the wrapped principal, never on the token's class, so a bearer-token
-        // session survives the rename — if it did not, CONNECT would refuse every API client.
-        var jwt = Jwt.withTokenValue("t").header("alg", "none")
+    void resolvedSessionDropsHeavyweightAuthAndCarriesCompactPrincipal() {
+        var jwt = Jwt.withTokenValue("eyJhbGciOiJub25lIn0.eyJzdWIiOiJrYy1zdWJqZWN0In0.").header("alg", "none")
                 .issuedAt(Instant.now()).expiresAt(Instant.now().plusSeconds(60))
                 .subject("kc-subject").claim("preferred_username", "olav@example.com").build();
-        // Two-arg: the single-argument constructor leaves the token unauthenticated.
-        var auth = new JwtAuthenticationToken(jwt, java.util.List.of());
-        when(currentUser.resolve(any(Authentication.class))).thenReturn(user("olav"));
+        var auth = new JwtAuthenticationToken(jwt, AuthorityUtils.createAuthorityList("ROLE_USER", "ROLE_ADMIN"));
+        var u = user("olav");
+        when(currentUser.resolve(any(Authentication.class))).thenReturn(u);
 
-        var renamed = (Authentication) determineUser(auth);
+        var attrs = new HashMap<String, Object>();
+        when(REQUEST.getPrincipal()).thenReturn(auth);
+        var principal = (Authentication) handler.determineUser(REQUEST, WS, attrs);
 
-        assertThat(renamed.getName()).isEqualTo("olav");
-        assertThat(CurrentUser.subjectOf(renamed)).isEqualTo("kc-subject");
-        assertThat(CurrentUser.signedInAuthentication(renamed)).isSameAs(renamed);
+        assertThat(principal).isInstanceOf(DomainHandleHandshakeHandler.StompPrincipal.class);
+        assertThat(principal.getName()).isEqualTo("olav");
+        // Compact principal drops credentials, details, and the raw Jwt object.
+        assertThat(principal.getCredentials()).isNull();
+        assertThat(principal.getDetails()).isNull();
+        assertThat(principal.getPrincipal()).isEqualTo("olav");
+        assertThat(principal.isAuthenticated()).isTrue();
+        assertThat(principal.getAuthorities()).extracting(a -> a.getAuthority())
+                .containsExactly("ROLE_ADMIN");
+        // Subject and signedInAuthentication still work for CurrentUser.
+        assertThat(CurrentUser.subjectOf(principal)).isEqualTo("kc-subject");
+        assertThat(CurrentUser.signedInAuthentication(principal)).isSameAs(principal);
+        // Resolved User is stashed for StompAuthorizationConfig CONNECT reuse.
+        assertThat(attrs.get(StompAuthorizationConfig.SESSION_USER_KEY)).isSameAs(u);
+    }
+
+    @Test
+    void perMessageDeflateIsFilteredOutByDefaultAndKeptWhenEnabled() {
+        var deflate = new WebSocketExtension("permessage-deflate");
+        var custom = new WebSocketExtension("x-custom");
+
+        var defaultFiltered = handler.filterRequestedExtensions(
+                REQUEST, List.of(deflate, custom), List.of(deflate, custom));
+        assertThat(defaultFiltered).extracting(WebSocketExtension::getName).containsExactly("x-custom");
+
+        var enabledHandler = new DomainHandleHandshakeHandler(providerOf(currentUser), true);
+        var kept = enabledHandler.filterRequestedExtensions(
+                REQUEST, List.of(deflate, custom), List.of(deflate, custom));
+        assertThat(kept).extracting(WebSocketExtension::getName)
+                .containsExactly("permessage-deflate", "x-custom");
     }
 
     @Test
     void anUnresolvableOrSuspendedAccountKeepsItsLoginName() {
-        // Refusing here would be a handshake failure with nowhere to report it; CONNECT resolves the
-        // same principal a moment later and refuses the session where that is handled.
         var auth = login("banned");
         when(currentUser.resolve(auth)).thenThrow(new AccountSuspendedException("banned"));
 
@@ -159,5 +152,62 @@ class DomainHandleHandshakeHandlerTest {
 
         Principal plain = () -> "not-an-authentication";
         assertThat(determineUser(plain)).isSameAs(plain);
+    }
+
+    @Test
+    void currentUserResolveSupportsStompPrincipalAndEnforcesSuspension() {
+        var userRepo = mock(ai.intellistream.chat.repository.UserRepository.class);
+        var userService = mock(ai.intellistream.chat.service.UserService.class);
+        var realCurrentUser = new CurrentUser(userService, userRepo);
+
+        var active = user("alice");
+        var suspended = user("mallory");
+        suspended.suspend(active, "spam");
+        when(userRepo.findBySubject("kc-alice")).thenReturn(java.util.Optional.of(active));
+        when(userRepo.findBySubject("kc-mallory")).thenReturn(java.util.Optional.of(suspended));
+        when(userRepo.findBySubject("kc-ghost")).thenReturn(java.util.Optional.empty());
+
+        var alicePrincipal = new DomainHandleHandshakeHandler.StompPrincipal("alice", "kc-alice", false);
+        assertThat(alicePrincipal.getAuthorities()).isEmpty();
+        assertThat(realCurrentUser.resolve(alicePrincipal)).isSameAs(active);
+
+        var malloryPrincipal = new DomainHandleHandshakeHandler.StompPrincipal("mallory", "kc-mallory", false);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> realCurrentUser.resolve(malloryPrincipal))
+                .isInstanceOf(AccountSuspendedException.class);
+
+        var ghostPrincipal = new DomainHandleHandshakeHandler.StompPrincipal("ghost", "kc-ghost", false);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> realCurrentUser.resolve(ghostPrincipal))
+                .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void websocketLogoutHandlerClosesSessionsAndSwallowsLookupFailure() {
+        var evictor = mock(ai.intellistream.chat.moderation.SuspendedSessionEvictor.class);
+        var userRepo = mock(ai.intellistream.chat.repository.UserRepository.class);
+        var evictorProvider = (ObjectProvider<ai.intellistream.chat.moderation.SuspendedSessionEvictor>) mock(ObjectProvider.class);
+        var repoProvider = (ObjectProvider<ai.intellistream.chat.repository.UserRepository>) mock(ObjectProvider.class);
+        when(evictorProvider.getIfAvailable()).thenReturn(evictor);
+        when(repoProvider.getIfAvailable()).thenReturn(userRepo);
+
+        var alice = user("alice");
+        org.springframework.test.util.ReflectionTestUtils.setField(alice, "id", 42L);
+        when(userRepo.findBySubject("kc-alice")).thenReturn(java.util.Optional.of(alice));
+
+        var logoutHandler = SecurityConfig.websocketLogoutHandler(evictorProvider, repoProvider);
+        var jwt = Jwt.withTokenValue("t").header("alg", "none")
+                .issuedAt(Instant.now()).expiresAt(Instant.now().plusSeconds(60))
+                .subject("kc-alice").build();
+        var auth = new JwtAuthenticationToken(jwt, List.of());
+
+        logoutHandler.logout(null, null, auth);
+
+        org.mockito.Mockito.verify(evictor).closeAllFor(
+                42L, org.springframework.web.socket.CloseStatus.NORMAL.withReason("Logged out"));
+
+        // Transient DB failure must not abort logout.
+        when(userRepo.findBySubject("kc-alice")).thenThrow(new RuntimeException("DB down"));
+        org.assertj.core.api.Assertions.assertThatCode(() -> logoutHandler.logout(null, null, auth))
+                .doesNotThrowAnyException();
     }
 }

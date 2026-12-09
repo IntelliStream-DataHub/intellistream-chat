@@ -57,19 +57,40 @@ public class PresenceWebSocketController {
     private final PresenceTracker tracker;
     private final PresenceService presenceService;
     private final CurrentUser currentUser;
-    private final SimpMessagingTemplate broker;
+    private final PresenceBroadcaster broadcaster;
     private final RateLimiter rateLimiter;
+    private final PresenceAwaySweeper awaySweeper;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public PresenceWebSocketController(PresenceTracker tracker,
+                                       PresenceService presenceService,
+                                       CurrentUser currentUser,
+                                       PresenceBroadcaster broadcaster,
+                                       RateLimiter rateLimiter,
+                                       PresenceAwaySweeper awaySweeper) {
+        this.tracker = tracker;
+        this.presenceService = presenceService;
+        this.currentUser = currentUser;
+        this.broadcaster = broadcaster;
+        this.rateLimiter = rateLimiter;
+        this.awaySweeper = awaySweeper;
+    }
+
+    public PresenceWebSocketController(PresenceTracker tracker,
+                                       PresenceService presenceService,
+                                       CurrentUser currentUser,
+                                       SimpMessagingTemplate broker,
+                                       RateLimiter rateLimiter,
+                                       PresenceAwaySweeper awaySweeper) {
+        this(tracker, presenceService, currentUser, PresenceBroadcaster.immediate(broker), rateLimiter, awaySweeper);
+    }
 
     public PresenceWebSocketController(PresenceTracker tracker,
                                        PresenceService presenceService,
                                        CurrentUser currentUser,
                                        SimpMessagingTemplate broker,
                                        RateLimiter rateLimiter) {
-        this.tracker = tracker;
-        this.presenceService = presenceService;
-        this.currentUser = currentUser;
-        this.broker = broker;
-        this.rateLimiter = rateLimiter;
+        this(tracker, presenceService, currentUser, PresenceBroadcaster.immediate(broker), rateLimiter, null);
     }
 
     /**
@@ -96,24 +117,14 @@ public class PresenceWebSocketController {
         var wasIdle = tracker.isIdle(username, presenceService.awayThreshold(), Instant.now());
         tracker.noteActivity(username);
         if (wasIdle) {
-            broker.convertAndSend("/topic/presence", presenceService.presenceFor(user));
+            if (awaySweeper != null) {
+                awaySweeper.markActive(username);
+            }
+            broadcaster.publish(presenceService.presenceFor(user));
         }
     }
 
-    /**
-     * The domain user from the STOMP session, resolved at CONNECT and cached there.
-     *
-     * <p>Same shape as {@code ChatWebSocketController.sessionUser} and for the same reason: this
-     * runs several times a minute per connected tab, and a database read per heartbeat would make
-     * the presence signal more expensive than the messages it sits alongside.
-     */
     private User sessionUser(Principal principal) {
-        var attributes = SimpAttributesContextHolder.getAttributes();
-        if (attributes != null
-                && attributes.getAttribute(StompAuthorizationConfig.SESSION_USER_KEY)
-                        instanceof User cached) {
-            return cached;
-        }
-        return principal == null ? null : currentUser.resolve(principal);
+        return principal == null ? null : currentUser.resolveFromStomp(principal);
     }
 }

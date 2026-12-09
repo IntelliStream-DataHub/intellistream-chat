@@ -10,6 +10,11 @@ spring:
     url: ${ICHAT_DB_URL:jdbc:postgresql://localhost:5432/intellistream_chat}
     username: ${ICHAT_DB_USERNAME:ichat_role}
     password: ${ICHAT_DB_PASSWORD:ichat_role}
+    hikari:
+      maximum-pool-size: ${ICHAT_DB_POOL_SIZE:20}
+      minimum-idle: 5
+      data-source-properties:
+        reWriteBatchedInserts: true
     # Optional read replica: see ichat.datasource.replica below.
 
   jpa:
@@ -19,6 +24,9 @@ spring:
       hibernate:
         jdbc:
           time_zone: UTC
+          batch_size: 50
+        order_inserts: true
+        order_updates: true
         format_sql: false
     open-in-view: false
 
@@ -53,10 +61,18 @@ spring:
           issuer-uri: ${KEYCLOAK_ISSUER_URI:http://localhost:8081/realms/ichat-realm}
 
   thymeleaf:
-    cache: false
+    cache: ${ICHAT_THYMELEAF_CACHE:true}
 
 server:
   port: ${SERVER_PORT:8080}
+  http2:
+    enabled: true
+  compression:
+    enabled: true
+    min-response-size: 1024
+    # Deliberately omit text/html so CSRF-bearing HTML responses (e.g. /search with reflected q)
+    # cannot become a BREACH compression oracle.
+    mime-types: application/json,text/css,application/javascript,text/javascript,image/svg+xml,text/plain
   # Default binds localhost only — safe for any environment, including a misconfigured
   # production deploy that forgot to set SERVER_ADDRESS. The dev profile overrides this
   # to the maintainer's LAN IP so phones / other devices can reach the app during
