@@ -1891,8 +1891,43 @@ presenceMenu.init();
     return li;
   };
 
+  const TAIL_SLACK_PX = 120;
+  const hasPermalink = /^#m=/.test(window.location.hash || '');
   /**
-   * Scroll to the bottom now, and again as each image inside {@code el} finishes loading.
+   * Whether the reader is parked at the newest message, so that late layout growth (an image
+   * arriving, a diagram drawn) should keep them there.
+   *
+   * It is decided from where the reader last *scrolled* to, not measured when the growth happens:
+   * by the time an image's `load` fires it has already grown the list, so a distance-from-bottom
+   * read then is off by the image's own height. More importantly it must be asked at all. Images
+   * are `loading="lazy"`, so one near the top of the first page only loads when the reader scrolls
+   * up to it — exactly when history paging starts — and the unconditional scroll-to-bottom those
+   * images used to trigger threw the reader back to the newest message mid-history.
+   *
+   * {@code stuckScrollTop} guards against {@link stickToTail}'s own queued {@code scroll} event:
+   * assigning {@code scrollTop = scrollHeight} schedules a scroll event for the next frame, and if
+   * an image header or poll placeholder grows {@code scrollHeight} before that frame runs, a naive
+   * listener would see a gap > 120px and falsely clear {@code followingTail}.
+   */
+  let followingTail = !hasPermalink;
+  let stuckScrollTop = null;
+  let lastObservedScrollTop = 0;
+  let olderPrefetchArmed = false;
+  const stickToTail = () => {
+    if (!messagesEl) return;
+    const prev = messagesEl.scrollTop;
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (messagesEl.scrollTop !== prev) {
+      stuckScrollTop = messagesEl.scrollTop;
+    }
+    lastObservedScrollTop = messagesEl.scrollTop;
+    followingTail = true;
+  };
+  const stickIfFollowingTail = () => { if (followingTail) stickToTail(); };
+
+  /**
+   * Scroll to the bottom now, and again as each image inside {@code roots} finishes loading — the
+   * latter only while the reader is still {@link followingTail following the tail}.
    *
    * An image attachment has no height until its bytes arrive, so a single synchronous scroll
    * lands on what is momentarily the bottom; the image then loads, the container grows, and the
@@ -1900,14 +1935,14 @@ presenceMenu.init();
    * this — the live append path did not, which is why sending a picture left you stranded above
    * it. `error` counts too: a broken image still changes the layout when it collapses.
    */
-  const stickToBottomThroughImageLoads = (el) => {
-    const stick = () => { messagesEl.scrollTop = messagesEl.scrollHeight; };
-    stick();
-    el.querySelectorAll('img').forEach((img) => {
+  const stickToBottomThroughImageLoads = (roots) => {
+    stickToTail();
+    const list = Array.isArray(roots) ? roots : [roots];
+    list.forEach((root) => root?.querySelectorAll('img').forEach((img) => {
       if (img.complete) return;
-      img.addEventListener('load', stick, { once: true });
-      img.addEventListener('error', stick, { once: true });
-    });
+      img.addEventListener('load', stickIfFollowingTail, { once: true });
+      img.addEventListener('error', stickIfFollowingTail, { once: true });
+    }));
   };
 
   const MAX_LIVE_MESSAGES = 400;
@@ -1966,14 +2001,14 @@ presenceMenu.init();
    */
   const appendMessages = (rows) => {
     if (!rows || rows.length === 0 || !messagesEl) return;
-    const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+    const nearBottom =
+        messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < TAIL_SLACK_PX;
     const seen = renderedMessageIds();
     const prevEl = lastMessageEl();
     let prevDay = prevEl ? prevEl.dataset.day : null;
     let prevAuthor = prevEl ? prevEl.dataset.author : null;
     const frag = document.createDocumentFragment();
     const attached = [];
-    let last = null;
     for (const msg of rows) {
       if (!msg || !msg.id) continue;
       const key = String(msg.id);
@@ -1989,7 +2024,6 @@ presenceMenu.init();
       if (isFirstOfDay) li.classList.add('first-of-day');
       frag.append(li);
       attached.push(li);
-      last = li;
       prevDay = curDay;
       prevAuthor = msg.authorUsername;
     }
@@ -1997,8 +2031,8 @@ presenceMenu.init();
     messagesEl.append(frag);
     attached.forEach(attachActions);
     if (nearBottom) trimOldestIfAtTail();
-    if (last && (nearBottom || rows.some((m) => m.authorUsername === myUsernameMeta))) {
-      stickToBottomThroughImageLoads(last);
+    if (attached.length && (nearBottom || rows.some((m) => m.authorUsername === myUsernameMeta))) {
+      stickToBottomThroughImageLoads(attached);
     }
   };
 
@@ -2024,7 +2058,8 @@ presenceMenu.init();
     if (isFirstOfDay) li.classList.add('first-of-day');
 
     // Measure BEFORE appending so we only follow the tail if the reader is already near it.
-    const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+    const nearBottom =
+        messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < TAIL_SLACK_PX;
     if (isFirstOfDay) messagesEl.append(buildDayDividerLi(created));
     messagesEl.append(li);
     attachActions(li);
@@ -2080,12 +2115,56 @@ presenceMenu.init();
   // When the user scrolls up to that batch's top, we fetch the prior 50 via the existing
   // /api/channels/{id}/messages?before=<instant>&limit=50 endpoint and prepend them. Repeats
   // until the server returns fewer than the limit, then stops watching.
-  let oldestLoadedAt = (() => {
-    const first = messagesEl?.querySelector('li.message[data-created-at]');
-    return first ? first.dataset.createdAt : null;
-  })();
-  let infiniteScrollDone = !oldestLoadedAt; // empty channel → nothing to load
+  const centeredOnAnchor = (meta('centered-on-anchor') || '') === 'true';
+  const initialMessages = messagesEl ? messagesEl.querySelectorAll('li.message[data-created-at]') : [];
+  let oldestLoadedAt = initialMessages.length ? initialMessages[0].dataset.createdAt : null;
+  // Empty channel, or a regular (non-anchor) initial page shorter than DEFAULT_PAGE_SIZE (50),
+  // already has the full history on screen — nothing older to fetch.
+  let infiniteScrollDone = !oldestLoadedAt || (!centeredOnAnchor && initialMessages.length < 50);
   let loadingOlder = false;
+  let lastOlderErrorAt = 0;
+  const OLDER_RETRY_COOLDOWN_MS = 2000;
+  // Start fetching the previous page while the reader is still this many viewport-heights below
+  // the top of what is loaded, so it is usually in place before they get there. Waiting until the
+  // top itself was reached meant a hard stop at the edge, then the page arriving under them.
+  const OLDER_PREFETCH_VIEWPORTS = 1.5;
+  const olderPrefetchPx = () => Math.max(600, messagesEl.clientHeight * OLDER_PREFETCH_VIEWPORTS);
+
+  /**
+   * Keep the reader's view still when something above it grows after being rendered or prepended.
+   *
+   * Images in message content are lazy and have no height until their bytes arrive, so they grow
+   * after loadOlder has already corrected scrollTop. Browsers with CSS scroll anchoring compensate
+   * for that by themselves; doing it here too would move the view twice, so this only runs where
+   * anchoring is missing (Safari).
+   *
+   * Only flow-affecting images are watched — fixed-box images like {@code .avatar-image} (which is
+   * {@code position: absolute} inside a fixed {@code .avatar} and collapses to 0 when grouped or
+   * removed on error) and {@code .video-facade-poster} never change row height.
+   */
+  const FLOW_IMAGE_SELECTOR = '.attachment-image img, .link-preview-image, .message-body img';
+  const nativeScrollAnchoring = typeof CSS !== 'undefined' && CSS.supports?.('overflow-anchor', 'auto');
+  const holdViewThroughImageLoads = (rows) => {
+    if (nativeScrollAnchoring || !messagesEl) return;
+    rows.forEach((li) => li.querySelectorAll(FLOW_IMAGE_SELECTOR).forEach((img) => {
+      if (img.complete) return;
+      const before = img.offsetHeight;
+      const settle = () => {
+        if (!img.isConnected) return;
+        const grown = img.offsetHeight - before;
+        if (!grown) return;
+        // Compare the image's PRE-growth bottom edge against the viewport top: settle fires after
+        // layout has already expanded the image, so a lazy image just above the top edge can now
+        // extend past containerTop even though it started wholly above the visible area.
+        if (img.getBoundingClientRect().bottom - grown <= messagesEl.getBoundingClientRect().top) {
+          messagesEl.scrollTop += grown;
+          lastObservedScrollTop = messagesEl.scrollTop;
+        }
+      };
+      img.addEventListener('load', settle, { once: true });
+      img.addEventListener('error', settle, { once: true });
+    }));
+  };
   let olderSentinel = null;
   let olderObserver = null;
 
@@ -2118,12 +2197,12 @@ presenceMenu.init();
       attachTo.push(li);
       // Don't flagAsAppearing — these are old messages, no slide-in animation.
     }
-    if (!attachTo.length) return 0;
+    if (!attachTo.length) return [];
     if (firstExisting) messagesEl.insertBefore(batch, firstExisting);
     else messagesEl.append(batch);
     // After they are in the document: attachActions reads each row's own dataset, not geometry.
     attachTo.forEach(attachActions);
-    return attachTo.length;
+    return attachTo;
   };
 
   const loadOlder = async () => {
@@ -2133,7 +2212,10 @@ presenceMenu.init();
       const url = '/api/channels/' + encodeURIComponent(activeChannelId) +
           '/messages?before=' + encodeURIComponent(oldestLoadedAt) + '&limit=50';
       const res = await fetch(url, { headers: headers(), credentials: 'same-origin' });
-      if (!res.ok) return;
+      if (!res.ok) {
+        lastOlderErrorAt = Date.now();
+        return;
+      }
       const rows = await res.json();
       if (!Array.isArray(rows) || rows.length === 0) {
         infiniteScrollDone = true;
@@ -2146,26 +2228,59 @@ presenceMenu.init();
       const prevScrollHeight = messagesEl.scrollHeight;
       const prevScrollTop = messagesEl.scrollTop;
 
-      const insertedCount = prependOlderMessages(rows);
+      const inserted = prependOlderMessages(rows);
       // Update the high-water mark to the new oldest visible message.
       oldestLoadedAt = rows[0].createdAt;
       refreshDayDividers();
 
       const newScrollHeight = messagesEl.scrollHeight;
       messagesEl.scrollTop = prevScrollTop + (newScrollHeight - prevScrollHeight);
+      lastObservedScrollTop = messagesEl.scrollTop;
+      // Attach Safari image-load anchoring AFTER refreshDayDividers() and scrollTop restoration
+      // so initial heights reflect final grouped/first-of-day classes.
+      holdViewThroughImageLoads(inserted);
 
       // Server returned a partial batch → nothing older exists.
-      if (rows.length < 50 || insertedCount === 0) {
+      if (rows.length < 50 || inserted.length === 0) {
         infiniteScrollDone = true;
         olderSentinel?.remove();
         olderObserver?.disconnect();
       }
     } catch (e) {
-      // Network blip — leave state alone; observer will fire again on next scroll-to-top.
+      // Network blip — record cooldown; scroll-near-top retry will fire again once it passes.
+      lastOlderErrorAt = Date.now();
+      return;
     } finally {
       loadingOlder = false;
     }
+    // The observer only reports a *change* of intersection. A page that came back shorter than
+    // the prefetch zone leaves the sentinel inside it, no new event fires, and paging would stall
+    // until the reader scrolled out and back in. Keep going while they're still that close.
+    if (!infiniteScrollDone && olderPrefetchArmed && messagesEl.scrollTop < olderPrefetchPx()) {
+      requestAnimationFrame(loadOlder);
+    }
   };
+
+  messagesEl?.addEventListener('scroll', () => {
+    const cur = messagesEl.scrollTop;
+    if (stuckScrollTop !== null && Math.abs(cur - stuckScrollTop) <= 1) {
+      stuckScrollTop = null;
+      lastObservedScrollTop = cur;
+      return;
+    }
+    stuckScrollTop = null;
+    const scrolledUp = cur < lastObservedScrollTop;
+    lastObservedScrollTop = cur;
+    followingTail = messagesEl.scrollHeight - cur - messagesEl.clientHeight < TAIL_SLACK_PX;
+    if (!followingTail || scrolledUp) {
+      olderPrefetchArmed = true;
+    }
+    if (olderPrefetchArmed && !loadingOlder && !infiniteScrollDone
+        && cur < olderPrefetchPx()
+        && Date.now() - lastOlderErrorAt >= OLDER_RETRY_COOLDOWN_MS) {
+      loadOlder();
+    }
+  }, { passive: true });
 
   const setupInfiniteScroll = () => {
     if (!messagesEl || infiniteScrollDone || !activeChannelId) return;
@@ -2174,10 +2289,12 @@ presenceMenu.init();
     olderSentinel.setAttribute('aria-hidden', 'true');
     messagesEl.insertBefore(olderSentinel, messagesEl.firstChild);
     olderObserver = new IntersectionObserver((entries) => {
+      if (!olderPrefetchArmed) return;
+      if (Date.now() - lastOlderErrorAt < OLDER_RETRY_COOLDOWN_MS) return;
       for (const entry of entries) {
         if (entry.isIntersecting) loadOlder();
       }
-    }, { root: messagesEl, threshold: 0.1, rootMargin: '120px 0px 0px 0px' });
+    }, { root: messagesEl, threshold: 0, rootMargin: (OLDER_PREFETCH_VIEWPORTS * 100) + '% 0px 0px 0px' });
     olderObserver.observe(olderSentinel);
   };
   setupInfiniteScroll();
@@ -2188,12 +2305,9 @@ presenceMenu.init();
   // bottom and "now". A sentinel at the bottom of the list triggers a forward-paging fetch
   // when intersected. Regular page loads start at "latest 50" so there's nothing newer to
   // load forward; we leave the down-observer disabled for them.
-  const centeredOnAnchor = (meta('centered-on-anchor') || '') === 'true';
-  let latestLoadedAt = (() => {
-    const items = messagesEl?.querySelectorAll('li.message[data-created-at]');
-    if (!items || !items.length) return null;
-    return items[items.length - 1].dataset.createdAt;
-  })();
+  let latestLoadedAt = initialMessages.length
+      ? initialMessages[initialMessages.length - 1].dataset.createdAt
+      : null;
   // For non-anchor loads we know we're already at the tail — skip the down-observer.
   let infiniteScrollDownDone = !centeredOnAnchor;
   let loadingNewer = false;
@@ -2331,19 +2445,25 @@ presenceMenu.init();
   // images settle, since avatars / inline images / code highlighting can grow the content
   // height *after* the synchronous scroll, leaving the viewport a few hundred pixels short.
   // Skipped when the URL carries a #m=… permalink — that flow scrolls to a specific message.
-  const scrollToBottom = () => {
-    if (!messagesEl) return;
-    messagesEl.scrollTop = messagesEl.scrollHeight;
-  };
-  const hasPermalink = /^#m=/.test(window.location.hash || '');
-  if (messagesEl && !hasPermalink) {
-    scrollToBottom();
-    requestAnimationFrame(scrollToBottom);
-    setTimeout(scrollToBottom, 50);
-    setTimeout(scrollToBottom, 300);
-    messagesEl.querySelectorAll('img').forEach((img) => {
-      if (!img.complete) img.addEventListener('load', scrollToBottom, { once: true });
-    });
+  //
+  // Every re-run after the first asks followingTail: the reader may already have scrolled up by
+  // the time a timer or an image fires, and lazy images near the top of the page don't load until
+  // they do. Yanking them back down from there is the bug this guard exists for.
+  if (messagesEl) {
+    holdViewThroughImageLoads(messagesEl.querySelectorAll('li.message'));
+    if (!hasPermalink) {
+      stickToBottomThroughImageLoads(messagesEl);
+      requestAnimationFrame(stickIfFollowingTail);
+      setTimeout(stickIfFollowingTail, 50);
+      setTimeout(stickIfFollowingTail, 300);
+      // If a full 50-message initial page fits inside a tall viewport without overflowing, no
+      // scroll event can ever fire to arm prefetch — load older history immediately so messages
+      // beyond the latest 50 remain reachable.
+      if (!infiniteScrollDone && messagesEl.scrollHeight <= messagesEl.clientHeight + 1) {
+        olderPrefetchArmed = true;
+        loadOlder();
+      }
+    }
   }
 
   // ---------- Syntax highlighting ----------
@@ -3143,10 +3263,17 @@ presenceMenu.init();
     if (!m) return;
     const id = decodeURIComponent(m[1]);
     const el = findMessageEl(id);
-    if (!el) return;
-    el.scrollIntoView({ block: 'center', behavior: 'auto' });
-    el.classList.add('flash-highlight');
-    setTimeout(() => el.classList.remove('flash-highlight'), 1800);
+    if (el) {
+      el.scrollIntoView({ block: 'center', behavior: 'auto' });
+      el.classList.add('flash-highlight');
+      setTimeout(() => el.classList.remove('flash-highlight'), 1800);
+    }
+    // Arm older-history prefetch AFTER landing on the target so a permalink near the bottom of
+    // the loaded window does not trigger an unnecessary fetch while scrollTop is still 0.
+    olderPrefetchArmed = true;
+    if (!infiniteScrollDone && messagesEl && messagesEl.scrollTop < olderPrefetchPx()) {
+      loadOlder();
+    }
   };
   // Run on initial load + when fragment changes (e.g. user navigates within page).
   if (messagesEl) {
