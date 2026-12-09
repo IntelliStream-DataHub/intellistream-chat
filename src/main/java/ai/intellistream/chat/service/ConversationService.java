@@ -370,13 +370,9 @@ public class ConversationService {
         var doomed = new java.util.ArrayList<Long>();
         doomed.add(message.getId());
         if (!message.isThreadReply()) {
-            var replies = messages.findByParentOrderByCreatedAtAsc(message);
-            replies.forEach(r -> doomed.add(r.getId()));
-            if (!replies.isEmpty()) {
-                messages.deleteAllInBatch(replies);
-            }
+            doomed.addAll(messages.findReplyIds(message.getId()));
         }
-        messages.delete(message);
+        messages.deleteByIdIn(doomed);
         var doomedSnapshot = List.copyOf(doomed);
         afterCommit(() -> messageIndex.deleteAllConversationMessages(doomedSnapshot));
         return message;

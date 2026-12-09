@@ -69,7 +69,7 @@ public class ConversationWebSocketController {
     public void send(@DestinationVariable Long conversationId,
                      @Valid SendMessageRequest payload,
                      Principal principal) {
-        var user = currentUser.resolveFromStomp(principal);
+        var user = CurrentUser.resolveFromStomp(currentUser, principal);
         if (!rateLimiter.tryAcquire(user.getUsername(), "ws-conv-send", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("send rate exceeded");
         }
@@ -100,7 +100,7 @@ public class ConversationWebSocketController {
      */
     @MessageMapping("/conversations/{conversationId}/typing")
     public void typing(@DestinationVariable Long conversationId, Principal principal) {
-        var user = currentUser.resolveFromStomp(principal);
+        var user = CurrentUser.resolveFromStomp(currentUser, principal);
         if (!rateLimiter.tryAcquire(user.getUsername(), "ws-conv-typing", 60, Duration.ofMinutes(1))) {
             return; // silently drop excess typing pings
         }

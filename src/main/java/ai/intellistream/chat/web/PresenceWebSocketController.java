@@ -125,6 +125,6 @@ public class PresenceWebSocketController {
     }
 
     private User sessionUser(Principal principal) {
-        return principal == null ? null : currentUser.resolveFromStomp(principal);
+        return principal == null ? null : CurrentUser.resolveFromStomp(currentUser, principal);
     }
 }

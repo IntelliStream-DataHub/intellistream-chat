@@ -168,4 +168,9 @@ public interface ConversationMessageRepository extends JpaRepository<Conversatio
            + "where a.message.id = :messageId and a.deletedAt is null "
            + "order by a.createdAt asc, a.id asc")
     List<String> findIndexFilenames(@Param("messageId") Long messageId);
+
+    /** Hard-delete a batch by id (clearing L1 cache so managed replies don't trip FK checks). */
+    @org.springframework.data.jpa.repository.Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("delete from ConversationMessage m where m.id in :ids")
+    int deleteByIdIn(@Param("ids") Collection<Long> ids);
 }
