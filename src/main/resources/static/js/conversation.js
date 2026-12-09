@@ -70,6 +70,68 @@
     return items.length ? items[items.length - 1] : null;
   };
 
+  const TAIL_SLACK_PX = 120;
+  /**
+   * Whether the reader is parked at the newest message, so late layout growth (an image arriving,
+   * initial paint settling) should keep them there — and never yank someone reading back up the
+   * conversation when a {@code loading="lazy"} image near the top finally loads.
+   */
+  let followingTail = true;
+  let stuckScrollTop = null;
+  messagesEl?.addEventListener('scroll', () => {
+    const cur = messagesEl.scrollTop;
+    if (stuckScrollTop !== null && Math.abs(cur - stuckScrollTop) <= 1) {
+      stuckScrollTop = null;
+      return;
+    }
+    stuckScrollTop = null;
+    followingTail = messagesEl.scrollHeight - cur - messagesEl.clientHeight < TAIL_SLACK_PX;
+  }, { passive: true });
+  const stickToTail = () => {
+    if (!messagesEl) return;
+    const prev = messagesEl.scrollTop;
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (messagesEl.scrollTop !== prev) {
+      stuckScrollTop = messagesEl.scrollTop;
+    }
+    followingTail = true;
+  };
+  const stickIfFollowingTail = () => { if (followingTail) stickToTail(); };
+  const stickToBottomThroughImageLoads = (roots) => {
+    stickToTail();
+    const list = Array.isArray(roots) ? roots : [roots];
+    list.forEach((root) => root?.querySelectorAll('img').forEach((img) => {
+      if (img.complete) return;
+      img.addEventListener('load', stickIfFollowingTail, { once: true });
+      img.addEventListener('error', stickIfFollowingTail, { once: true });
+    }));
+  };
+
+  /**
+   * Safari scroll-anchoring fallback for lazy images above the viewport (see chat/index.js).
+   * Browsers supporting CSS overflow-anchor compensate automatically; skip them to avoid moving
+   * the viewport twice.
+   */
+  const FLOW_IMAGE_SELECTOR = '.attachment-image img, .link-preview-image, .message-body img';
+  const nativeScrollAnchoring = typeof CSS !== 'undefined' && CSS.supports?.('overflow-anchor', 'auto');
+  const holdViewThroughImageLoads = (rows) => {
+    if (nativeScrollAnchoring || !messagesEl) return;
+    rows.forEach((li) => li.querySelectorAll(FLOW_IMAGE_SELECTOR).forEach((img) => {
+      if (img.complete) return;
+      const before = img.offsetHeight;
+      const settle = () => {
+        if (!img.isConnected) return;
+        const grown = img.offsetHeight - before;
+        if (!grown) return;
+        if (img.getBoundingClientRect().bottom - grown <= messagesEl.getBoundingClientRect().top) {
+          messagesEl.scrollTop += grown;
+        }
+      };
+      img.addEventListener('load', settle, { once: true });
+      img.addEventListener('error', settle, { once: true });
+    }));
+  };
+
 /**
    * Append several messages as one piece of work: measure once, insert them all, scroll once.
    *
@@ -79,11 +141,15 @@
    */
   const appendMessages = (rows) => {
     if (!rows || rows.length === 0) return;
-    const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
-    let last = null;
-    rows.forEach((msg) => { last = appendMessage(msg, { batched: true }) || last; });
-    if (last && (nearBottom || rows.some((m) => m.authorUsername === myUsername))) {
-      last.scrollIntoView({ block: 'end' });
+    const nearBottom =
+        messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < TAIL_SLACK_PX;
+    const inserted = [];
+    rows.forEach((msg) => {
+      const li = appendMessage(msg, { batched: true });
+      if (li) inserted.push(li);
+    });
+    if (inserted.length && (nearBottom || rows.some((m) => m.authorUsername === myUsername))) {
+      stickToBottomThroughImageLoads(inserted);
     }
   };
 
@@ -110,7 +176,7 @@
     const batched = !!(opts && opts.batched);
     const nearBottom = batched
         ? false
-        : messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+        : messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < TAIL_SLACK_PX;
     const created = new Date(msg.createdAt);
     const curDay = dayKey(created);
     const prev = lastMessageEl();
@@ -178,17 +244,9 @@
     attachActions(li);
     if (batched) return li;
     if (nearBottom || msg.authorUsername === myUsername) {
-      // Scroll now and again as each image lands. An image attachment has no height until its
-      // bytes arrive, so a single scroll stops at what is momentarily the bottom and the picture
-      // then pushes itself below the fold. The first-paint path below already accounts for this;
-      // the live append path did not.
-      const stick = () => li.scrollIntoView({ block: 'end' });
-      stick();
-      li.querySelectorAll('img').forEach((img) => {
-        if (img.complete) return;
-        img.addEventListener('load', stick, { once: true });
-        img.addEventListener('error', stick, { once: true });
-      });
+      // Scroll now and again as each image lands — only while the reader is still following the
+      // tail, so scrolling up before a lazy image loads doesn't yank them back to the bottom.
+      stickToBottomThroughImageLoads(li);
     }
   };
 
@@ -1139,13 +1197,9 @@
   // The "New message" popover beside the Direct messages header wires itself in chat-kit.js —
   // this page and the channel page carry identical markup, and this was the second copy.
 
-  // Auto-scroll to the bottom on first paint. Re-runs after a tick and once images
-  // load, since avatars / inline images can grow content height *after* the initial
-  // scroll, leaving the viewport short of the latest message.
-  const scrollToBottom = () => {
-    if (!messagesEl) return;
-    messagesEl.scrollTop = messagesEl.scrollHeight;
-  };
+  // Auto-scroll to the bottom on first paint. Re-runs after a tick and once images load — only
+  // while the reader is still following the tail, so scrolling up into earlier messages while a
+  // lazy image loads does not yank them back down.
   if (messagesEl) {
     // The "new messages" line goes in before the scroll, so the scroll accounts for its height.
     // Drawn once, from the marker as it stood when the page was requested, and then never moved:
@@ -1157,13 +1211,11 @@
       // never appear, which is the one place it is most useful.
       countOwn: isSoloConversation,
     });
-    scrollToBottom();
-    requestAnimationFrame(scrollToBottom);
-    setTimeout(scrollToBottom, 50);
-    setTimeout(scrollToBottom, 300);
-    messagesEl.querySelectorAll('img').forEach((img) => {
-      if (!img.complete) img.addEventListener('load', scrollToBottom, { once: true });
-    });
+    holdViewThroughImageLoads(messagesEl.querySelectorAll('li.message'));
+    stickToBottomThroughImageLoads(messagesEl);
+    requestAnimationFrame(stickIfFollowingTail);
+    setTimeout(stickIfFollowingTail, 50);
+    setTimeout(stickIfFollowingTail, 300);
   }
 
   // ---------- Group members panel ----------
