@@ -65,6 +65,9 @@ window.ChatSession = (function () {
     if (announced) return;
     announced = true;
     stop();
+    // Tear down any live STOMP / SharedWorker socket immediately so a signed-out or
+    // account-switched tab stops receiving frames rather than staying attached.
+    window.dispatchEvent(new CustomEvent('chat:signed-out'));
 
     const bar = document.createElement('div');
     bar.id = 'session-lost';
@@ -93,6 +96,7 @@ window.ChatSession = (function () {
     button.addEventListener('click', () => window.location.reload());
 
     bar.append(text, button);
+    document.body.classList.add('has-session-lost');
     document.body.appendChild(bar);
     // Focus the one thing there is to do. The bar is an alert, so a screen reader announces it
     // regardless; this is for everybody else who just alt-tabbed back.

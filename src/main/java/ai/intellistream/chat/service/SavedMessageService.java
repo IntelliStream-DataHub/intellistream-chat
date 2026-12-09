@@ -178,27 +178,35 @@ public class SavedMessageService {
             return List.of();
         }
 
-        var joinedChannelIds = new HashSet<Long>();
-        for (var c : channelService.listForUser(viewer)) {
-            joinedChannelIds.add(c.getId());
-        }
-        var memberConversationIds = new HashSet<Long>();
-        for (var c : conversationService.listForUser(viewer)) {
-            memberConversationIds.add(c.getId());
-        }
+        var joinedChannelIds = new HashSet<Long>(channelService.listChannelIdsForUser(viewer));
+        var memberConversationIds = new HashSet<Long>(conversationService.listConversationIdsForUser(viewer));
 
         var directLabels = directConversationLabels(viewer, rows, memberConversationIds);
+
+        // Batch-resolve all @mention usernames across readable saved messages in 1 query.
+        var readableBodies = new ArrayList<String>(rows.size());
+        for (var save : rows) {
+            if (save.isChannelMessage()) {
+                var ch = save.getMessage().getChannel();
+                if (ch.getType() == ChannelType.PUBLIC || joinedChannelIds.contains(ch.getId())) {
+                    readableBodies.add(save.getMessage().getBodyMarkdown());
+                }
+            } else if (memberConversationIds.contains(save.getConversationMessage().getConversation().getId())) {
+                readableBodies.add(save.getConversationMessage().getBodyMarkdown());
+            }
+        }
+        var knownMentions = markdown.resolveMentionUsernames(readableBodies);
 
         var out = new ArrayList<SavedMessageDto>(rows.size());
         for (var save : rows) {
             out.add(save.isChannelMessage()
-                    ? channelRow(save, joinedChannelIds)
-                    : conversationRow(save, memberConversationIds, directLabels));
+                    ? channelRow(save, joinedChannelIds, knownMentions)
+                    : conversationRow(save, memberConversationIds, directLabels, knownMentions));
         }
         return out;
     }
 
-    private SavedMessageDto channelRow(MessageSave save, Set<Long> joinedChannelIds) {
+    private SavedMessageDto channelRow(MessageSave save, Set<Long> joinedChannelIds, Set<String> knownMentions) {
         var message = save.getMessage();
         var channel = message.getChannel();
         // The same rule requireMember applies, decided from the sets already loaded: a PUBLIC
@@ -226,12 +234,13 @@ public class SavedMessageService {
                 author.getDisplayName(),
                 message.getCreatedAt(),
                 message.getEditedAt(),
-                markdown.render(message.getBodyMarkdown()),
+                markdown.render(message.getBodyMarkdown(), knownMentions),
                 true);
     }
 
     private SavedMessageDto conversationRow(MessageSave save, Set<Long> memberConversationIds,
-                                            java.util.Map<Long, String> directLabels) {
+                                            java.util.Map<Long, String> directLabels,
+                                            Set<String> knownMentions) {
         var message = save.getConversationMessage();
         var conversation = message.getConversation();
         if (!memberConversationIds.contains(conversation.getId())) {
@@ -255,7 +264,7 @@ public class SavedMessageService {
                 author.getDisplayName(),
                 message.getCreatedAt(),
                 message.getEditedAt(),
-                markdown.render(message.getBodyMarkdown()),
+                markdown.renderInConversation(message.getBodyMarkdown(), knownMentions),
                 true);
     }
 

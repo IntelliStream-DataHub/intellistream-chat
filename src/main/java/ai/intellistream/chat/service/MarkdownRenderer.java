@@ -85,15 +85,37 @@ public class MarkdownRenderer {
         return render(markdown, Room.CHANNEL);
     }
 
+    /** Render with a pre-resolved set of lower-cased existing usernames (0 DB queries). */
+    public String render(String markdown, Set<String> knownUsernames) {
+        return render(markdown, knownUsernames, Room.CHANNEL);
+    }
+
     /** As {@link #render(String)}, for a message in a direct or group conversation. */
     public String renderInConversation(String markdown) {
         return render(markdown, Room.CONVERSATION);
     }
 
+    /** Conversation render with a pre-resolved set of lower-cased existing usernames (0 DB queries). */
+    public String renderInConversation(String markdown, Set<String> knownUsernames) {
+        return render(markdown, knownUsernames, Room.CONVERSATION);
+    }
+
+    /** Batch-resolve all distinct existing {@code @handle} usernames across a page of bodies in 1 query. */
+    public Set<String> resolveMentionUsernames(java.util.Collection<String> bodies) {
+        return mentionService.resolveUsernamesBatch(bodies);
+    }
+
     public String render(String markdown, Room room) {
         var hardened = toSafeHtml(markdown);
         if (hardened.isEmpty()) return hardened;
+        if (hardened.indexOf('@') < 0) return hardened;
         return decorateMentions(hardened, mentionService.resolvedUsernames(markdown), room);
+    }
+
+    public String render(String markdown, Set<String> knownUsernames, Room room) {
+        var hardened = toSafeHtml(markdown);
+        if (hardened.isEmpty()) return hardened;
+        return decorateMentions(hardened, knownUsernames == null ? Set.of() : knownUsernames, room);
     }
 
     /**
@@ -117,56 +139,60 @@ public class MarkdownRenderer {
         if (markdown == null || markdown.isBlank()) {
             return "";
         }
+        // Fast path for plain single-line prose with no Markdown, HTML, entity, URL, or mention
+        // trigger characters — skips CommonMark AST + Jsoup DOM build/clean (~230 µs -> <1 µs).
+        // Preserve CommonMark's 4-space/tab indented code blocks by refusing them before trimming.
+        if (!markdown.startsWith("    ") && !markdown.startsWith("\t")) {
+            var trimmed = markdown.trim();
+            if (isPlainTextFastPath(trimmed)) {
+                return "<p>" + trimmed + "</p>";
+            }
+        }
         var node = parser.parse(markdown);
         var rawHtml = renderer.render(node);
-        var clean = Jsoup.clean(rawHtml, safelist);
-        return hardenAnchors(clean);
-    }
-
-    /**
-     * Force {@code rel="noopener noreferrer"} and {@code target="_blank"} on every rendered link
-     * so a user-pasted URL can't grab {@code window.opener} or leak the referrer.
-     */
-    private static String hardenAnchors(String html) {
-        if (!html.contains("<a ")) return html;
-        var doc = Jsoup.parseBodyFragment(html);
-        for (var a : doc.select("a[href]")) {
+        // Single Jsoup parse + clean + anchor hardening pass (avoids a second parse for links).
+        var dirty = Jsoup.parseBodyFragment(rawHtml);
+        var cleanDoc = new org.jsoup.safety.Cleaner(safelist).clean(dirty);
+        for (var a : cleanDoc.select("a[href]")) {
             a.attr("rel", "noopener noreferrer nofollow");
             a.attr("target", "_blank");
         }
-        return doc.body().html();
+        return cleanDoc.body().html();
     }
 
-    /*
-     * A video link used to get an <iframe> injected here, right after its anchor. It doesn't any
-     * more: the player is now a click-to-play facade built by the client from
-     * LinkPreviewDto.video (see linkpreview/VideoLinks for the whole reasoning). Two things that
-     * were true of the old arrangement are worth keeping in mind before anyone re-adds it — the
-     * embed contacted YouTube on render, which is exactly what the link-preview card copies
-     * pictures server-side to avoid; and an <iframe> in the body makes the body impossible to run
-     * through the browser's own sanitizer, since Element.setHTML() drops iframes unconditionally.
-     */
-
     /**
-     * After CommonMark + jsoup-clean, walk the text nodes and wrap any {@code @username} that
-     * resolves to a known user in a {@code <span class="mention" data-username="x">} tag, and any
-     * broadcast handle ({@code @channel} / {@code @here} / {@code @everyone}) in a
-     * {@code <span class="mention mention-broadcast" data-mention="…">}. We don't touch text inside
-     * {@code <code>} / {@code <pre>} so code samples stay untouched.
-     *
-     * <p>Runs after the safelist clean, which strips {@code span} outright — so these tags are ours
-     * by construction and a hand-written mention span in raw markdown cannot survive to forge one
-     * (N29). Nothing sanitizes after this point, hence the explicit escaping below.
-     *
-     * <p>A handle that is neither a known user nor a broadcast is left as bare text, which is the
-     * visible difference between a mention that will notify somebody and one that will not.
+     * True iff {@code trimmed} (non-empty) is guaranteed to render identically to
+     * {@code "<p>" + trimmed + "</p>"} under CommonMark (+ GFM tables, autolink, strikethrough)
+     * and the Jsoup safelist: single line, no HTML/entity/markdown syntax, no URL/email markers.
      */
+    private static boolean isPlainTextFastPath(String trimmed) {
+        int len = trimmed.length();
+        boolean leadingDigits = len > 0 && trimmed.charAt(0) >= '0' && trimmed.charAt(0) <= '9';
+        for (int i = 0; i < len; i++) {
+            char c = trimmed.charAt(i);
+            if (c < 0x20 || c == 0x7F) return false; // newlines, tabs, control chars
+            switch (c) {
+                case '*', '_', '`', '~', '[', ']', '<', '>', '&', '\\', '#', '|', '!', ':', '/',
+                     '-', '+', '=', '@', '"', '\'' -> { return false; }
+                case '.', ')' -> {
+                    // Ordered list prefix ("1. foo" / "1) foo") or "www.example.com" autolink.
+                    if (leadingDigits) return false;
+                    if (c == '.' && i >= 3
+                            && (trimmed.charAt(i - 3) == 'w' || trimmed.charAt(i - 3) == 'W')
+                            && (trimmed.charAt(i - 2) == 'w' || trimmed.charAt(i - 2) == 'W')
+                            && (trimmed.charAt(i - 1) == 'w' || trimmed.charAt(i - 1) == 'W')) {
+                        return false;
+                    }
+                }
+                default -> {
+                    if (leadingDigits && (c < '0' || c > '9')) leadingDigits = false;
+                }
+            }
+        }
+        return true;
+    }
+
     private String decorateMentions(String html, Set<String> knownUsernames, Room room) {
-        // Every mention starts with '@'. Note the second check is no longer just "are there known
-        // usernames": a body whose only mention is @channel has none and still has work to do. It
-        // stays a string scan rather than becoming an unconditional walk, because this runs on the
-        // send path for every message and the common miss is an email address — one linear pass to
-        // rule that out, instead of a jsoup parse plus a full tree walk to find nothing.
         if (html == null || html.indexOf('@') < 0) return html;
         if (knownUsernames.isEmpty() && !BROADCAST_WORD.matcher(html).find()) return html;
         Document doc = Jsoup.parseBodyFragment(html);
@@ -179,10 +205,8 @@ public class MarkdownRenderer {
         for (int i = 0; i < children.size(); i++) {
             var node = children.get(i);
             if (node instanceof TextNode tn) {
-                var replaced = decorateText(tn.getWholeText(), known, room);
-                if (replaced != null) {
-                    var fragment = Jsoup.parseBodyFragment(replaced).body();
-                    var newNodes = new java.util.ArrayList<>(fragment.childNodes());
+                var newNodes = decorateTextNodes(tn.getWholeText(), known, room);
+                if (newNodes != null) {
                     tn.remove();
                     for (int j = 0; j < newNodes.size(); j++) {
                         parent.insertChildren(i + j, newNodes.get(j));
@@ -197,6 +221,64 @@ public class MarkdownRenderer {
                 }
             }
         }
+    }
+
+    /** Build Jsoup TextNode / Element("span") nodes directly without re-parsing HTML per text node. */
+    private java.util.List<org.jsoup.nodes.Node> decorateTextNodes(String text, Set<String> known, Room room) {
+        if (text.indexOf('@') < 0) return null;
+        Matcher m = MentionService.MENTION.matcher(text);
+        if (!m.find()) return null;
+        m.reset();
+        var nodes = new java.util.ArrayList<org.jsoup.nodes.Node>();
+        int last = 0;
+        boolean changed = false;
+        while (m.find()) {
+            var handle = m.group(1);
+            var lower = handle.toLowerCase();
+            var broadcast = MentionService.broadcastFor(lower);
+            boolean isKnownUser = broadcast == null && known.contains(lower);
+            if (broadcast == null && !isKnownUser) continue;
+
+            if (m.start() > last) {
+                nodes.add(new TextNode(text.substring(last, m.start())));
+            }
+            // Group 1 starts right after '@'; preserve any leading boundary character matched by MENTION.
+            int atIdx = text.indexOf('@', m.start());
+            if (atIdx > m.start()) {
+                nodes.add(new TextNode(text.substring(m.start(), atIdx)));
+            }
+            var span = new Element("span");
+            if (broadcast != null) {
+                span.attr("class", "mention mention-broadcast");
+                span.attr("data-mention", broadcast.audience().handle());
+                span.attr("title", broadcastTitle(broadcast, lower, room));
+            } else {
+                span.attr("class", "mention");
+                span.attr("data-username", lower);
+            }
+            span.text("@" + handle);
+            nodes.add(span);
+            last = m.end();
+            changed = true;
+        }
+        if (!changed) return null;
+        if (last < text.length()) {
+            nodes.add(new TextNode(text.substring(last)));
+        }
+        return nodes;
+    }
+
+    private static String broadcastTitle(MentionService.Broadcast broadcast, String lower, Room room) {
+        boolean inConv = room == Room.CONVERSATION;
+        if (broadcast == MentionService.Broadcast.HERE) {
+            return inConv
+                    ? "Notifies the people here who are online right now"
+                    : "Notifies online members of this channel";
+        }
+        String base = inConv
+                ? "Notifies everyone in this conversation"
+                : "Notifies every member of this channel";
+        return "everyone".equals(lower) ? base + " (works like @channel)" : base;
     }
 
     private String decorateText(String text, Set<String> known, Room room) {

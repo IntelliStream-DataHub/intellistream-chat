@@ -35,6 +35,23 @@ public interface UserRepository extends JpaRepository<User, Long> {
     @Query("select u from User u where lower(u.username) = lower(:username)")
     Optional<User> findByUsernameIgnoreCase(@Param("username") String username);
 
+    /** Batch counterpart of {@link #findByUsernameIgnoreCase} — expects already-lowercased handles. */
+    @Query("select u from User u where lower(u.username) in :lowerUsernames")
+    List<User> findAllByUsernameLowerIn(@Param("lowerUsernames") java.util.Collection<String> lowerUsernames);
+
+    /** Index-only projection of existing lowercased usernames for batch mention decoration. */
+    @Query("select lower(u.username) from User u where lower(u.username) in :lowerUsernames")
+    List<String> findLowerUsernamesIn(@Param("lowerUsernames") java.util.Collection<String> lowerUsernames);
+
+    /** Direct timestamp bump — avoids a SELECT + Hibernate dirty-check on throttled activity stamps.
+     *  REQUIRES_NEW suspends any enclosing {@code @Transactional(readOnly = true)} (e.g. /admin)
+     *  so the UPDATE always runs on a writable primary transaction. */
+    @org.springframework.transaction.annotation.Transactional(
+            propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
+    @org.springframework.data.jpa.repository.Modifying
+    @Query("update User u set u.lastActiveAt = :now where u.id = :id")
+    int touchActiveAt(@Param("id") Long id, @Param("now") java.time.Instant now);
+
     /**
      * Every account with this email, case-insensitively. Used once per never-seen subject at login,
      * to find the account it may be the new key for — see {@code UserService.upsert}. Returns a list

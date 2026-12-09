@@ -56,10 +56,29 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private final int outboundQueue;
     private final int binaryBufferBytes;
     private final int socketBufferBytes;
+    private final long heartbeatMs;
+    private final long idleTimeoutMs;
+    private final int sendTimeLimitMs;
+    private final int sendBufferSizeLimitBytes;
+    private final int messageSizeLimitBytes;
 
     /** Names each session after the domain handle; see {@link DomainHandleHandshakeHandler}. */
     private final DomainHandleHandshakeHandler handshakeHandler;
 
+    public WebSocketConfig(DomainHandleHandshakeHandler handshakeHandler,
+                           String allowedOriginsCsv,
+                           int inboundThreads,
+                           int inboundQueue,
+                           int outboundThreads,
+                           int outboundQueue,
+                           int binaryBufferBytes,
+                           int socketBufferBytes) {
+        this(handshakeHandler, allowedOriginsCsv, inboundThreads, inboundQueue,
+                outboundThreads, outboundQueue, binaryBufferBytes, socketBufferBytes,
+                25_000L, 75_000L, 15_000, 524_288, 65_536);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
     public WebSocketConfig(DomainHandleHandshakeHandler handshakeHandler,
                            @Value("${ichat.allowed-origins:http://localhost:8080,http://127.0.0.1:8080}")
                            String allowedOriginsCsv,
@@ -68,10 +87,20 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                            @Value("${ichat.ws.outbound-threads:0}") int outboundThreads,
                            @Value("${ichat.ws.outbound-queue:200000}") int outboundQueue,
                            @Value("${ichat.ws.binary-buffer-bytes:8192}") int binaryBufferBytes,
-                           @Value("${ichat.ws.socket-buffer-bytes:8192}") int socketBufferBytes) {
+                           @Value("${ichat.ws.socket-buffer-bytes:8192}") int socketBufferBytes,
+                           @Value("${ichat.ws.heartbeat-ms:25000}") long heartbeatMs,
+                           @Value("${ichat.ws.idle-timeout-ms:75000}") long idleTimeoutMs,
+                           @Value("${ichat.ws.send-time-limit-ms:15000}") int sendTimeLimitMs,
+                           @Value("${ichat.ws.send-buffer-limit-bytes:524288}") int sendBufferSizeLimitBytes,
+                           @Value("${ichat.ws.message-size-limit-bytes:65536}") int messageSizeLimitBytes) {
         this.handshakeHandler = handshakeHandler;
         this.binaryBufferBytes = binaryBufferBytes;
         this.socketBufferBytes = socketBufferBytes;
+        this.heartbeatMs = Math.max(5_000L, heartbeatMs);
+        this.idleTimeoutMs = Math.max(idleTimeoutMs, this.heartbeatMs * 3);
+        this.sendTimeLimitMs = Math.max(2_000, sendTimeLimitMs);
+        this.sendBufferSizeLimitBytes = Math.max(32_768, sendBufferSizeLimitBytes);
+        this.messageSizeLimitBytes = Math.max(16_384, messageSizeLimitBytes);
         this.allowedOrigins = Arrays.stream(allowedOriginsCsv.split(","))
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
@@ -88,15 +117,25 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     @Override
     public void configureMessageBroker(MessageBrokerRegistry config) {
-        // Heartbeats (10s each way) let the server detect a silently-dead client — a half-open
-        // TCP after a laptop sleep or dropped wifi sends no FIN, so without this the STOMP session
-        // never ends, SessionDisconnectEvent never fires, and the user shows "online" forever
-        // (and PresenceTracker's cleanup never runs). Requires a TaskScheduler.
+        // Heartbeats (default 25s each way, idle backstop 75s) detect half-open TCP clients while
+        // cutting idle heartbeat traffic and wakeups by ~60% at high connection counts compared to 10s.
         config.enableSimpleBroker("/topic", "/queue")
-                .setHeartbeatValue(new long[]{10_000, 10_000})
+                .setHeartbeatValue(new long[]{heartbeatMs, heartbeatMs})
                 .setTaskScheduler(heartbeatScheduler());
         config.setApplicationDestinationPrefixes("/app");
         config.setUserDestinationPrefix("/user");
+    }
+
+    /**
+     * Explicit transport backpressure caps so a stalled or slow-reading mobile client cannot
+     * accumulate unbounded outbound STOMP frames in memory and exhaust heap at high socket counts.
+     */
+    @Override
+    public void configureWebSocketTransport(
+            org.springframework.web.socket.config.annotation.WebSocketTransportRegistration registration) {
+        registration.setSendTimeLimit(sendTimeLimitMs)
+                .setSendBufferSizeLimit(sendBufferSizeLimitBytes)
+                .setMessageSizeLimit(messageSizeLimitBytes);
     }
 
     /**
@@ -176,8 +215,8 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     /**
      * Container-level backstop to the STOMP heartbeats: force-close any WebSocket session idle
-     * past 60s (heartbeats are traffic, so a live client never trips this — only a truly dead
-     * one whose heartbeats have stopped). 60s > the 10s heartbeat interval by design.
+     * past {@link #idleTimeoutMs} (default 75s, guaranteed at least 3× the 25s heartbeat interval;
+     * heartbeats are traffic so a live client never trips this).
      *
      * <p>Also exposes the per-session binary message buffer as a knob. It defaults to the
      * container's 8 KB: shrinking it <em>looks</em> like free memory, since this protocol is STOMP
@@ -190,7 +229,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     @Bean
     public ServletServerContainerFactoryBean createWebSocketContainer() {
         var container = new ServletServerContainerFactoryBean();
-        container.setMaxSessionIdleTimeout(60_000L);
+        container.setMaxSessionIdleTimeout(idleTimeoutMs);
         container.setMaxBinaryMessageBufferSize(binaryBufferBytes);
         return container;
     }

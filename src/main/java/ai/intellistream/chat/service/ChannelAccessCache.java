@@ -61,6 +61,16 @@ public class ChannelAccessCache {
     private final ConcurrentHashMap<Long, Entry<Channel>> channels = new ConcurrentHashMap<>();
     /** Cached positive write-access decisions, keyed by (channel, user). */
     private final ConcurrentHashMap<MemberKey, Long> writeAccessUntil = new ConcurrentHashMap<>();
+    /** Cached member username sets per channel, for O(1)-subscription /user/queue/channel-alerts. */
+    private final ConcurrentHashMap<Long, Entry<java.util.Set<String>>> memberUsernames = new ConcurrentHashMap<>();
+    /** Per-key in-flight loaders so concurrent misses coalesce without holding CHM bin locks across DB I/O. */
+    private final ConcurrentHashMap<Long, java.util.concurrent.CompletableFuture<Channel>> inFlightChannels =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, java.util.concurrent.CompletableFuture<java.util.Set<String>>> inFlightMembers =
+            new ConcurrentHashMap<>();
+    /** Monotonic version bumped on every eviction so a pre-eviction load can never write back stale data. */
+    private final java.util.concurrent.atomic.AtomicLong invalidationVersion =
+            new java.util.concurrent.atomic.AtomicLong();
 
     private final long ttlNanos;
     private final int maxEntries;
@@ -71,19 +81,36 @@ public class ChannelAccessCache {
         this.maxEntries = Math.max(1024, maxEntries);
     }
 
-    /** Look up a channel, loading and caching it on a miss. */
+    /** Look up a channel, loading and caching it on a miss (coalescing concurrent misses off-lock). */
     public Channel channel(long channelId, LongFunction<Channel> loader) {
         var now = System.nanoTime();
         var hit = channels.get(channelId);
         if (hit != null && hit.expiresAt - now > 0) {
             return hit.value;
         }
-        var loaded = loader.apply(channelId);
-        if (channels.size() >= maxEntries) {
-            channels.clear();
+        var ours = new java.util.concurrent.CompletableFuture<Channel>();
+        var existing = inFlightChannels.putIfAbsent(channelId, ours);
+        if (existing != null) {
+            return joinUnwrapped(existing);
         }
-        channels.put(channelId, new Entry<>(loaded, now + ttlNanos));
-        return loaded;
+        long ver = invalidationVersion.get();
+        try {
+            var loaded = loader.apply(channelId);
+            if (invalidationVersion.get() == ver) {
+                long t = System.nanoTime();
+                if (channels.size() >= maxEntries) {
+                    evictChannels(t);
+                }
+                channels.put(channelId, new Entry<>(loaded, t + ttlNanos));
+            }
+            ours.complete(loaded);
+            return loaded;
+        } catch (Throwable ex) {
+            ours.completeExceptionally(ex);
+            throw ex;
+        } finally {
+            inFlightChannels.remove(channelId, ours);
+        }
     }
 
     /** True when this (channel, user) pair has a cached, unexpired "may write" decision. */
@@ -94,27 +121,125 @@ public class ChannelAccessCache {
 
     /** Record that a user may write to a channel. Only ever called with a verified positive. */
     public void rememberWriteAccess(long channelId, long userId) {
+        var now = System.nanoTime();
         if (writeAccessUntil.size() >= maxEntries) {
-            writeAccessUntil.clear();
+            evictWriteAccess(now);
         }
-        writeAccessUntil.put(new MemberKey(channelId, userId), System.nanoTime() + ttlNanos);
+        writeAccessUntil.put(new MemberKey(channelId, userId), now + ttlNanos);
+    }
+
+    private void evictChannels(long now) {
+        channels.entrySet().removeIf(e -> e.getValue().expiresAt - now <= 0);
+        if (channels.size() >= maxEntries) {
+            int drop = Math.max(1, maxEntries / 4);
+            var it = channels.keySet().iterator();
+            while (it.hasNext() && drop-- > 0) {
+                it.next();
+                it.remove();
+            }
+        }
+    }
+
+    private void evictWriteAccess(long now) {
+        writeAccessUntil.entrySet().removeIf(e -> e.getValue() - now <= 0);
+        if (writeAccessUntil.size() >= maxEntries) {
+            int drop = Math.max(1, maxEntries / 4);
+            var it = writeAccessUntil.keySet().iterator();
+            while (it.hasNext() && drop-- > 0) {
+                it.next();
+                it.remove();
+            }
+        }
+    }
+
+    private void evictMemberUsernamesOverflow(long now) {
+        memberUsernames.entrySet().removeIf(e -> e.getValue().expiresAt - now <= 0);
+        if (memberUsernames.size() >= maxEntries) {
+            int drop = Math.max(1, maxEntries / 4);
+            var it = memberUsernames.keySet().iterator();
+            while (it.hasNext() && drop-- > 0) {
+                it.next();
+                it.remove();
+            }
+        }
+    }
+
+    /** Look up cached member usernames for a channel, coalescing concurrent misses off-lock. */
+    public java.util.Set<String> memberUsernames(long channelId, LongFunction<java.util.Set<String>> loader) {
+        var now = System.nanoTime();
+        var hit = memberUsernames.get(channelId);
+        if (hit != null && hit.expiresAt - now > 0) {
+            return hit.value;
+        }
+        var ours = new java.util.concurrent.CompletableFuture<java.util.Set<String>>();
+        var existing = inFlightMembers.putIfAbsent(channelId, ours);
+        if (existing != null) {
+            return joinUnwrapped(existing);
+        }
+        long ver = invalidationVersion.get();
+        try {
+            var loaded = loader.apply(channelId);
+            var safe = loaded == null ? java.util.Set.<String>of() : loaded;
+            if (invalidationVersion.get() == ver) {
+                long t = System.nanoTime();
+                if (memberUsernames.size() >= maxEntries) {
+                    evictMemberUsernamesOverflow(t);
+                }
+                memberUsernames.put(channelId, new Entry<>(safe, t + ttlNanos));
+            }
+            ours.complete(safe);
+            return safe;
+        } catch (Throwable ex) {
+            ours.completeExceptionally(ex);
+            throw ex;
+        } finally {
+            inFlightMembers.remove(channelId, ours);
+        }
+    }
+
+    /** Drop the cached member-username list for a channel (call on join/invite/leave/kick). */
+    public void evictMemberUsernames(long channelId) {
+        invalidationVersion.incrementAndGet();
+        inFlightMembers.remove(channelId);
+        memberUsernames.remove(channelId);
     }
 
     /** Drop everything cached for a channel — call when the channel itself goes away. */
     public void evictChannel(long channelId) {
+        invalidationVersion.incrementAndGet();
+        inFlightChannels.remove(channelId);
+        inFlightMembers.remove(channelId);
         channels.remove(channelId);
+        memberUsernames.remove(channelId);
         writeAccessUntil.keySet().removeIf(key -> key.channelId() == channelId);
     }
 
     /** Drop one member's cached access — call this if a membership-removal path is ever added. */
     public void evictMember(long channelId, long userId) {
+        invalidationVersion.incrementAndGet();
+        inFlightMembers.remove(channelId);
         writeAccessUntil.remove(new MemberKey(channelId, userId));
+        memberUsernames.remove(channelId);
     }
 
     /** Visible for tests / operational reset. */
     public void clear() {
+        invalidationVersion.incrementAndGet();
+        inFlightChannels.clear();
+        inFlightMembers.clear();
         channels.clear();
+        memberUsernames.clear();
         writeAccessUntil.clear();
+    }
+
+    private static <T> T joinUnwrapped(java.util.concurrent.CompletableFuture<T> future) {
+        try {
+            return future.join();
+        } catch (java.util.concurrent.CompletionException ce) {
+            if (ce.getCause() instanceof RuntimeException re) throw re;
+            if (ce.getCause() instanceof Error err) throw err;
+            throw ce;
+        }
     }
 
     private record Entry<T>(T value, long expiresAt) {}

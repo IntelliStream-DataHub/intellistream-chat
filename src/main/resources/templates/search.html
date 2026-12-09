@@ -21,6 +21,7 @@
     <meta name="theme-color" content="#1e325c"/>
     <title th:text="${#strings.isEmpty(query) ? 'Search · ' + appTitle : 'Search: ' + query + ' · ' + appTitle}">Search · IntelliStream Chat</title>
     <link rel="icon" th:href="${appFaviconUrl}"/>
+    <link rel="preload" href="/fonts/figtree-latin.woff2?v=1" as="font" type="font/woff2" crossorigin/>
     <th:block th:replace="~{fragments/assets :: css('app')}"/>
     <meta name="_csrf" th:content="${_csrf != null ? _csrf.token : ''}"/>
     <meta name="_csrf_header" th:content="${_csrf != null ? _csrf.headerName : ''}"/>
@@ -230,11 +231,7 @@
 
 </main>
 
-<!-- Element.setHTML() is not Baseline yet (Safari only got it in 26). search-box.js calls it on
-     the escaped search snippets, so polyfill it rather than feature-test at each call site.
-     GoogleChromeLabs/html-setters-polyfill 0.1.1, Apache-2.0, unmodified. -->
-<script th:src="@{/js/vendor/html-setters-polyfill.min.js}"></script>
 <th:block th:replace="~{fragments/assets :: js('search')}"/>
-<script type="module" th:src="@{/js/chat/search-page.js}" defer></script>
+<th:block th:replace="~{fragments/assets :: moduleJs('search-app')}"/>
 </body>
 </html>

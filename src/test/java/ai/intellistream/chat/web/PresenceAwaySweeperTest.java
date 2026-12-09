@@ -61,6 +61,8 @@ class PresenceAwaySweeperTest {
         when(users.findByUsernameIgnoreCase("bob")).thenReturn(Optional.of(bob));
         when(presenceService.presenceFor(bob))
                 .thenReturn(new PresenceDto("bob", false, PresenceKind.AWAY, null, null, null));
+        when(presenceService.presenceFor(java.util.List.of("bob")))
+                .thenReturn(java.util.List.of(new PresenceDto("bob", false, PresenceKind.AWAY, null, null, null)));
     }
 
     @Test

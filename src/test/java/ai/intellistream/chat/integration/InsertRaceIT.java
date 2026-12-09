@@ -140,7 +140,7 @@ class InsertRaceIT {
         var creator = newUser("creator");
         Channel room = channels.create("Race-read-" + SEQ.incrementAndGet(), null, ChannelType.PUBLIC, creator);
 
-        raceAll(() -> reads.markRead(room, creator));
+        raceAll(() -> { reads.markRead(room, creator); return null; });
 
         assertThat(readRepo.findByChannelAndUser(room, creator)).isPresent();
     }

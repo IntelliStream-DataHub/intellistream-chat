@@ -118,4 +118,34 @@ class SuspendedSessionEvictorTest {
         assertThat(closed).isEqualTo(1);
         verify(fine).close(any(CloseStatus.class));
     }
+
+    @Test
+    void secondaryIndexTracksSessionIdsUsernamesRebindAndCleanup() throws Exception {
+        var s1 = open("s1");
+        var s2 = open("s2");
+        evictor.bind("s1", 42L, "alice");
+        evictor.bind("s2", 42L, "alice2");
+
+        assertThat(evictor.sessionIdsFor(42L)).containsExactlyInAnyOrder("s1", "s2");
+        assertThat(evictor.usernamesFor(42L)).containsExactlyInAnyOrder("alice", "alice2");
+
+        // Rebind s2 to another userId removes it from 42's index.
+        evictor.bind("s2", 99L, "bob");
+        assertThat(evictor.sessionIdsFor(42L)).containsExactly("s1");
+        assertThat(evictor.usernamesFor(42L)).containsExactly("alice");
+        assertThat(evictor.sessionIdsFor(99L)).containsExactly("s2");
+        assertThat(evictor.usernamesFor(99L)).containsExactly("bob");
+
+        // Explicit close status (used by logout handler) closes with the supplied status.
+        var logout = CloseStatus.NORMAL.withReason("Logged out");
+        assertThat(evictor.closeAllFor(99L, logout)).isEqualTo(1);
+        verify(s2).close(logout);
+
+        // Closing sockets evicts empty sets from sessionsByUser.
+        decorated.afterConnectionClosed(s1, CloseStatus.NORMAL);
+        decorated.afterConnectionClosed(s2, CloseStatus.NORMAL);
+        assertThat(evictor.sessionIdsFor(42L)).isEmpty();
+        assertThat(evictor.usernamesFor(42L)).isEmpty();
+        assertThat(evictor.sessionIdsFor(99L)).isEmpty();
+    }
 }

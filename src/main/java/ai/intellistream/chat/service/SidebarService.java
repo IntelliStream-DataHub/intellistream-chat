@@ -120,10 +120,7 @@ public class SidebarService {
      */
     @Transactional(readOnly = true)
     public List<ChannelBrowseDto> browse(User user) {
-        var joined = new HashSet<Long>();
-        for (var m : memberRepository.findAllByUser(user)) {
-            joined.add(m.getChannel().getId());
-        }
+        var joined = new HashSet<Long>(memberRepository.findChannelIdsForUser(user));
         return largestPublic(joined, BROWSE_LIMIT);
     }
 
@@ -186,9 +183,7 @@ public class SidebarService {
 
     @Transactional(readOnly = true)
     public boolean isAdminForAny(User user) {
-        return memberRepository.findAllByUser(user).stream()
-                .map(ChannelMember::getRole)
-                .anyMatch(r -> r == ADMIN);
+        return memberRepository.existsByUserAndRole(user, ADMIN);
     }
 
     /** Tiny helper used by templates to highlight the active channel. */

@@ -117,13 +117,24 @@ public class MessageService {
      * nobody — being occasionally slower is the right way to be wrong here.
      */
     public Posted postBuffered(Channel channel, User author, String body) {
+        return postBuffered(channel, author, body, null);
+    }
+
+    /**
+     * Variant of {@link #postBuffered(Channel, User, String)} that builds and attaches the
+     * post-commit action (e.g. Markdown render + STOMP broadcast) <b>before</b> enqueuing the row
+     * on the write-behind shard. This eliminates the race where a fast batch commits M1 and M2
+     * while M1 is still rendering Markdown, which could otherwise broadcast M2 before M1.
+     */
+    public Posted postBuffered(Channel channel, User author, String body,
+                               java.util.function.Function<Message, Runnable> onDurableFactory) {
         var lap = metrics.lap();
         validate(body);
         channelService.requireWriteAccessCached(channel, author);
         lap.mark(metrics.accessCheck);
         var trimmed = body.trim();
         if (writeBehind.isEnabled() && trimmed.indexOf('@') < 0) {
-            var batched = postBatched(channel, author, trimmed);
+            var batched = postBatched(channel, author, trimmed, onDurableFactory);
             if (batched != null) {
                 lap.mark(metrics.insert);
                 return batched;
@@ -132,20 +143,23 @@ public class MessageService {
         }
         // Through the proxy, so @Transactional actually applies (a plain this.call would not).
         var posted = self.postPersistent(channel, author, trimmed);
+        if (onDurableFactory != null) {
+            posted.durability().whenDurable(onDurableFactory.apply(posted.message()));
+        }
         lap.mark(metrics.insert);
         return posted;
     }
 
-    /**
-     * Accept the message without touching Hibernate: take an id from the pre-allocated block, hand
-     * the row to the write-behind batcher, index it, and return an entity the caller can broadcast.
-     * Returns {@code null} if the batcher couldn't accept it, so the caller can fall back.
-     */
-    private Posted postBatched(Channel channel, User author, String body) {
+    private Posted postBatched(Channel channel, User author, String body,
+                               java.util.function.Function<Message, Runnable> onDurableFactory) {
         var lap = metrics.lap();
         var id = writeBehind.nextMessageId();
         var createdAt = Instant.now();
+        var entity = Message.preAssigned(id, channel, author, body, createdAt);
         var durability = new Durability();
+        if (onDurableFactory != null) {
+            durability.whenDurable(onDurableFactory.apply(entity));
+        }
         var accepted = writeBehind.enqueue(new MessageWriteBehind.PendingMessage(
                 id, channel.getId(), author.getId(), author.getUsername(), body, createdAt, null,
                 durability));
@@ -153,10 +167,7 @@ public class MessageService {
             return null;
         }
         lap.mark(metrics.enqueue);
-        // Indexing is the batcher's job now, after the row commits — the index must never describe
-        // a message the database doesn't have.
-        return new Posted(Message.preAssigned(id, channel, author, body, createdAt), List.of(),
-                durability);
+        return new Posted(entity, List.of(), durability);
     }
 
     /**
@@ -432,7 +443,26 @@ public class MessageService {
     /** Author-only edit. Updates body and bumps {@code editedAt}. */
     @Transactional
     public Message edit(Long messageId, User actor, String newBody) {
-        var message = messageRepository.findByIdWithAuthor(messageId)
+        return editInternal(messageId, actor, newBody);
+    }
+
+    /**
+     * Author-only edit with an extra in-transaction mutation (used when editing a poll message
+     * so message body and poll options commit or roll back atomically without putting
+     * {@code @Transactional} on the REST controller across STOMP broadcast).
+     */
+    @Transactional
+    public Message editWithHook(Long messageId, User actor, String newBody,
+                                java.util.function.Consumer<Message> inTxHook) {
+        var updated = editInternal(messageId, actor, newBody);
+        if (inTxHook != null) {
+            inTxHook.accept(updated);
+        }
+        return updated;
+    }
+
+    private Message editInternal(Long messageId, User actor, String newBody) {
+        var message = messageRepository.findByIdWithChannelAndAuthor(messageId)
                 .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("Message not found: " + messageId));
         // Membership re-check: defends against the case where the channel's type was
         // flipped PUBLIC → PRIVATE and the original author is no longer a member.
@@ -451,17 +481,22 @@ public class MessageService {
         var channelId = message.getChannel().getId();
         var newBodyTrimmed = message.getBodyMarkdown();
         var authorUsername = message.getAuthor().getUsername();
-        // Re-read the attachment filenames rather than passing an empty list. The index document is
-        // rewritten whole, so an edit that forgot them would silently un-find every file this
-        // message carries — a regression nobody sees until someone searches for an old attachment
-        // and gets nothing.
         var filenames = messageRepository.findIndexFilenames(messageId);
-        // Push the index write to afterCommit. A within-tx index update would leak the
-        // new body to concurrent searchers before the row is committed; a rollback
-        // compensator can fail silently and leaves the index inconsistent with the DB.
         afterCommit(() -> messageIndex.index(messageId, channelId, authorUsername, newBodyTrimmed,
                 filenames));
         return message;
+    }
+
+    /** Thread replies for an already-loaded, already-authorized parent message. */
+    @Transactional(readOnly = true)
+    public List<Message> threadRepliesFor(Message parent) {
+        return messageRepository.findByParentOrderByCreatedAtAsc(parent);
+    }
+
+    /** Count of live pinned messages in a channel (for SSR pin badge without an eager /pins fetch). */
+    @Transactional(readOnly = true)
+    public long pinnedCount(Channel channel) {
+        return messageRepository.countPinnedByChannel(channel);
     }
 
     /**
@@ -524,30 +559,26 @@ public class MessageService {
         // credits below; by the time the post-commit hooks run there would be nothing left to read.
         var doomedAttachments = new ArrayList<ai.intellistream.chat.domain.Attachment>();
 
-        // Replies first — gather attachments + reactions, delete dependents, then the replies.
-        // Soft-deleted replies are included: parent_id cascades on delete, so they are going
-        // regardless, and skipping them would strand their files on disk and their index docs.
+        // Collect all replies + parent ids once, load all attachments in 1 query, and bulk-delete
+        // dependents instead of O(replies) individual SELECT + DELETE statements.
         var replies = messageRepository.findRepliesIncludingDeleted(message);
         for (var reply : replies) {
             indexedIds.add(reply.getId());
-            var replyAttachments = attachmentRepository.findByMessageOrderByCreatedAtAsc(reply);
-            replyAttachments.forEach(a -> fileKeys.add(a.getStorageKey()));
-            doomedAttachments.addAll(replyAttachments);
-            attachmentRepository.deleteAll(replyAttachments);
-            reactionRepository.deleteAll(reactionRepository.findByMessageOrderByCreatedAtAsc(reply));
-            mentionRepository.deleteAllByMessage(reply);
         }
-        messageRepository.deleteAll(replies);
-
-        // Then this message's own attachments + reactions.
-        var ownAttachments = attachmentRepository.findByMessageOrderByCreatedAtAsc(message);
-        ownAttachments.forEach(a -> fileKeys.add(a.getStorageKey()));
-        doomedAttachments.addAll(ownAttachments);
-        attachmentRepository.deleteAll(ownAttachments);
-        reactionRepository.deleteAll(reactionRepository.findByMessageOrderByCreatedAtAsc(message));
-        mentionRepository.deleteAllByMessage(message);
-
         indexedIds.add(messageId);
+
+        var allAttachments = attachmentRepository.findByMessageIdsIncludingReplies(List.of(messageId));
+        for (var a : allAttachments) {
+            fileKeys.add(a.getStorageKey());
+        }
+        doomedAttachments.addAll(allAttachments);
+
+        attachmentRepository.deleteByMessageIdIn(indexedIds);
+        reactionRepository.deleteByMessageIdIn(indexedIds);
+        mentionRepository.deleteByMessageIdIn(indexedIds);
+        if (!replies.isEmpty()) {
+            messageRepository.deleteAllInBatch(replies);
+        }
         messageRepository.delete(message);
 
         // Both side effects deferred to afterCommit. Doing them inside the tx leaves files

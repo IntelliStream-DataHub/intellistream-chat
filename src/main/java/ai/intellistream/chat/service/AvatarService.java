@@ -21,13 +21,18 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.StorageQuotaService;
 import ai.intellistream.chat.repository.UserRepository;
 import jakarta.annotation.PostConstruct;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
 import java.awt.AlphaComposite;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
@@ -54,6 +59,9 @@ public class AvatarService {
     private static final long MAX_BYTES = 5L * 1024 * 1024;
     /** After resize, fit the longer edge into this many pixels. 256px renders crisply at all UI sizes. */
     private static final int MAX_DIMENSION = 256;
+    /** Refuse decoding images larger than 8192px on either edge or 25M total pixels (decompression bomb guard). */
+    private static final int MAX_INPUT_DIMENSION = 8192;
+    private static final long MAX_INPUT_PIXELS = 25_000_000L;
     private static final Set<String> ALLOWED_TYPES = Set.of(
             "image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif");
     /** Formats Java's stock ImageIO can decode + re-encode losslessly. GIF and WebP pass through. */
@@ -61,14 +69,24 @@ public class AvatarService {
 
     private final UserRepository userRepository;
     private final StorageQuotaService quotas;
+    private final TransactionTemplate tx;
     private final Path storageRoot;
 
+    @Autowired
     public AvatarService(UserRepository userRepository,
                          StorageQuotaService quotas,
+                         PlatformTransactionManager transactionManager,
                          @Value("${ichat.avatars.dir:./data/avatars}") String storageDir) {
         this.userRepository = userRepository;
         this.quotas = quotas;
+        this.tx = transactionManager == null ? null : new TransactionTemplate(transactionManager);
         this.storageRoot = Path.of(storageDir).toAbsolutePath().normalize();
+    }
+
+    AvatarService(UserRepository userRepository,
+                  StorageQuotaService quotas,
+                  String storageDir) {
+        this(userRepository, quotas, null, storageDir);
     }
 
     @PostConstruct
@@ -107,54 +125,47 @@ public class AvatarService {
      * previous file — a decrement that can silently not happen, which is precisely the drift the
      * accounting is built to avoid.
      */
-    @Transactional
     public User upload(User user, String declaredContentType, InputStream in) throws IOException {
         var declared = (declaredContentType == null || declaredContentType.isBlank())
                 ? "application/octet-stream" : declaredContentType.toLowerCase();
-        var buffered = new BufferedInputStream(in);
+        var buffered = new BufferedInputStream(in, 64 * 1024);
         var resolvedType = sniffContentType(buffered, declared);
         if (!ALLOWED_TYPES.contains(resolvedType)) {
             throw new IllegalArgumentException("Avatar must be a PNG, JPEG, WEBP, or GIF image");
         }
-        // Probes the avatar directory, not the attachment one — they can be separate volumes, and
-        // the only free space that matters is the one about to be written to.
         quotas.requireHeadroom(storageRoot);
 
+        // Network read, image decode/resize, and disk write run OUTSIDE any database transaction
+        // so slow uploads or CPU-bound image scaling never hold a Hikari connection.
         var rawBytes = readAllCapped(buffered, MAX_BYTES);
         var storedBytes = maybeResize(rawBytes, resolvedType);
 
         var newKey = UUID.randomUUID().toString();
         var target = storageRoot.resolve(newKey);
-        // Through AttachmentBytes rather than Files.write so an avatar gets the same disk-failure
-        // treatment as an attachment: no partial file survives any failure path, and an ENOSPC /
-        // EDQUOT write is re-thrown as StorageUnavailableException, which ApiExceptionHandler
-        // answers 507 with an explanation instead of 500 with a stack trace — a full volume is an
-        // operator problem and 500 sends whoever is on call looking in the wrong place. The local
-        // try/catch this replaces called deleteIfExists and re-threw, so a cleanup that itself
-        // failed replaced the real reason for the failure with a misleading one.
-        //
-        // The unmetered overload is the right one here despite its javadoc's warning, because these
-        // bytes really are charged to nobody — see the quota discussion above. MAX_BYTES is passed
-        // anyway: readAllCapped has already enforced it, and repeating it costs nothing and keeps
-        // the ceiling true at the point the file is actually created.
         AttachmentBytes.streamToFile(new ByteArrayInputStream(storedBytes), target, MAX_BYTES);
 
-        // Pull a managed instance so the change is flushed inside this transaction.
-        var managed = userRepository.findById(user.getId())
-                .orElseThrow(() -> new IllegalStateException("User missing: " + user.getId()));
-
-        // Best-effort cleanup of the previous file, deferred to afterCommit. Doing it inside
-        // the tx leaves the user pointing at a missing file if the JPA flush rolls back —
-        // and a failure to delete the old key never leaves the user with no avatar.
-        var previousKey = managed.getAvatarStorageKey();
-        managed.setAvatar(newKey, resolvedType);
-        if (previousKey != null) {
-            afterCommit(() -> {
-                try { Files.deleteIfExists(storageRoot.resolve(previousKey)); }
-                catch (IOException ignored) { /* orphan; cleanup later */ }
+        try {
+            return runInTx(() -> {
+                var managed = userRepository.findById(user.getId())
+                        .orElseThrow(() -> new IllegalStateException("User missing: " + user.getId()));
+                var previousKey = managed.getAvatarStorageKey();
+                managed.setAvatar(newKey, resolvedType);
+                if (previousKey != null) {
+                    afterCommit(() -> {
+                        try { Files.deleteIfExists(storageRoot.resolve(previousKey)); }
+                        catch (IOException ignored) { /* orphan; cleanup later */ }
+                    });
+                }
+                return managed;
             });
+        } catch (RuntimeException e) {
+            try { Files.deleteIfExists(target); } catch (IOException ignored) { /* orphan; cleanup later */ }
+            throw e;
         }
-        return managed;
+    }
+
+    private <T> T runInTx(java.util.function.Supplier<T> work) {
+        return tx == null ? work.get() : tx.execute(status -> work.get());
     }
 
     /** Read the stream into a byte array, aborting if we exceed {@code cap}. */
@@ -183,9 +194,29 @@ public class AvatarService {
      */
     private static byte[] maybeResize(byte[] original, String contentType) {
         if (!RESIZABLE_TYPES.contains(contentType)) return original;
-        try {
-            BufferedImage src = ImageIO.read(new ByteArrayInputStream(original));
-            if (src == null) return original; // not really an image we can decode — keep the bytes
+        try (ImageInputStream iis = ImageIO.createImageInputStream(new ByteArrayInputStream(original))) {
+            if (iis == null) return original;
+            var readers = ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) return original;
+            ImageReader reader = readers.next();
+            BufferedImage src;
+            try {
+                reader.setInput(iis, true, true);
+                int w = reader.getWidth(0);
+                int h = reader.getHeight(0);
+                if (w <= 0 || h <= 0) return original;
+                if (w > MAX_INPUT_DIMENSION || h > MAX_INPUT_DIMENSION
+                        || (long) w * (long) h > MAX_INPUT_PIXELS) {
+                    throw new IllegalArgumentException(
+                            "Avatar dimensions exceed the maximum allowed size ("
+                                    + MAX_INPUT_DIMENSION + "x" + MAX_INPUT_DIMENSION + ")");
+                }
+                if (w <= MAX_DIMENSION && h <= MAX_DIMENSION) return original;
+                src = reader.read(0);
+            } finally {
+                reader.dispose();
+            }
+            if (src == null) return original;
             int w = src.getWidth(), h = src.getHeight();
             if (w <= MAX_DIMENSION && h <= MAX_DIMENSION) return original;
 
@@ -215,6 +246,8 @@ public class AvatarService {
                 return original; // no encoder available — fall back to the original
             }
             return out.toByteArray();
+        } catch (IllegalArgumentException e) {
+            throw e;
         } catch (Exception e) {
             // Anything goes wrong → store the original, never fail the upload over a resize.
             return original;

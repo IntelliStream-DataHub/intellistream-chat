@@ -59,19 +59,67 @@ final class StompSubscriptionSweeper {
                      String topic, Predicate<String> sessionMatches) {
         int revoked = 0;
         for (var user : userRegistry.getUsers()) {
-            for (var session : user.getSessions()) {
-                if (!sessionMatches.test(session.getId())) {
+            revoked += sweepSessions(user.getSessions(), clientInboundChannel, topic, sessionMatches, null);
+        }
+        return revoked;
+    }
+
+    /**
+     * Targeted O(user's tabs) variant for revoking a specific user's sessions. Visits every
+     * {@code SimpUser} matching {@code usernames} and tracks which {@code targetSessionIds} were
+     * actually seen; if any target session id was not found under those names (e.g. a legacy bind
+     * or handle rename where a session is registered under another principal name), falls back to
+     * scanning {@code userRegistry.getUsers()} for only the remaining session ids.
+     */
+    static int sweepUser(SimpUserRegistry userRegistry, MessageChannel clientInboundChannel,
+                         java.util.Collection<String> usernames, String topic,
+                         java.util.Set<String> targetSessionIds) {
+        if (targetSessionIds == null || targetSessionIds.isEmpty()) {
+            return 0;
+        }
+        var remaining = new java.util.HashSet<>(targetSessionIds);
+        int revoked = 0;
+        if (usernames != null) {
+            for (var username : usernames) {
+                if (username == null || remaining.isEmpty()) continue;
+                var target = userRegistry.getUser(username);
+                if (target != null) {
+                    revoked += sweepSessions(target.getSessions(), clientInboundChannel, topic,
+                            remaining::contains, remaining);
+                }
+            }
+        }
+        if (!remaining.isEmpty()) {
+            for (var user : userRegistry.getUsers()) {
+                revoked += sweepSessions(user.getSessions(), clientInboundChannel, topic,
+                        remaining::contains, remaining);
+                if (remaining.isEmpty()) break;
+            }
+        }
+        return revoked;
+    }
+
+    private static int sweepSessions(java.util.Set<org.springframework.messaging.simp.user.SimpSession> sessions,
+                                     MessageChannel clientInboundChannel,
+                                     String topic, Predicate<String> sessionMatches,
+                                     java.util.Set<String> visitedToRemove) {
+        int revoked = 0;
+        for (var session : sessions) {
+            var sid = session.getId();
+            if (!sessionMatches.test(sid)) {
+                continue;
+            }
+            if (visitedToRemove != null) {
+                visitedToRemove.remove(sid);
+            }
+            for (var subscription : session.getSubscriptions()) {
+                var destination = subscription.getDestination();
+                if (destination == null
+                        || !(destination.equals(topic) || destination.startsWith(topic + "/"))) {
                     continue;
                 }
-                for (var subscription : session.getSubscriptions()) {
-                    var destination = subscription.getDestination();
-                    if (destination == null
-                            || !(destination.equals(topic) || destination.startsWith(topic + "/"))) {
-                        continue;
-                    }
-                    unsubscribe(clientInboundChannel, session.getId(), subscription.getId());
-                    revoked++;
-                }
+                unsubscribe(clientInboundChannel, sid, subscription.getId());
+                revoked++;
             }
         }
         return revoked;

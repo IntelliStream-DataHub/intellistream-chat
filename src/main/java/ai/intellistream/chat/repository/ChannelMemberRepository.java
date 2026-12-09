@@ -102,6 +102,12 @@ public interface ChannelMemberRepository extends JpaRepository<ChannelMember, Lo
             """)
     List<Channel> findChannelsForUser(User user);
 
+    /** Index-only id projection for search ACL, saved-items filtering, and browse directory. */
+    @Query("select m.channel.id from ChannelMember m where m.user = :user")
+    List<Long> findChannelIdsForUser(@Param("user") User user);
+
+    boolean existsByUserAndRole(User user, ChannelRole role);
+
     boolean existsByChannelAndUser(Channel channel, User user);
 
     /** Of the given user ids, which are members of {@code channel} — used to keep private-channel
@@ -109,7 +115,15 @@ public interface ChannelMemberRepository extends JpaRepository<ChannelMember, Lo
     @Query("select m.user.id from ChannelMember m where m.channel = :channel and m.user.id in :userIds")
     List<Long> findMemberUserIds(Channel channel, java.util.Collection<Long> userIds);
 
+    /** Member usernames for a channel — used by ChannelAlertPublisher's 60s cached fan-out. */
+    @Query("select m.user.username from ChannelMember m where m.channel.id = :channelId")
+    List<String> findUsernamesByChannelId(@Param("channelId") Long channelId);
+
     long countByChannel(Channel channel);
+
+    /** Member counts grouped by channel id, for the admin summary table. */
+    @Query("select m.channel.id, count(m) from ChannelMember m group by m.channel.id")
+    List<Object[]> countMembersPerChannel();
 
     /** Insert a MEMBER row if absent, ignore if the (channel,user) row already exists (N1). */
     @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true)

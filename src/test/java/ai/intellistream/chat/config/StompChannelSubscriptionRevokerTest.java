@@ -231,4 +231,67 @@ class StompChannelSubscriptionRevokerTest {
                 .extracting(f -> SimpMessageHeaderAccessor.getSubscriptionId(f.getHeaders()))
                 .containsExactly("mine");
     }
+
+    @Test
+    void usesDirectUserRegistryLookupWithoutScanningAllUsersWhenUsernameIsBound() {
+        var socket = mock(WebSocketSession.class);
+        when(socket.getId()).thenReturn("s1");
+        try {
+            sessions.decorate(mock(WebSocketHandler.class)).afterConnectionEstablished(socket);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+        sessions.bind("s1", ALICE, "alice");
+
+        var simpSession = session("s1", subscription("sub-1", "/topic/channels/42"));
+        var simpUser = mock(SimpUser.class);
+        when(simpUser.getSessions()).thenReturn(Set.of(simpSession));
+        when(registry.getUser("alice")).thenReturn(simpUser);
+
+        revoker.revoke(42L, ALICE);
+
+        assertThat(sentFrames())
+                .extracting(f -> SimpMessageHeaderAccessor.getSubscriptionId(f.getHeaders()))
+                .containsExactly("sub-1");
+        // O(1) path: never walked the whole workspace registry.
+        verify(registry, never()).getUsers();
+    }
+
+    @Test
+    void revokesSessionsAcrossRenamedHandlesAndUnmatchedPrincipalFallback() {
+        // s1 connected before handle rename ("alice"), s2 connected after ("alice2"),
+        // s3 was bound with legacy 2-arg bind (no username recorded) and lives under another SimpUser.
+        for (var sid : List.of("s1", "s2", "s3")) {
+            var socket = mock(WebSocketSession.class);
+            when(socket.getId()).thenReturn(sid);
+            try {
+                sessions.decorate(mock(WebSocketHandler.class)).afterConnectionEstablished(socket);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        }
+        sessions.bind("s1", ALICE, "alice");
+        sessions.bind("s2", ALICE, "alice2");
+        sessions.bind("s3", ALICE);
+
+        var oldSess = session("s1", subscription("sub-old", "/topic/channels/42"));
+        var newSess = session("s2", subscription("sub-new", "/topic/channels/42"));
+        var legacySess = session("s3", subscription("sub-legacy", "/topic/channels/42"));
+        var oldUser = mock(SimpUser.class);
+        when(oldUser.getSessions()).thenReturn(Set.of(oldSess));
+        var newUser = mock(SimpUser.class);
+        when(newUser.getSessions()).thenReturn(Set.of(newSess));
+        var legacyUser = mock(SimpUser.class);
+        when(legacyUser.getSessions()).thenReturn(Set.of(legacySess));
+
+        when(registry.getUser("alice")).thenReturn(oldUser);
+        when(registry.getUser("alice2")).thenReturn(newUser);
+        when(registry.getUsers()).thenReturn(Set.of(oldUser, newUser, legacyUser));
+
+        revoker.revoke(42L, ALICE);
+
+        assertThat(sentFrames())
+                .extracting(f -> SimpMessageHeaderAccessor.getSubscriptionId(f.getHeaders()))
+                .containsExactlyInAnyOrder("sub-old", "sub-new", "sub-legacy");
+    }
 }

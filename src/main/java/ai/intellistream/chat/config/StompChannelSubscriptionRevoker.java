@@ -88,7 +88,8 @@ public class StompChannelSubscriptionRevoker implements ChannelSubscriptionRevok
         if (sessionIds.isEmpty()) {
             return;
         }
-        int revoked = sweep(channelId, sessionIds::contains);
+        int revoked = StompSubscriptionSweeper.sweepUser(userRegistry, clientInboundChannel,
+                sessions.usernamesFor(userId), "/topic/channels/" + channelId, sessionIds);
         if (revoked > 0) {
             log.debug("Revoked {} live subscription(s) on channel {} for user {}",
                     revoked, channelId, userId);

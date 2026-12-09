@@ -58,28 +58,32 @@ class SearchHitAssembler {
     List<SearchHitDto> assemble(User viewer, List<SearchService.SearchHit> hits, String rawQuery) {
         if (hits.isEmpty()) return List.of();
         // Modifiers stripped: the highlighter marks what the user searched for, not how they
-        // scoped it.
+        // scoped it. Parse the Lucene query ONCE for all hits & filenames on the page.
         var query = SearchService.highlightableBody(rawQuery);
+        var highlighter = messageIndex.startHighlight(query);
         var labels = searchService.conversationLabels(viewer, conversationsIn(hits));
         var filenames = searchService.attachmentFilenames(hits);
+        var bodies = new java.util.ArrayList<String>(hits.size());
+        for (var hit : hits) {
+            bodies.add(switch (hit) {
+                case SearchService.SearchHit.ChannelHit c -> c.message().getBodyMarkdown();
+                case SearchService.SearchHit.ConversationHit c -> c.message().getBodyMarkdown();
+            });
+        }
+        var knownMentions = markdown.resolveMentionUsernames(bodies);
         return hits.stream()
                 .map(hit -> switch (hit) {
                     case SearchService.SearchHit.ChannelHit c ->
                             SearchHitDto.ofChannel(c.message(), c.joined(),
-                                    render(c.message().getBodyMarkdown()),
-                                    snippet(query, c.message().getBodyMarkdown()),
-                                    matchedFilenames(query, filenames.of(hit)));
-                    // renderInConversation, not render: a hit's body is rendered here exactly as it
-                    // is in the room it came from, and a broadcast mention pill has to name the
-                    // room it is in. A search result claiming "notifies every member of this
-                    // channel" about a group DM would be the same small lie, one page further away
-                    // from where it could be checked.
+                                    markdown.render(c.message().getBodyMarkdown(), knownMentions),
+                                    highlighter.highlightBody(c.message().getBodyMarkdown(), SNIPPET_LENGTH),
+                                    matchedFilenames(highlighter, query, filenames.of(hit)));
                     case SearchService.SearchHit.ConversationHit c ->
                             SearchHitDto.ofConversation(c.message(),
                                     labels.get(c.message().getConversation().getId()),
-                                    markdown.renderInConversation(c.message().getBodyMarkdown()),
-                                    snippet(query, c.message().getBodyMarkdown()),
-                                    matchedFilenames(query, filenames.of(hit)));
+                                    markdown.renderInConversation(c.message().getBodyMarkdown(), knownMentions),
+                                    highlighter.highlightBody(c.message().getBodyMarkdown(), SNIPPET_LENGTH),
+                                    matchedFilenames(highlighter, query, filenames.of(hit)));
                 })
                 .toList();
     }
@@ -116,11 +120,12 @@ class SearchHitAssembler {
      * <p>Names that did not match are dropped. A message can carry a dozen files and listing all of
      * them under every hit would bury the one that is the reason the row is there.
      */
-    private List<String> matchedFilenames(String query, List<String> filenames) {
+    private List<String> matchedFilenames(MessageIndexService.HighlightSession highlighter,
+                                          String query, List<String> filenames) {
         if (filenames.isEmpty() || query.isBlank()) return List.of();
         var matched = new java.util.ArrayList<String>(filenames.size());
         for (var filename : filenames) {
-            var highlighted = messageIndex.highlightFilename(query, filename);
+            var highlighted = highlighter.highlightFilename(filename);
             if (highlighted != null) matched.add(highlighted);
         }
         return List.copyOf(matched);
