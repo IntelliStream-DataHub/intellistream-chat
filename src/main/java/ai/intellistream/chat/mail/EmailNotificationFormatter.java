@@ -25,7 +25,8 @@ import java.util.List;
 import java.util.regex.Pattern;
 
 /**
- * Renders the subject, plain-text body, and HTML body for unread channel notification emails.
+ * Renders the subject, plain-text body, and HTML body for unread channel and self-DM notification
+ * emails.
  *
  * <p>All header-bound text (subject, workspace title, channel name) strips CR/LF and control
  * characters to prevent SMTP header injection, and all user-supplied content in the HTML part is
@@ -68,16 +69,44 @@ public final class EmailNotificationFormatter {
         var channelUrl = buildChannelUrl(baseUrl, channelId);
         var zone = recipientZone != null ? recipientZone : ZoneId.of("UTC");
 
-        var text = buildPlainText(safeApp, safeChannel, unreadCount, unit, snippets, zone, channelUrl);
-        var html = buildHtml(safeApp, safeChannel, unreadCount, unit, snippets, zone, channelUrl);
+        var text = buildPlainText(safeApp, "#" + safeChannel, unreadCount, unit, snippets, zone, channelUrl, true);
+        var html = buildHtml(safeApp, "#" + safeChannel, unreadCount, unit, snippets, zone, channelUrl, true);
         return new FormattedEmail(subject, text, html);
     }
 
-    private static String buildPlainText(String app, String channel, long unreadCount, String unit,
-                                         List<Snippet> snippets, ZoneId zone, String channelUrl) {
+    /**
+     * Format an unread-email digest for a self-direct conversation ("You") — e.g. an AI agent
+     * notifying the API-key owner via MCP or a fired {@code /remind me} while they are away.
+     */
+    public static FormattedEmail formatSelfDirectMessage(String subjectTemplate,
+                                                         String appTitle,
+                                                         Long conversationId,
+                                                         long unreadCount,
+                                                         List<Snippet> snippets,
+                                                         ZoneId recipientZone,
+                                                         String baseUrl) {
+        var sanitizedApp = sanitizeHeader(appTitle);
+        var safeApp = sanitizedApp.isEmpty() ? "IntelliStream Chat" : sanitizedApp;
+        var label = "Direct message (You)";
+        var unit = unreadCount == 1 ? "message" : "messages";
+        var sanitizedTemplate = sanitizeHeader(subjectTemplate);
+        var template = sanitizedTemplate.isEmpty() ? MailProperties.DEFAULT_SUBJECT : sanitizedTemplate;
+        var subject = sanitizeHeader(replacePlaceholders(template, safeApp, label, unreadCount, unit))
+                .replace("#" + label, label);
+
+        var conversationUrl = buildRoomUrl(baseUrl, "/conversations/", conversationId);
+        var zone = recipientZone != null ? recipientZone : ZoneId.of("UTC");
+
+        var text = buildPlainText(safeApp, label, unreadCount, unit, snippets, zone, conversationUrl, false);
+        var html = buildHtml(safeApp, label, unreadCount, unit, snippets, zone, conversationUrl, false);
+        return new FormattedEmail(subject, text, html);
+    }
+
+    private static String buildPlainText(String app, String roomLabel, long unreadCount, String unit,
+                                         List<Snippet> snippets, ZoneId zone, String roomUrl, boolean isChannel) {
         var sb = new StringBuilder();
         sb.append("You have ").append(unreadCount).append(" unread ").append(unit)
-                .append(" in #").append(channel).append(" on ").append(app).append(".\n\n");
+                .append(" in ").append(roomLabel).append(" on ").append(app).append(".\n\n");
         if (snippets != null && !snippets.isEmpty()) {
             for (var s : snippets) {
                 var who = authorLabel(s);
@@ -91,22 +120,24 @@ public final class EmailNotificationFormatter {
             }
             sb.append('\n');
         }
-        if (channelUrl != null) {
-            sb.append("Open #").append(channel).append(": ").append(channelUrl).append("\n\n");
+        if (roomUrl != null) {
+            sb.append("Open ").append(roomLabel).append(": ").append(roomUrl).append("\n\n");
         }
-        sb.append("You can adjust the delay or disable email notifications in Channel settings (or your Profile).\n");
+        sb.append(isChannel
+                ? "You can adjust the delay or disable email notifications in Channel settings (or your Profile).\n"
+                : "You can adjust the delay or disable email notifications in your Profile.\n");
         return sb.toString();
     }
 
-    private static String buildHtml(String app, String channel, long unreadCount, String unit,
-                                    List<Snippet> snippets, ZoneId zone, String channelUrl) {
+    private static String buildHtml(String app, String roomLabel, long unreadCount, String unit,
+                                    List<Snippet> snippets, ZoneId zone, String roomUrl, boolean isChannel) {
         var eApp = HtmlUtils.htmlEscape(app);
-        var eChannel = HtmlUtils.htmlEscape(channel);
+        var eRoom = HtmlUtils.htmlEscape(roomLabel);
         var sb = new StringBuilder();
         sb.append("<!DOCTYPE html><html><body style=\"font-family:system-ui,-apple-system,sans-serif;color:#1f2937;line-height:1.5;max-width:600px;margin:0 auto;padding:16px;\">");
         sb.append("<h2 style=\"margin:0 0 12px;font-size:18px;\">")
                 .append(unreadCount).append(" unread ").append(HtmlUtils.htmlEscape(unit))
-                .append(" in #").append(eChannel).append("</h2>");
+                .append(" in ").append(eRoom).append("</h2>");
         if (snippets != null && !snippets.isEmpty()) {
             sb.append("<ul style=\"list-style:none;padding:0;margin:0 0 16px;border-top:1px solid #e5e7eb;\">");
             for (var s : snippets) {
@@ -130,14 +161,16 @@ public final class EmailNotificationFormatter {
                         .append(unreadCount - snippets.size()).append(" more.</p>");
             }
         }
-        if (channelUrl != null) {
-            var eUrl = HtmlUtils.htmlEscape(channelUrl);
+        if (roomUrl != null) {
+            var eUrl = HtmlUtils.htmlEscape(roomUrl);
             sb.append("<p style=\"margin:0 0 20px;\"><a href=\"").append(eUrl)
-                    .append("\" style=\"display:inline-block;padding:10px 16px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;\">Open #")
-                    .append(eChannel).append("</a></p>");
+                    .append("\" style=\"display:inline-block;padding:10px 16px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;\">Open ")
+                    .append(eRoom).append("</a></p>");
         }
         sb.append("<p style=\"font-size:12px;color:#6b7280;margin:0;\">Sent by ").append(eApp)
-                .append(". You can adjust the notification delay or disable email notifications in Channel settings or Profile.</p>");
+                .append(isChannel
+                        ? ". You can adjust the notification delay or disable email notifications in Channel settings or Profile.</p>"
+                        : ". You can adjust the notification delay or disable email notifications in your Profile.</p>");
         sb.append("</body></html>");
         return sb.toString();
     }
@@ -186,7 +219,11 @@ public final class EmailNotificationFormatter {
     }
 
     static String buildChannelUrl(String baseUrl, Long channelId) {
-        if (baseUrl == null || baseUrl.isBlank() || channelId == null) return null;
+        return buildRoomUrl(baseUrl, "/channels/", channelId);
+    }
+
+    static String buildRoomUrl(String baseUrl, String pathPrefix, Long roomId) {
+        if (baseUrl == null || baseUrl.isBlank() || roomId == null) return null;
         var trimmed = baseUrl.trim().replaceAll("/+$", "");
         if (HEADER_UNSAFE.matcher(trimmed).find() || WHITESPACE.matcher(trimmed).find()) {
             return null;
@@ -200,7 +237,7 @@ public final class EmailNotificationFormatter {
             if (uri.getHost() == null || uri.getHost().isBlank()) {
                 return null;
             }
-            return trimmed + "/channels/" + channelId;
+            return trimmed + pathPrefix + roomId;
         } catch (IllegalArgumentException ex) {
             return null;
         }

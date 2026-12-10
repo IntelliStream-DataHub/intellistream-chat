@@ -160,6 +160,7 @@ public class SuspensionEnforcementFilter extends OncePerRequestFilter {
      */
     private static boolean isProgrammatic(String path) {
         return path.equals("/api") || path.startsWith("/api/")
+                || path.equals("/mcp") || path.startsWith("/mcp/")
                 || path.equals("/ws") || path.startsWith("/ws/");
     }
 

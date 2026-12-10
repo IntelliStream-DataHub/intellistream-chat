@@ -37,7 +37,8 @@ import org.springframework.web.bind.annotation.ModelAttribute;
         FilesController.class,
         SavedController.class,
         SearchPageController.class,
-        SecretSharePageController.class
+        SecretSharePageController.class,
+        ApiDocsController.class
 })
 public class BrandingModelAdvice {
 

@@ -68,6 +68,12 @@ public class ConversationMember {
     @Column(name = "notify_level", nullable = false, length = 16)
     private NotificationLevel notifyLevel = NotificationLevel.DEFAULT;
 
+    @Column(name = "last_email_notified_at")
+    private Instant lastEmailNotifiedAt;
+
+    @Column(name = "last_email_message_at")
+    private Instant lastEmailMessageAt;
+
     public ConversationMember(Conversation conversation, User user) {
         this.conversation = conversation;
         this.user = user;

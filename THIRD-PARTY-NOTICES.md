@@ -34,6 +34,17 @@ These files are checked into `src/main/resources/static/` and served to browsers
 - Why: draws ```` ```mermaid ```` fences in message bodies as diagrams. Loaded on demand by
   `chat-kit.js` only on a page that has one, and always with `securityLevel: 'strict'`.
 
+### Redoc
+- File: `static/js/vendor/redoc.standalone.js`
+- Project: https://github.com/Redocly/redoc (v2.5.4, `bundles/redoc.standalone.js` from the npm tarball, with one synthetic IPv4 sample string inside `openapi-sampler` changed from an RFC 1918 address to RFC 5737 `192.0.2.1` so private-IP leak checks stay strict)
+- License: **MIT** — https://github.com/Redocly/redoc/blob/main/LICENSE
+- Copyright © 2015-present Rebilly, Inc.; Copyright © 2021-present Redocly Inc.
+- Why: renders the interactive OpenAPI 3.1 API & MCP documentation page at `/api-docs` locally
+  without external script/font CDNs, keeping the app's strict CSP (`script-src 'self'`) intact.
+  The bundle includes Redoc's sidebar attribution `<img>` pointing at `cdn.redoc.ly`, which
+  the app's `img-src 'self' data: blob:` CSP blocks cleanly (Redoc's `onError` handler collapses
+  the image while preserving the "API docs by Redocly" text link).
+
 ### HTML setters polyfill
 - File: `static/js/vendor/html-setters-polyfill.min.js`
 - Project: https://github.com/GoogleChromeLabs/html-setters-polyfill (v0.1.1, `index.min.js`, unmodified)

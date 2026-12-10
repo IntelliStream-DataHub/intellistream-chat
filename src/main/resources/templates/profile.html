@@ -156,7 +156,7 @@
                 <label class="notification-sound-toggle">
                     <input type="checkbox" id="email-notify-default-enabled"
                            th:checked="${emailNotifyDefault.effectiveEnabled}"/>
-                    <span>Email me when messages in a channel go unread</span>
+                    <span>Email me when messages in a channel or direct messages to yourself go unread</span>
                 </label>
                 <div class="email-notify-grid">
                     <label for="email-notify-default-delay">
@@ -181,9 +181,10 @@
                     saved for when an administrator enables it.
                 </p>
                 <p class="profile-help">
-                    Applies to every channel unless overridden in that channel’s settings (1 minute to
-                    24 hours / 1440 minutes; leave blank for the server default). Muted channels never
-                    email; <em>Mentions only</em> channels email only for unread mentions.
+                    Applies to every channel (unless overridden in that channel’s settings) and to unread
+                    self-DM notifications from agents or reminders (1 minute to 24 hours / 1440 minutes;
+                    leave blank for the server default). Muted rooms never email; <em>Mentions only</em>
+                    channels email only for unread mentions.
                 </p>
             </form>
 
@@ -302,6 +303,83 @@
                 </p>
                 <p id="time-format-feedback" class="profile-help" hidden></p>
             </form>
+        </section>
+
+        <section class="profile-section" id="api-keys-section" th:if="${apiKeys != null}">
+            <h2>API keys &amp; MCP</h2>
+            <p class="profile-help">
+                Connect AI agents, scripts, or CI jobs to the REST API (<code>/api/**</code>) and
+                Model Context Protocol server (<code>/mcp</code>) using
+                <code>Authorization: Bearer &lt;key&gt;</code>. Keys act as your account for messaging
+                and search, never carry workspace-admin powers, and cannot manage other keys.<span th:if="${apiDocsEnabled}">
+                Browse the interactive <a th:href="@{/api-docs}">API &amp; MCP reference</a>
+                (<a th:href="@{/openapi.yaml}">openapi.yaml</a>).</span>
+            </p>
+            <p class="profile-help" th:if="${!apiKeysEnabled}">
+                Personal API keys are currently disabled on this server.
+            </p>
+            <form id="api-key-create-form" class="api-key-form"
+                  th:if="${apiKeysEnabled}"
+                  th:attr="data-mcp-enabled=${mcpEnabled}">
+                <label class="api-key-field" for="api-key-name">
+                    <span>Name</span>
+                    <input type="text" id="api-key-name" name="name" required maxlength="100"
+                           autocomplete="off" placeholder="e.g. Claude Code agent or CI notifier"/>
+                </label>
+                <label class="api-key-field api-key-expiry" for="api-key-expiry-days">
+                    <span>Expires after</span>
+                    <select id="api-key-expiry-days" name="expiryDays">
+                        <option value="1">1 day</option>
+                        <option value="7" selected>7 days</option>
+                        <option value="30">30 days</option>
+                    </select>
+                </label>
+                <button type="submit" id="api-key-create-btn">Create key</button>
+            </form>
+            <p id="api-key-feedback" class="profile-help" hidden></p>
+
+            <div id="api-key-created-box" class="api-key-created" hidden>
+                <p class="api-key-created-warn">
+                    Copy your new API key now — for security it will not be shown again.
+                </p>
+                <div class="api-key-token-row">
+                    <code id="api-key-created-token" class="api-key-token"></code>
+                    <button type="button" id="api-key-copy-token">Copy key</button>
+                </div>
+                <div id="api-key-mcp-block" class="api-key-mcp-block" hidden>
+                    <p class="profile-help">MCP Streamable HTTP client config:</p>
+                    <pre id="api-key-mcp-snippet" class="api-key-snippet"></pre>
+                    <button type="button" id="api-key-copy-mcp">Copy MCP config</button>
+                </div>
+            </div>
+
+            <div class="api-key-list-wrap">
+                <p id="api-key-empty" class="profile-help" th:hidden="${!#lists.isEmpty(apiKeys)}">
+                    You have not created any API keys yet.
+                </p>
+                <ul id="api-key-list" class="api-key-list" th:hidden="${#lists.isEmpty(apiKeys)}">
+                    <li th:each="k : ${apiKeys}" class="api-key-row" th:attr="data-key-id=${k.id}">
+                        <div class="api-key-row-main">
+                            <span class="api-key-row-name" th:text="${k.name}">Agent</span>
+                            <code class="api-key-row-prefix" th:text="${k.keyPrefix + '…'}">ichat_…</code>
+                            <span class="api-key-status"
+                                  th:classappend="${'is-' + #strings.toLowerCase(k.status)}"
+                                  th:text="${k.status}">ACTIVE</span>
+                        </div>
+                        <div class="api-key-row-meta">
+                            <span>Created <time data-time-format="datetime" th:datetime="${k.createdAt}" th:text="${fmt.dateTime(k.createdAt)}">now</time></span>
+                            <span>Expires <time data-time-format="datetime" th:datetime="${k.expiresAt}" th:text="${fmt.dateTime(k.expiresAt)}">later</time></span>
+                            <span th:if="${k.lastUsedAt != null}">
+                                Last used <time data-time-format="datetime" th:datetime="${k.lastUsedAt}" th:text="${fmt.dateTime(k.lastUsedAt)}">recently</time>
+                            </span>
+                            <span th:if="${k.lastUsedAt == null}">Never used</span>
+                        </div>
+                        <button type="button" class="api-key-revoke-btn"
+                                th:if="${k.status == 'ACTIVE'}"
+                                th:attr="data-key-id=${k.id}">Revoke</button>
+                    </li>
+                </ul>
+            </div>
         </section>
 
         <section class="profile-section">

@@ -195,7 +195,9 @@ public class NotificationPreferenceService {
         managed.configureEmailNotifyDefault(enabled, delayMinutes, repeatMinutes);
         if (wasDisabled && enabled) {
             // Re-enabling globally must not retroactively email stale backlog from while disabled.
-            memberRepository.seedEmailWatermarkForUser(managed.getId(), java.time.Instant.now());
+            var now = java.time.Instant.now();
+            memberRepository.seedEmailWatermarkForUser(managed.getId(), now);
+            conversationMemberRepository.seedEmailWatermarkForUser(managed.getId(), now);
         }
         return accountEmailDefault(managed);
     }

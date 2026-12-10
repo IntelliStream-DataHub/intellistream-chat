@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+    <meta name="theme-color" content="#105984"/>
+    <title th:text="'API Reference · ' + ${appTitle}">API Reference · IntelliStream Chat</title>
+    <link rel="icon" th:href="${appFaviconUrl}"/>
+    <link rel="preload" href="/fonts/figtree-latin.woff2?v=1" as="font" type="font/woff2" crossorigin/>
+    <style>
+        @font-face {
+            font-family: 'Figtree';
+            src: url('/fonts/figtree-latin.woff2?v=1') format('woff2');
+            font-weight: 300 900;
+            font-style: normal;
+            font-display: swap;
+        }
+        :root {
+            --api-border: #dbe4e9;
+            --api-text: #12242e;
+            --api-muted: #5a7180;
+            --api-brand: #105984;
+            --api-header-h: 54px;
+        }
+        html, body {
+            margin: 0;
+            padding: 0;
+            background: #ffffff;
+            color: var(--api-text);
+            font-family: 'Figtree', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }
+        .api-docs-topbar {
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            height: var(--api-header-h);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 20px;
+            background: rgba(255, 255, 255, 0.95);
+            backdrop-filter: saturate(180%) blur(8px);
+            border-bottom: 1px solid var(--api-border);
+            box-sizing: border-box;
+        }
+        .api-docs-brand {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            text-decoration: none;
+            color: var(--api-text);
+            font-weight: 600;
+            font-size: 15px;
+        }
+        .api-docs-brand img,
+        .api-docs-brand svg {
+            width: 24px;
+            height: 24px;
+            object-fit: contain;
+        }
+        /* Match app.css's "Thread in orbit" mark styling (fragments/logo.html) without pulling
+           the full chat stylesheet onto the Redoc page. */
+        .to-logo-ring   { stroke: currentColor; opacity: 0.3; }
+        .to-logo-thread { stroke: var(--api-brand); }
+        .to-logo-core   { fill: var(--api-brand); }
+        .to-logo-bead   { fill: #f59e0b; }
+        .api-docs-nav {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            font-size: 14px;
+        }
+        .api-docs-nav a {
+            color: var(--api-muted);
+            text-decoration: none;
+            font-weight: 500;
+        }
+        .api-docs-nav a:hover {
+            color: var(--api-brand);
+        }
+        .api-docs-nav a.api-docs-download {
+            padding: 5px 11px;
+            border: 1px solid var(--api-border);
+            border-radius: 6px;
+            color: var(--api-brand);
+            background: #f5f9fb;
+        }
+        .api-docs-nav a.api-docs-download:hover {
+            background: #e8f2f7;
+        }
+        .api-docs-loading {
+            padding: 48px 24px;
+            text-align: center;
+            color: var(--api-muted);
+            font-size: 14px;
+        }
+    </style>
+</head>
+<body>
+<header class="api-docs-topbar">
+    <a th:href="@{/}" class="api-docs-brand">
+        <th:block th:replace="~{fragments/logo :: mark('api-docs-logo')}"/>
+        <span th:text="${appTitle} + ' — API &amp; MCP Reference'">IntelliStream Chat — API &amp; MCP Reference</span>
+    </a>
+    <nav class="api-docs-nav" aria-label="API documentation">
+        <a th:href="@{/channels}">Open chat</a>
+        <a th:href="@{/profile}">API keys</a>
+        <a th:href="@{/openapi.yaml}" class="api-docs-download" download="intellistream-chat-openapi.yaml">openapi.yaml</a>
+    </nav>
+</header>
+
+<main id="redoc-container" data-spec-url="/openapi.yaml" th:attr="data-spec-url=@{/openapi.yaml}">
+    <p class="api-docs-loading">Loading OpenAPI documentation…</p>
+</main>
+
+<script src="/js/vendor/redoc.standalone.js?v=2.5.4" defer></script>
+<th:block th:replace="~{fragments/assets :: js('api-docs')}"/>
+</body>
+</html>

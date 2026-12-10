@@ -25,10 +25,13 @@ import ai.intellistream.chat.mail.MailDelivery;
 import ai.intellistream.chat.mail.MailProperties;
 import ai.intellistream.chat.mail.UnreadEmailNotificationService;
 import ai.intellistream.chat.repository.ChannelMemberRepository;
+import ai.intellistream.chat.repository.ConversationMemberRepository;
+import ai.intellistream.chat.repository.ConversationMessageRepository;
 import ai.intellistream.chat.repository.MessageRepository;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.service.AppSettingsService;
 import ai.intellistream.chat.service.ChannelService;
+import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.MessageService;
 import ai.intellistream.chat.service.NotificationPreferenceService;
 import ai.intellistream.chat.service.ReadStateService;
@@ -60,11 +63,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * End-to-end Postgres integration tests for V18 unread-channel email notifications:
+ * End-to-end Postgres integration tests for V18/V20 unread channel and self-DM email notifications:
  * Flyway + Hibernate validation, three-tier preference inheritance, native Postgres candidate
  * discovery, repeat cooldown & read-reset, {@code notify_level} filtering, lookback cutoff,
- * rejoin watermark, exclusions (archived / suspended / blank email / disabled), TOCTOU snippet
- * suppression, and {@link UnreadEmailNotificationService#sendDueNotifications} JDBC mapping.
+ * rejoin watermark, exclusions (archived / suspended / blank email / disabled / peer & group DMs),
+ * TOCTOU snippet suppression, and {@link UnreadEmailNotificationService#sendDueNotifications} JDBC mapping.
  */
 @Testcontainers
 @SpringBootTest(
@@ -94,7 +97,10 @@ class UnreadEmailNotificationIT {
     @Autowired UserRepository users;
     @Autowired ChannelMemberRepository members;
     @Autowired MessageRepository messages;
+    @Autowired ConversationMemberRepository conversationMembers;
+    @Autowired ConversationMessageRepository conversationMessages;
     @Autowired ChannelService channels;
+    @Autowired ConversationService conversations;
     @Autowired MessageService messageService;
     @Autowired NotificationPreferenceService notify;
     @Autowired ReadStateService readState;
@@ -398,5 +404,142 @@ class UnreadEmailNotificationIT {
                 users.findById(bob.getId()).orElseThrow()).orElseThrow();
         assertThat(reread.getLastEmailNotifiedAt()).isEqualTo(stampedNotifiedAt);
         assertThat(reread.getLastEmailMessageAt()).isEqualTo(stampedMessageAt);
+    }
+
+    @Test
+    void selfDmUnreadEmailSweepDeliversExcludesPeerDmsAndHonoursRepeatReadMuteAndReEnableWatermark() throws Exception {
+        var alice = newUser("alice-selfdm");
+        var bob = newUser("bob-selfdm");
+        var carol = newUser("carol-selfdm");
+
+        var selfConv = conversations.directBetween(alice, alice);
+        var peerDm = conversations.directBetween(alice, bob);
+        var groupDm = conversations.createGroup("Team DM", alice, List.of(bob, carol));
+
+        var now = Instant.now();
+        var selfMsg = conversations.post(selfConv, alice, "Nightly ETL pipeline completed with 0 errors.");
+        var peerMsg = conversations.post(peerDm, bob, "Regular 1:1 DM should not trigger self-DM sweep.");
+        var groupMsg = conversations.post(groupDm, carol, "Group DM should not trigger self-DM sweep.");
+        em.flush();
+        for (var id : List.of(selfMsg.getId(), peerMsg.getId(), groupMsg.getId())) {
+            em.createNativeQuery("update conversation_messages set created_at = :ts where id = :id")
+                    .setParameter("ts", Timestamp.from(now.minus(Duration.ofMinutes(20))))
+                    .setParameter("id", id)
+                    .executeUpdate();
+        }
+        em.clear();
+
+        var props = new MailProperties();
+        props.setEnabled(true);
+        props.setHost("smtp.example.com");
+        props.setFrom("no-reply@example.com");
+        props.setBaseUrl("https://chat.example.com");
+
+        var delivered = new ArrayList<String>();
+        var delivery = mock(MailDelivery.class);
+        when(delivery.isAvailable()).thenReturn(true);
+        doAnswer(inv -> {
+            delivered.add(inv.getArgument(2) + " | " + inv.getArgument(3) + " | " + inv.getArgument(4));
+            return null;
+        }).when(delivery).send(anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+
+        var bf = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        bf.addBean("convMembers", conversationMembers);
+        bf.addBean("convMessages", conversationMessages);
+        var service = new UnreadEmailNotificationService(
+                members, messages,
+                bf.getBeanProvider(ConversationMemberRepository.class),
+                bf.getBeanProvider(ConversationMessageRepository.class),
+                appSettings, props, delivery, txManager, "UTC");
+
+        // Only Alice's self-DM qualifies (peer 1:1 DM and group DM are excluded).
+        assertThat(service.sendDueNotifications(now)).isEqualTo(1);
+        assertThat(delivered).singleElement().asString()
+                .contains(alice.getEmail())
+                .contains("Direct message (You)")
+                .contains("Nightly ETL pipeline completed")
+                .contains("https://chat.example.com/conversations/" + selfConv.getId());
+
+        // Immediate second sweep sends nothing (watermark stamped).
+        assertThat(service.sendDueNotifications(now.plusSeconds(30))).isZero();
+
+        // A newer message during the 2-hour repeat cooldown is held back until the cooldown elapses.
+        var secondMsg = conversations.post(selfConv, alice, "Follow-up deploy alert.");
+        em.flush();
+        em.createNativeQuery("update conversation_messages set created_at = :ts where id = :id")
+                .setParameter("ts", Timestamp.from(now.plus(Duration.ofMinutes(30))))
+                .setParameter("id", secondMsg.getId())
+                .executeUpdate();
+        em.clear();
+        assertThat(service.sendDueNotifications(now.plus(Duration.ofMinutes(60)))).isZero();
+        assertThat(service.sendDueNotifications(now.plus(Duration.ofMinutes(125)))).isEqualTo(1);
+
+        // Marking the self-DM read clears unread AND resets the 2-hour repeat cooldown so a fresh
+        // unread message arriving after markRead is emailed after the 15-minute wait (not held 2h).
+        var readMsg = conversations.post(selfConv, alice, "Already read note.");
+        em.flush();
+        em.createNativeQuery("update conversation_messages set created_at = :ts where id = :id")
+                .setParameter("ts", Timestamp.from(now.plus(Duration.ofMinutes(130))))
+                .setParameter("id", readMsg.getId())
+                .executeUpdate();
+        em.createNativeQuery("update conversation_members set last_read_at = :ts where conversation_id = :cid and user_id = :uid")
+                .setParameter("ts", Timestamp.from(now.plus(Duration.ofMinutes(131))))
+                .setParameter("cid", selfConv.getId())
+                .setParameter("uid", alice.getId())
+                .executeUpdate();
+        em.clear();
+        assertThat(service.sendDueNotifications(now.plus(Duration.ofMinutes(150)))).isZero();
+
+        var afterReadMsg = conversations.post(selfConv, alice, "New agent alert right after read.");
+        em.flush();
+        em.createNativeQuery("update conversation_messages set created_at = :ts where id = :id")
+                .setParameter("ts", Timestamp.from(now.plus(Duration.ofMinutes(132))))
+                .setParameter("id", afterReadMsg.getId())
+                .executeUpdate();
+        em.clear();
+        // Only 25 min after the prior email (at +125m), well inside the 2h repeat window, yet
+        // delivered immediately because last_read_at (+131m) >= last_email_notified_at (+125m).
+        assertThat(service.sendDueNotifications(now.plus(Duration.ofMinutes(150)))).isEqualTo(1);
+
+        // Per-conversation mute (NONE) suppresses self-DM emails even when account DM default is ALL.
+        notify.setLevelFor(selfConv, alice, NotificationLevel.NONE);
+        var mutedConvMsg = conversations.post(selfConv, alice, "Silenced by conversation mute NONE.");
+        em.flush();
+        em.createNativeQuery("update conversation_messages set created_at = :ts where id = :id")
+                .setParameter("ts", Timestamp.from(now.plus(Duration.ofHours(5))))
+                .setParameter("id", mutedConvMsg.getId())
+                .executeUpdate();
+        em.clear();
+        assertThat(service.sendDueNotifications(now.plus(Duration.ofHours(6)))).isZero();
+        notify.setLevelFor(selfConv, alice, NotificationLevel.DEFAULT);
+
+        // Account DM default NONE suppresses self-DM emails when conversation notify_level is DEFAULT.
+        notify.setAccountDmDefault(alice, NotificationLevel.NONE);
+        var mutedDefaultMsg = conversations.post(selfConv, alice, "Silenced by dm default NONE.");
+        em.flush();
+        em.createNativeQuery("update conversation_messages set created_at = :ts where id = :id")
+                .setParameter("ts", Timestamp.from(now.plus(Duration.ofHours(6))))
+                .setParameter("id", mutedDefaultMsg.getId())
+                .executeUpdate();
+        em.clear();
+        assertThat(service.sendDueNotifications(now.plus(Duration.ofHours(7)))).isZero();
+        notify.setAccountDmDefault(alice, NotificationLevel.ALL);
+
+        // Re-enabling global email seeds conversation_members.last_email_message_at so backlog from
+        // while disabled is not retroactively emailed (fresh user with no last_read_at).
+        var dave = newUser("dave-selfdm-reenable");
+        var daveSelf = conversations.directBetween(dave, dave);
+        notify.setAccountEmailDefault(dave, false, null, null);
+        var disabledMsg = conversations.post(daveSelf, dave, "Arrived while email disabled.");
+        em.flush();
+        em.createNativeQuery("update conversation_messages set created_at = :ts where id = :id")
+                .setParameter("ts", Timestamp.from(now.minus(Duration.ofMinutes(20))))
+                .setParameter("id", disabledMsg.getId())
+                .executeUpdate();
+        em.clear();
+        notify.setAccountEmailDefault(dave, true, null, null);
+        em.flush();
+        em.clear();
+        assertThat(service.sendDueNotifications(now.plus(Duration.ofMinutes(30)))).isZero();
     }
 }

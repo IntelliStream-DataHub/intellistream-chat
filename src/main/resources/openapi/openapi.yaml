@@ -1,0 +1,3961 @@
+openapi: 3.1.0
+info:
+  title: IntelliStream Chat API
+  version: 1.0.0
+  summary: Programmatic REST API and Streamable HTTP MCP server for IntelliStream Chat
+  license:
+    name: Apache 2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+  description: |
+    Complete HTTP reference for **IntelliStream Chat** — covering the programmatic REST API (`/api/**`),
+    self-service personal API keys (`/api/profile/api-keys`), and the stateless Streamable HTTP
+    **Model Context Protocol (MCP)** server (`/mcp`) for connecting AI agents.
+
+    ## Authentication
+
+    IntelliStream Chat supports three authentication mechanisms across three dedicated Spring Security filter chains:
+
+    1. **Personal API Key (`Authorization: Bearer ichat_...`)** — Recommended for AI agents, CI/CD pipelines, and automation scripts.
+       Create keys under **Profile → API keys & MCP** with a strict lifetime of **1, 7, or 30 days**.
+       - Only the SHA-256 hash is stored on the server; the plaintext token is displayed once at creation.
+       - Keys carry `ROLE_API_KEY` only (never `ROLE_ADMIN`), even when owned by a workspace administrator.
+       - Keys are explicitly refused (`403 Forbidden`) on `/api/profile/api-keys/**`, `/ws/**`, and `/admin/**`.
+       - File uploads made with an API key are capped at **50 MiB per file** and metered against the account's storage quota.
+       - Suspending an account permanently revokes all of its active API keys.
+    2. **Keycloak Bearer JWT (`Authorization: Bearer <jwt>`)** — Stateless OAuth2/OIDC access tokens issued by Keycloak.
+       Works on `/api/**`, `/mcp`, and the `/ws` STOMP WebSocket handshake.
+    3. **Browser Session Cookie (`JSESSIONID` + `X-XSRF-TOKEN`)** — Stateful OIDC browser sessions with `SameSite=Strict` cookies
+       and CSRF protection (required to create, list, or revoke personal API keys in `/profile`).
+
+    ## Connecting an AI Agent via MCP
+
+    Create a personal API key in **Profile → API keys & MCP**, then add the server to your MCP client
+    (Claude Code, Claude Desktop, Antigravity, Cursor, Codex, or any Streamable HTTP client):
+
+    ```json
+    {
+      "mcpServers": {
+        "intellistream-chat": {
+          "url": "https://chat.example.com/mcp",
+          "headers": {
+            "Authorization": "Bearer ichat_your_personal_api_key"
+          }
+        }
+      }
+    }
+    ```
+
+    **Available MCP tools (`tools/call`):**
+    | Tool | Access | Purpose |
+    |------|--------|---------|
+    | `whoami` | Read | Identify the authenticated user (`id`, `username`, `displayName`, `email`) |
+    | `list_channels` | Read | List joined channels (and optionally unjoined public channels) |
+    | `list_conversations` | Read | List 1:1, self-DM (`"You"`), and group conversations |
+    | `list_users` | Read | Search workspace users by username |
+    | `send_channel_message` | Write | Post a Markdown message or thread reply to a channel (triggers live alerts & `@mentions`) |
+    | `send_direct_message` | Write | Send a DM or thread reply; pass your own username to notify yourself (live toast + unread email) |
+    | `get_channel_messages` | Read | Fetch recent channel messages (`1..50`) |
+    | `get_conversation_messages` | Read | Fetch recent DM/group messages (`1..50`, never auto-creates a DM) |
+    | `search_messages` | Read | Full-text Lucene search across readable rooms (`from:`, `@user`, `in:#channel`) |
+    | `add_reaction` | Write | Add an emoji reaction to a channel message |
+
+    ## Wire Conventions
+
+    - **64-bit Entity IDs as JSON Strings:** On REST `/api/**` endpoints, boxed `Long` entity IDs (`id`, `channelId`, `conversationId`, `parentId`, `messageId`) serialize as **JSON strings** to avoid JavaScript `Number.MAX_SAFE_INTEGER` precision loss. Request bodies accept either strings or numbers. Counts and byte sizes (`replyCount`, `unreadCount`, `sizeBytes`, `avatarVersion`) serialize as JSON numbers.
+      On `POST /mcp`, a dedicated plain JSON-RPC 2.0 mapper preserves exact numeric JSON-RPC `id`s and integer counts per JSON-RPC 2.0 §5.
+    - **Raw-Body File Uploads:** Attachment and avatar uploads send the raw file bytes directly as the HTTP request body — **not** `multipart/form-data`. Metadata rides in percent-encoded UTF-8 headers (`X-Upload-Filename`, `X-Upload-Caption`).
+    - **Errors & Rate Limits:** REST errors return `{ "code", "message", "traceId", "error" }`. Exceeding a per-user sliding-window rate limit returns `429 Too Many Requests` with `Retry-After`.
+
+servers:
+  - url: /
+    description: Current IntelliStream Chat deployment
+  - url: https://{host}
+    description: Self-hosted deployment
+    variables:
+      host:
+        default: chat.intellistream.ai
+
+security:
+  - ApiKeyAuth: []
+  - KeycloakJwt: []
+  - SessionCookie: []
+
+x-tagGroups:
+  - name: Agent & MCP
+    tags:
+      - MCP Server
+      - API Keys
+  - name: Messaging
+    tags:
+      - Channels
+      - Messages
+      - Direct Messages
+      - Attachments & Files
+      - Search
+      - Saved Messages
+      - Mentions
+      - Polls
+  - name: Users & Presence
+    tags:
+      - Users
+      - Presence
+      - Notifications
+  - name: Tools & Platform
+    tags:
+      - One-Time Secrets
+      - Calls
+      - Markdown & Paste
+      - System & Session
+
+tags:
+  - name: MCP Server
+    description: Stateless Streamable HTTP Model Context Protocol (JSON-RPC 2.0) server at `/mcp`.
+  - name: API Keys
+    description: Self-service personal API key lifecycle (`/api/profile/api-keys`). Requires a browser session or Keycloak JWT; API keys themselves are refused (`403`).
+  - name: Channels
+    description: Public and private channel lifecycle, membership management, pins, favourites, and message feeds.
+  - name: Messages
+    description: Channel message editing, deletion, thread replies, reactions, pins, and cross-room forwarding.
+  - name: Direct Messages
+    description: 1:1, self-DM ("You"), and group conversations, threads, reactions, and DM attachments.
+  - name: Attachments & Files
+    description: Raw-body streaming file uploads, downloads, Markdown/HTML previews, and personal/channel file browsers.
+  - name: Search
+    description: Embedded Apache Lucene full-text search across accessible channels and conversations.
+  - name: Saved Messages
+    description: Personal bookmarks for channel and conversation messages.
+  - name: Mentions
+    description: Unread `@mention` inbox and autocomplete candidates.
+  - name: Polls
+    description: Poll state and voting endpoints.
+  - name: Users
+    description: User directory, profile lookup, and avatar management.
+  - name: Presence
+    description: Online status, manual availability (`ACTIVE`/`AWAY`/`DND`/`OFFLINE`), and custom status emoji/text.
+  - name: Notifications
+    description: Per-room and account-wide notification levels and unread-email timing preferences.
+  - name: One-Time Secrets
+    description: End-to-end encrypted one-time secret links (`/api/secrets`).
+  - name: Calls
+    description: WebRTC 1:1 call ICE/TURN server configuration.
+  - name: Markdown & Paste
+    description: Live CommonMark preview and rich-HTML-to-Markdown paste conversion.
+  - name: System & Session
+    description: Session liveness probe, build metadata, branding logo, and health checks.
+
+paths:
+  # ===========================================================================
+  # MCP SERVER
+  # ===========================================================================
+  /mcp:
+    post:
+      tags: [MCP Server]
+      operationId: mcpHandleJsonRpc
+      summary: Execute a JSON-RPC 2.0 MCP request
+      description: |
+        Stateless Streamable HTTP MCP endpoint supporting protocol versions `2025-06-18`, `2025-03-26`, and `2024-11-05`.
+
+        - Requests carrying an `id` (`initialize`, `ping`, `tools/list`, `tools/call`) return `200 OK` with a JSON-RPC 2.0 envelope.
+        - Notifications without an `id` (such as `notifications/initialized`) return `202 Accepted` with an empty body.
+        - Request bodies are strictly capped at **64 KiB** (`413 Content Too Large` if exceeded).
+        - Outer request rate limit: **300 requests/min** per user (`429`); tool call limit: **120 calls/min** per user.
+      security:
+        - ApiKeyAuth: []
+        - KeycloakJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonRpcRequest'
+            examples:
+              initialize:
+                summary: Initialize MCP session
+                value:
+                  jsonrpc: "2.0"
+                  id: 1
+                  method: initialize
+                  params:
+                    protocolVersion: "2025-06-18"
+                    capabilities: {}
+                    clientInfo:
+                      name: my-agent
+                      version: "1.0.0"
+              toolsList:
+                summary: List available tools
+                value:
+                  jsonrpc: "2.0"
+                  id: 2
+                  method: tools/list
+              sendSelfDm:
+                summary: Notify API-key owner via self-DM
+                value:
+                  jsonrpc: "2.0"
+                  id: 3
+                  method: tools/call
+                  params:
+                    name: send_direct_message
+                    arguments:
+                      username: alice
+                      body: "Build #482 finished with 0 errors."
+              sendChannelMessage:
+                summary: Post message to a channel
+                value:
+                  jsonrpc: "2.0"
+                  id: 4
+                  method: tools/call
+                  params:
+                    name: send_channel_message
+                    arguments:
+                      channel_name: "#deployments"
+                      body: "Released **v2.4.0** to production @bob"
+              notification:
+                summary: Client initialized notification (no id)
+                value:
+                  jsonrpc: "2.0"
+                  method: notifications/initialized
+      responses:
+        '200':
+          description: JSON-RPC 2.0 result or error object
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '202':
+          description: JSON-RPC notification accepted (no response body)
+        '400':
+          description: Malformed JSON (`-32700`) or invalid JSON-RPC envelope (`-32600`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: MCP server is disabled (`ichat.mcp.enabled=false`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '413':
+          description: Request body exceeds 64 KiB cap
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '429':
+          description: MCP request rate limit exceeded (300/min); includes `Retry-After` header
+          headers:
+            Retry-After:
+              schema: { type: integer, example: 60 }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+    get:
+      tags: [MCP Server]
+      operationId: mcpGetNotSupported
+      summary: Server-initiated SSE stream (not supported)
+      description: "Stateless Streamable HTTP MCP servers without server-initiated SSE streams answer `405 Method Not Allowed` with `Allow: POST, DELETE` (or `404` when disabled)."
+      security:
+        - ApiKeyAuth: []
+        - KeycloakJwt: []
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: MCP server is disabled
+        '405':
+          description: Method not allowed (stateless server)
+          headers:
+            Allow:
+              schema: { type: string, example: "POST, DELETE" }
+    delete:
+      tags: [MCP Server]
+      operationId: mcpCloseSession
+      summary: Close MCP session (stateless no-op)
+      description: Cleanly acknowledges an MCP client's session termination request.
+      security:
+        - ApiKeyAuth: []
+        - KeycloakJwt: []
+      responses:
+        '204':
+          description: Session closed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: MCP server is disabled
+
+  # ===========================================================================
+  # PERSONAL API KEYS
+  # ===========================================================================
+  /api/profile/api-keys:
+    get:
+      tags: [API Keys]
+      operationId: listApiKeys
+      summary: List your personal API keys
+      description: Returns metadata (never plaintext tokens or hashes) for all personal API keys owned by the signed-in user, newest first. Requests authenticated with an API key are rejected with `403`.
+      security:
+        - SessionCookie: []
+        - KeycloakJwt: []
+      responses:
+        '200':
+          description: List of API key metadata records
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ApiKeyDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [API Keys]
+      operationId: createApiKey
+      summary: Create a personal API key (1, 7, or 30 days)
+      description: Creates a new personal API key with 256 bits of CSPRNG entropy. The plaintext `token` (`ichat_...`) is returned **once** in this response and cannot be retrieved again. Rate-limited to 10 creations/min.
+      security:
+        - SessionCookie: []
+        - KeycloakJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApiKeyRequest'
+      responses:
+        '201':
+          description: API key created
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedApiKeyDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/profile/api-keys/{id}:
+    delete:
+      tags: [API Keys]
+      operationId: revokeApiKey
+      summary: Revoke a personal API key
+      description: Immediately revokes a key owned by the signed-in user. Returns `404` if the key does not exist or belongs to another user.
+      security:
+        - SessionCookie: []
+        - KeycloakJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: API key revoked
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ===========================================================================
+  # CHANNELS
+  # ===========================================================================
+  /api/channels:
+    get:
+      tags: [Channels]
+      operationId: listPublicChannels
+      summary: List public channels
+      description: Returns all public channels in the workspace.
+      responses:
+        '200':
+          description: Public channels
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ChannelDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Channels]
+      operationId: createChannel
+      summary: Create a channel
+      description: Creates a new `PUBLIC` or `PRIVATE` channel and makes the creator its initial `ADMIN` member. Respects the workspace `channelCreationPolicy` (`EVERYONE` vs `ADMINS_ONLY`, checked against live `ROLE_ADMIN`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateChannelRequest'
+      responses:
+        '200':
+          description: Created channel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/channels/mine:
+    get:
+      tags: [Channels]
+      operationId: listMyChannels
+      summary: List joined channels
+      description: Returns channels the authenticated user is a member of.
+      responses:
+        '200':
+          description: Joined channels
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ChannelDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/channels/browse:
+    get:
+      tags: [Channels]
+      operationId: browseChannels
+      summary: Browse discoverable public channels
+      description: Returns public channels with member counts and whether the caller has joined each one.
+      responses:
+        '200':
+          description: Public channel directory
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ChannelBrowseDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/channels/search:
+    get:
+      tags: [Channels]
+      operationId: searchChannels
+      summary: Search channels by name or slug
+      description: Searches channels visible to the caller (joined private channels + public channels). Rate-limited to 120/min.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Search substring
+          schema: { type: string }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, default: 25, minimum: 1, maximum: 50 }
+      responses:
+        '200':
+          description: Matching channels with sidebar metadata
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ChannelSidebarDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/channels/{id}:
+    patch:
+      tags: [Channels]
+      operationId: updateChannel
+      summary: Rename or update a channel's description
+      description: Requires channel `ADMIN` role on an active (unarchived) channel. Renaming also updates the channel slug.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateChannelRequest'
+      responses:
+        '200':
+          description: Updated channel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    delete:
+      tags: [Channels]
+      operationId: deleteChannel
+      summary: Permanently delete a channel
+      description: Permanently deletes the channel, its messages, attachments, and search index entries. Restricted to workspace administrators (live `ROLE_ADMIN`) and requires passing the exact channel name in `?name=` as a confirmation safeguard.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - name: name
+          in: query
+          required: true
+          description: Exact channel name confirmation
+          schema: { type: string }
+      responses:
+        '204':
+          description: Channel deleted
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/archive:
+    post:
+      tags: [Channels]
+      operationId: archiveChannel
+      summary: Archive a channel (read-only)
+      description: Marks a channel read-only so no new messages, reactions, or joins are allowed. Requires channel `ADMIN` or live `ROLE_ADMIN`.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Archived channel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/unarchive:
+    post:
+      tags: [Channels]
+      operationId: unarchiveChannel
+      summary: Unarchive a channel
+      description: Restores an archived channel to writable state. Requires channel `ADMIN` or live `ROLE_ADMIN`.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Unarchived channel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/join:
+    post:
+      tags: [Channels]
+      operationId: joinChannel
+      summary: Join a public channel
+      description: Joins a non-archived `PUBLIC` channel. If the channel has no remaining members, the joiner is promoted to `ADMIN`.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Joined channel
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/leave:
+    post:
+      tags: [Channels]
+      operationId: leaveChannel
+      summary: Leave a channel
+      description: Leaves the channel and revokes active WebSocket subscriptions. If the last `ADMIN` leaves, the longest-standing remaining member is promoted automatically.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Left channel
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/invite:
+    post:
+      tags: [Channels]
+      operationId: inviteChannelMember
+      summary: Invite a user to a channel
+      description: Adds a user to a public or private channel. Any member with write access to the channel can invite others.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InviteRequest'
+      responses:
+        '204':
+          description: User invited
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/invite-candidates:
+    get:
+      tags: [Channels]
+      operationId: listChannelInviteCandidates
+      summary: Search users eligible to be invited
+      description: Lists workspace users not already in this channel, filtered by optional username prefix and email domain.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - name: username
+          in: query
+          schema: { type: string, default: "" }
+        - name: emailDomain
+          in: query
+          schema: { type: string, default: "" }
+        - name: recent
+          in: query
+          schema: { type: boolean, default: true }
+      responses:
+        '200':
+          description: Invite candidates
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/UserSearchResultDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/members:
+    get:
+      tags: [Channels]
+      operationId: listChannelMembers
+      summary: List channel members
+      description: Returns members of the channel with their channel roles and avatar metadata.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Channel members
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ChannelMemberDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/members/{username}:
+    delete:
+      tags: [Channels]
+      operationId: removeChannelMember
+      summary: Remove a member from a channel
+      description: Removes a user from the channel and revokes their live WebSocket subscription. Requires channel `ADMIN` role.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - $ref: '#/components/parameters/UsernamePath'
+      responses:
+        '204':
+          description: Member removed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/members/{username}/role:
+    put:
+      tags: [Channels]
+      operationId: setChannelMemberRole
+      summary: Change a member's channel role
+      description: Promotes a member to `ADMIN` or demotes to `MEMBER`. Requires channel `ADMIN` role.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - $ref: '#/components/parameters/UsernamePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetMemberRoleRequest'
+      responses:
+        '204':
+          description: Role updated
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/messages:
+    get:
+      tags: [Channels]
+      operationId: listChannelMessages
+      summary: Fetch channel message history
+      description: Fetches top-level messages in chronological order. Use `before` to paginate older history or `after` for reconnect backfill.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - name: before
+          in: query
+          description: Return messages strictly older than this ISO-8601 timestamp
+          schema: { type: string, format: date-time }
+        - name: after
+          in: query
+          description: Return messages strictly newer than this ISO-8601 timestamp
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, minimum: 1, maximum: 50 }
+      responses:
+        '200':
+          description: Channel messages
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Channels]
+      operationId: postChannelMessage
+      summary: Post a message to a channel
+      description: Posts a Markdown message (or executes a slash command such as `/poll` or `/remind`), broadcasts it live over STOMP, and triggers `@mention` alerts. Rate-limited to 30 messages/min.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+      responses:
+        '200':
+          description: Created message (or empty body if a private slash command handled the input)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/channels/{id}/messages/around:
+    get:
+      tags: [Channels]
+      operationId: getChannelMessagesAround
+      summary: Fetch context around a specific message
+      description: Returns a window of messages centered on `messageId` (used for message permalinks and search jump-to-message).
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - name: messageId
+          in: query
+          required: true
+          schema: { type: string, example: "1042" }
+        - name: radius
+          in: query
+          schema: { type: integer, default: 25, minimum: 1, maximum: 50 }
+      responses:
+        '200':
+          description: Context window around the target message
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MessageDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/pins:
+    get:
+      tags: [Channels]
+      operationId: listChannelPins
+      summary: List pinned messages in a channel
+      description: Returns all pinned messages in the channel, newest pin first.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Pinned messages
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MessageDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/favourite:
+    put:
+      tags: [Channels]
+      operationId: setChannelFavourite
+      summary: Star or unstar a channel
+      description: Toggles whether the channel appears in the caller's starred section at the top of the sidebar.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetFavouriteRequest'
+      responses:
+        '200':
+          description: Stored favourite state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  favourite: { type: boolean }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{id}/read:
+    post:
+      tags: [Channels]
+      operationId: markChannelRead
+      summary: Mark a channel as read
+      description: Advances the caller's read cursor (`channel_reads.last_read_at`) to now.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Marked read
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/channels/{channelId}/files:
+    get:
+      tags: [Attachments & Files]
+      operationId: listChannelFiles
+      summary: List files shared in a channel
+      description: Paginated list of live attachments posted in the channel, optionally filtered by filename substring.
+      parameters:
+        - name: channelId
+          in: path
+          required: true
+          schema: { type: string, example: "42" }
+        - name: q
+          in: query
+          description: Optional filename filter
+          schema: { type: string }
+        - name: page
+          in: query
+          schema: { type: integer, default: 0, minimum: 0 }
+      responses:
+        '200':
+          description: Page of channel attachments
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelFilePage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ===========================================================================
+  # MESSAGES
+  # ===========================================================================
+  /api/messages/{id}:
+    patch:
+      tags: [Messages]
+      operationId: editChannelMessage
+      summary: Edit a channel message
+      description: Updates the Markdown body of a message authored by the caller and broadcasts the edit live.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EditMessageRequest'
+      responses:
+        '200':
+          description: Updated message
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Messages]
+      operationId: deleteChannelMessage
+      summary: Delete a channel message
+      description: Deletes a message authored by the caller (or any message if the caller is a channel `ADMIN`).
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Message deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/messages/{id}/thread:
+    get:
+      tags: [Messages]
+      operationId: getChannelThread
+      summary: Fetch a channel thread
+      description: Returns the parent message followed by its thread replies in chronological order.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Thread parent and replies
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThreadDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/messages/{id}/replies:
+    post:
+      tags: [Messages]
+      operationId: replyInChannelThread
+      summary: Reply in a channel thread
+      description: Posts a thread reply under parent message `{id}` and alerts thread participants.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+      responses:
+        '200':
+          description: Created thread reply
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/messages/{id}/reactions:
+    post:
+      tags: [Messages]
+      operationId: addChannelMessageReaction
+      summary: Add an emoji reaction to a channel message
+      description: Adds a reaction (e.g. `👍`, `🚀`, `✅`) and broadcasts the updated message. Rate-limited to 60/min.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReactionRequest'
+      responses:
+        '200':
+          description: Message with updated reaction groupings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/messages/{id}/reactions/{emoji}:
+    delete:
+      tags: [Messages]
+      operationId: removeChannelMessageReaction
+      summary: Remove your emoji reaction from a channel message
+      description: Removes the caller's reaction for the specified URL-encoded emoji glyph.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - $ref: '#/components/parameters/EmojiPath'
+      responses:
+        '204':
+          description: Reaction removed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/messages/{id}/pin:
+    post:
+      tags: [Messages]
+      operationId: pinChannelMessage
+      summary: Pin a channel message
+      description: Pins the message in its channel. Requires write access.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Pinned message
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Messages]
+      operationId: unpinChannelMessage
+      summary: Unpin a channel message
+      description: Unpins the message in its channel. Requires write access.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Unpinned message
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/messages/{id}/forward:
+    post:
+      tags: [Messages]
+      operationId: forwardChannelMessage
+      summary: Forward a channel message to another room
+      description: Copies a readable channel message (with optional comment) into a target `channelId` or `conversationId` where the caller has write access.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ForwardMessageRequest'
+      responses:
+        '200':
+          description: Forwarded destination metadata and created message
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [kind, channelId, message]
+                    properties:
+                      kind: { type: string, enum: [channel] }
+                      channelId: { type: string }
+                      message: { $ref: '#/components/schemas/MessageDto' }
+                  - type: object
+                    required: [kind, conversationId, message]
+                    properties:
+                      kind: { type: string, enum: [conversation] }
+                      conversationId: { type: string }
+                      message: { $ref: '#/components/schemas/ConversationMessageDto' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  # ===========================================================================
+  # DIRECT MESSAGES & CONVERSATIONS
+  # ===========================================================================
+  /api/conversations:
+    get:
+      tags: [Direct Messages]
+      operationId: listConversations
+      summary: List direct and group conversations
+      description: Returns all 1:1 DMs, self-DM ("You"), and group conversations the authenticated user belongs to. Note that `unreadCount` is always `0` and `notifyLevel` is `DEFAULT` on this endpoint (live unread counts are tracked via STOMP alerts and per-conversation notification endpoints).
+      responses:
+        '200':
+          description: User's conversations
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ConversationDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/conversations/direct:
+    post:
+      tags: [Direct Messages]
+      operationId: startDirectConversation
+      summary: Open or reuse a 1:1 direct conversation
+      description: Finds or creates the direct conversation between the caller and `username`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartDirectRequest'
+      responses:
+        '200':
+          description: Direct conversation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/conversations/group:
+    post:
+      tags: [Direct Messages]
+      operationId: createGroupConversation
+      summary: Create a group direct message
+      description: Creates a named group conversation with the caller and at least one other member.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateGroupRequest'
+      responses:
+        '200':
+          description: Created group conversation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/conversations/{id}/members:
+    get:
+      tags: [Direct Messages]
+      operationId: listConversationMembers
+      summary: List conversation members
+      description: Returns participants of a direct or group conversation. Requires membership.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Conversation participants
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ConversationMemberDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Direct Messages]
+      operationId: addGroupConversationMember
+      summary: Add a member to a group conversation
+      description: Adds another workspace user to a `GROUP` conversation. Requires existing membership.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddGroupMemberRequest'
+      responses:
+        '200':
+          description: Added member
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationMemberDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/conversations/{id}/leave:
+    post:
+      tags: [Direct Messages]
+      operationId: leaveConversation
+      summary: Leave a group conversation
+      description: Removes the caller from a group conversation and revokes active STOMP subscriptions.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Left conversation
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/conversations/{id}/messages:
+    get:
+      tags: [Direct Messages]
+      operationId: listConversationMessages
+      summary: Fetch conversation messages
+      description: Fetches the latest 50 top-level messages, or up to 50 messages strictly newer than `?after=` for reconnect backfill.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - name: after
+          in: query
+          description: Return messages strictly newer than this ISO-8601 timestamp
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Conversation messages
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ConversationMessageDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Direct Messages]
+      operationId: sendConversationMessage
+      summary: Send a direct or group message
+      description: Posts a Markdown message to the conversation, broadcasts it over STOMP, and notifies other members. Rate-limited to 30 messages/min.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+      responses:
+        '200':
+          description: Created conversation message
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationMessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/conversations/{id}/read:
+    post:
+      tags: [Direct Messages]
+      operationId: markConversationRead
+      summary: Mark a conversation as read
+      description: Advances `conversation_members.last_read_at` to now for the caller.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Marked read
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/conversations/messages/{messageId}/thread:
+    get:
+      tags: [Direct Messages]
+      operationId: getConversationThread
+      summary: Fetch a conversation thread
+      description: Returns the parent DM message and all thread replies in chronological order.
+      parameters:
+        - $ref: '#/components/parameters/MessageIdPath'
+      responses:
+        '200':
+          description: Conversation thread
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationThreadDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/conversations/messages/{messageId}/replies:
+    post:
+      tags: [Direct Messages]
+      operationId: replyInConversationThread
+      summary: Reply in a conversation thread
+      description: Posts a thread reply under DM message `{messageId}`. Rate-limited to 30 replies/min.
+      parameters:
+        - $ref: '#/components/parameters/MessageIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+      responses:
+        '200':
+          description: Created reply
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationMessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/conversations/messages/{messageId}:
+    patch:
+      tags: [Direct Messages]
+      operationId: editConversationMessage
+      summary: Edit a direct message
+      description: Updates the Markdown body of a DM message authored by the caller.
+      parameters:
+        - $ref: '#/components/parameters/MessageIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EditMessageRequest'
+      responses:
+        '200':
+          description: Updated message
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationMessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Direct Messages]
+      operationId: deleteConversationMessage
+      summary: Delete a direct message
+      description: Permanently deletes a DM message authored by the caller (or any message in a conversation the caller belongs to when holding live `ROLE_ADMIN` — never granted to API keys).
+      parameters:
+        - $ref: '#/components/parameters/MessageIdPath'
+      responses:
+        '204':
+          description: Message deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/conversations/messages/{messageId}/reactions:
+    post:
+      tags: [Direct Messages]
+      operationId: addConversationMessageReaction
+      summary: Add an emoji reaction to a direct message
+      description: Adds an emoji reaction to a DM message. Rate-limited to 60/min.
+      parameters:
+        - $ref: '#/components/parameters/MessageIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReactionRequest'
+      responses:
+        '200':
+          description: Message with updated reactions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationMessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/conversations/messages/{messageId}/reactions/{emoji}:
+    delete:
+      tags: [Direct Messages]
+      operationId: removeConversationMessageReaction
+      summary: Remove your emoji reaction from a direct message
+      description: Removes the caller's reaction for the given URL-encoded emoji.
+      parameters:
+        - $ref: '#/components/parameters/MessageIdPath'
+        - $ref: '#/components/parameters/EmojiPath'
+      responses:
+        '204':
+          description: Reaction removed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  # ===========================================================================
+  # ATTACHMENTS & FILES
+  # ===========================================================================
+  /api/channels/{channelId}/attachments:
+    post:
+      tags: [Attachments & Files]
+      operationId: uploadChannelAttachment
+      summary: Upload a file attachment to a channel (raw body)
+      description: |
+        Streams the raw file bytes straight from the HTTP request body to disk (never `multipart/form-data`).
+        Supply the percent-encoded UTF-8 filename in `X-Upload-Filename` and an optional caption in `X-Upload-Caption`.
+        Rate-limited to 10 uploads/min. Personal API key uploads are capped at **50 MiB** and metered by the account storage quota.
+      parameters:
+        - name: channelId
+          in: path
+          required: true
+          schema: { type: string, example: "42" }
+        - $ref: '#/components/parameters/UploadFilenameHeader'
+        - $ref: '#/components/parameters/UploadCaptionHeader'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Created message carrying the uploaded attachment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '507':
+          $ref: '#/components/responses/StorageUnavailable'
+
+  /api/attachments/{id}/download:
+    get:
+      tags: [Attachments & Files]
+      operationId: downloadChannelAttachment
+      summary: Download a channel attachment
+      description: Streams a channel attachment with MIME sniffing and safe `Content-Disposition` (defaults to `attachment`; pass `?disposition=inline` for safe inline media).
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+        - name: disposition
+          in: query
+          schema: { type: string, enum: [inline, attachment] }
+      responses:
+        '200':
+          description: Binary file payload
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/attachments/{id}/markdown:
+    get:
+      tags: [Attachments & Files]
+      operationId: previewChannelAttachmentMarkdown
+      summary: Render a Markdown attachment preview
+      description: Returns sanitized HTML rendered from a `.md` channel attachment.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Rendered Markdown preview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarkdownPreviewDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/attachments/{id}/html:
+    get:
+      tags: [Attachments & Files]
+      operationId: previewChannelAttachmentHtml
+      summary: Fetch an HTML attachment source preview
+      description: Returns raw source text (possibly truncated) for an HTML channel attachment for safe sandboxed viewing.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: HTML attachment source
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HtmlPreviewDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/conversations/{conversationId}/attachments:
+    post:
+      tags: [Attachments & Files]
+      operationId: uploadConversationAttachment
+      summary: Upload a file attachment to a direct or group conversation (raw body)
+      description: Streams raw file bytes straight to disk (no multipart). Pass `X-Upload-Filename` and optional `X-Upload-Caption`. Rate-limited to 10 uploads/min.
+      parameters:
+        - name: conversationId
+          in: path
+          required: true
+          schema: { type: string, example: "7" }
+        - $ref: '#/components/parameters/UploadFilenameHeader'
+        - $ref: '#/components/parameters/UploadCaptionHeader'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Created DM message carrying the attachment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationMessageDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '507':
+          $ref: '#/components/responses/StorageUnavailable'
+
+  /api/conversations/{conversationId}/attachments/{attachmentId}/download:
+    get:
+      tags: [Attachments & Files]
+      operationId: downloadConversationAttachment
+      summary: Download a conversation attachment
+      description: Streams a DM or group attachment. Requires conversation membership.
+      parameters:
+        - name: conversationId
+          in: path
+          required: true
+          schema: { type: string, example: "7" }
+        - name: attachmentId
+          in: path
+          required: true
+          schema: { type: string, example: "64" }
+        - name: disposition
+          in: query
+          schema: { type: string, enum: [inline, attachment] }
+      responses:
+        '200':
+          description: Binary file payload
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/conversations/{conversationId}/attachments/{attachmentId}/markdown:
+    get:
+      tags: [Attachments & Files]
+      operationId: previewConversationAttachmentMarkdown
+      summary: Render a Markdown preview for a conversation attachment
+      description: Returns sanitized HTML rendered from a `.md` DM attachment.
+      parameters:
+        - name: conversationId
+          in: path
+          required: true
+          schema: { type: string, example: "7" }
+        - name: attachmentId
+          in: path
+          required: true
+          schema: { type: string, example: "64" }
+      responses:
+        '200':
+          description: Rendered Markdown preview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarkdownPreviewDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/conversations/{conversationId}/attachments/{attachmentId}/html:
+    get:
+      tags: [Attachments & Files]
+      operationId: previewConversationAttachmentHtml
+      summary: Fetch an HTML source preview for a conversation attachment
+      description: Returns source text for an HTML DM attachment.
+      parameters:
+        - name: conversationId
+          in: path
+          required: true
+          schema: { type: string, example: "7" }
+        - name: attachmentId
+          in: path
+          required: true
+          schema: { type: string, example: "64" }
+      responses:
+        '200':
+          description: HTML attachment source
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HtmlPreviewDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/files:
+    get:
+      tags: [Attachments & Files]
+      operationId: listMyFiles
+      summary: List your uploaded files
+      description: Paginated file manager listing attachments uploaded by the authenticated user across channels and conversations, plus storage usage metadata.
+      parameters:
+        - name: q
+          in: query
+          description: Optional filename filter
+          schema: { type: string }
+        - name: page
+          in: query
+          schema: { type: integer, default: 0, minimum: 0 }
+      responses:
+        '200':
+          description: Paginated list of user files
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserFilePage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/files/{scope}/{id}:
+    delete:
+      tags: [Attachments & Files]
+      operationId: deleteMyFile
+      summary: Delete one of your uploaded files
+      description: Deletes an attachment uploaded by the caller (crediting storage quota back). Refused (`409 Conflict`) if deleting the host message would destroy another user's thread replies.
+      parameters:
+        - name: scope
+          in: path
+          required: true
+          schema: { type: string, enum: [channel, conversation] }
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Deleted file summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  filename: { type: string }
+                  bytesFreed:
+                    type: string
+                    example: "79974"
+                    description: Freed byte count serialized as a JSON string (boxed `Long` in map payload).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  # ===========================================================================
+  # SEARCH
+  # ===========================================================================
+  /api/search:
+    get:
+      tags: [Search]
+      operationId: searchMessages
+      summary: Full-text search messages (Lucene)
+      description: Searches channel and conversation messages visible to the authenticated user using the embedded Apache Lucene index. Supports `from:username`, `@username`, `in:#channel`, and quoted phrases.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Search query string
+          schema: { type: string, example: "deploy from:alice" }
+        - name: channelId
+          in: query
+          description: Restrict search to a single channel
+          schema: { type: string }
+        - name: conversationId
+          in: query
+          description: Restrict search to a single conversation
+          schema: { type: string }
+        - name: scope
+          in: query
+          description: Optional scope hint (`accessible`, `channel`, `conversation`, `all` — `all` searches every room including private channels and requires live `ROLE_ADMIN`)
+          schema: { type: string, enum: [accessible, channel, conversation, all] }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, minimum: 1, maximum: 100 }
+      responses:
+        '200':
+          description: Matching messages with highlighted snippets
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SearchHitDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  # ===========================================================================
+  # SAVED MESSAGES
+  # ===========================================================================
+  /api/saved:
+    get:
+      tags: [Saved Messages]
+      operationId: listSavedMessages
+      summary: List your saved messages
+      description: Paginated list of messages bookmarked by the authenticated user across channels and conversations.
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, default: 0, minimum: 0 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 50, minimum: 1, maximum: 100 }
+      responses:
+        '200':
+          description: Saved messages
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SavedMessageDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/saved/ids:
+    get:
+      tags: [Saved Messages]
+      operationId: listSavedChannelMessageIds
+      summary: List saved message IDs in a channel
+      description: Returns IDs of messages the caller has bookmarked in `channelId`.
+      parameters:
+        - name: channelId
+          in: query
+          required: true
+          schema: { type: string, example: "42" }
+      responses:
+        '200':
+          description: Array of saved message IDs (as JSON strings)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: string }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/saved/conversation-ids:
+    get:
+      tags: [Saved Messages]
+      operationId: listSavedConversationMessageIds
+      summary: List saved message IDs in a conversation
+      description: Returns IDs of DM messages the caller has bookmarked in `conversationId`.
+      parameters:
+        - name: conversationId
+          in: query
+          required: true
+          schema: { type: string, example: "7" }
+      responses:
+        '200':
+          description: Array of saved DM message IDs (as JSON strings)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: string }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/saved/messages/{id}:
+    put:
+      tags: [Saved Messages]
+      operationId: saveChannelMessage
+      summary: Bookmark a channel message
+      description: Saves a readable channel message to the caller's personal bookmarks (idempotent; permitted on archived and public channels).
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Message saved
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Saved Messages]
+      operationId: unsaveChannelMessage
+      summary: Remove a channel message bookmark
+      description: Removes a channel message from the caller's bookmarks.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Bookmark removed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/saved/conversation-messages/{id}:
+    put:
+      tags: [Saved Messages]
+      operationId: saveConversationMessage
+      summary: Bookmark a direct message
+      description: Saves a readable DM message to the caller's personal bookmarks.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Message saved
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Saved Messages]
+      operationId: unsaveConversationMessage
+      summary: Remove a direct message bookmark
+      description: Removes a DM message from the caller's bookmarks.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '204':
+          description: Bookmark removed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ===========================================================================
+  # MENTIONS
+  # ===========================================================================
+  /api/mentions:
+    get:
+      tags: [Mentions]
+      operationId: listMentionInbox
+      summary: Fetch your `@mention` inbox
+      description: Returns recent channel messages mentioning the caller (directly or via `@channel`/`@here`/`@everyone`).
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 20, minimum: 1, maximum: 50 }
+      responses:
+        '200':
+          description: Mention inbox items
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MentionInboxItemDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/mentions/count:
+    get:
+      tags: [Mentions]
+      operationId: getUnreadMentionCount
+      summary: Get unread mention count
+      description: Returns the total number of unread `@mentions` across joined channels.
+      responses:
+        '200':
+          description: Unread mention count
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unread: { type: integer, format: int64 }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/mentions/read-all:
+    post:
+      tags: [Mentions]
+      operationId: markAllMentionsRead
+      summary: Mark all mentions read
+      description: Marks every joined channel with unread mentions as read.
+      responses:
+        '200':
+          description: Number of channels marked read
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channelsMarkedRead: { type: integer }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/mention-candidates:
+    get:
+      tags: [Mentions]
+      operationId: listMentionCandidates
+      summary: Autocomplete `@mention` candidates
+      description: Suggests room members and broadcast handles (`@channel`, `@here`, `@everyone`) matching prefix `q`. Exactly one of `channelId` or `conversationId` must be supplied. Rate-limited to 120/min.
+      parameters:
+        - name: channelId
+          in: query
+          description: Channel ID (provide either `channelId` or `conversationId`, not both)
+          schema: { type: string }
+        - name: conversationId
+          in: query
+          description: Conversation ID (provide either `channelId` or `conversationId`, not both)
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string, default: "" }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 8, minimum: 1, maximum: 25 }
+      responses:
+        '200':
+          description: Mention autocomplete candidates
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MentionCandidateDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  # ===========================================================================
+  # POLLS
+  # ===========================================================================
+  /api/polls/{pollId}:
+    get:
+      tags: [Polls]
+      operationId: getPoll
+      summary: Fetch poll state and tallies
+      description: Returns the poll question, options, vote counts, and the caller's selected option.
+      parameters:
+        - $ref: '#/components/parameters/PollIdPath'
+      responses:
+        '200':
+          description: Poll details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PollDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/polls/{pollId}/vote:
+    post:
+      tags: [Polls]
+      operationId: castPollVote
+      summary: Cast or change your poll vote
+      description: Records the caller's vote on `optionId` and broadcasts updated tallies to the channel.
+      parameters:
+        - $ref: '#/components/parameters/PollIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CastVoteRequest'
+      responses:
+        '200':
+          description: Updated poll state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PollDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Polls]
+      operationId: removePollVote
+      summary: Retract your poll vote
+      description: Removes the caller's vote from the poll and broadcasts updated tallies.
+      parameters:
+        - $ref: '#/components/parameters/PollIdPath'
+      responses:
+        '200':
+          description: Updated poll state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PollDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ===========================================================================
+  # USERS & AVATARS
+  # ===========================================================================
+  /api/users/{username}:
+    get:
+      tags: [Users]
+      operationId: getUserProfile
+      summary: Fetch a user's public profile
+      description: Returns profile metadata (display name, avatar version, activity timestamp, admin flag) for `username`.
+      parameters:
+        - $ref: '#/components/parameters/UsernamePath'
+      responses:
+        '200':
+          description: User profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfileDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/users/directory:
+    get:
+      tags: [Users]
+      operationId: searchUserDirectory
+      summary: Search workspace users
+      description: Searches non-suspended users by username prefix and/or email domain.
+      parameters:
+        - name: username
+          in: query
+          schema: { type: string, default: "" }
+        - name: emailDomain
+          in: query
+          schema: { type: string, default: "" }
+        - name: recent
+          in: query
+          schema: { type: boolean, default: true }
+      responses:
+        '200':
+          description: Matching users
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/UserSearchResultDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/users/{username}/avatar:
+    get:
+      tags: [Users]
+      operationId: getUserAvatar
+      summary: Fetch a user's avatar image
+      description: Returns the user's uploaded avatar image with ETag / immutable caching when `?v=` is supplied.
+      parameters:
+        - $ref: '#/components/parameters/UsernamePath'
+        - name: v
+          in: query
+          description: Avatar version cache-buster
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Avatar image bytes
+          content:
+            image/*:
+              schema: { type: string, format: binary }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/profile/avatar:
+    post:
+      tags: [Users]
+      operationId: uploadMyAvatar
+      summary: Upload your profile avatar (raw body)
+      description: Replaces the caller's avatar image from the raw request body (PNG/JPEG/WebP/GIF).
+      requestBody:
+        required: true
+        content:
+          image/png:
+            schema: { type: string, format: binary }
+          image/jpeg:
+            schema: { type: string, format: binary }
+          image/webp:
+            schema: { type: string, format: binary }
+          image/gif:
+            schema: { type: string, format: binary }
+      responses:
+        '204':
+          description: Avatar updated
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    delete:
+      tags: [Users]
+      operationId: clearMyAvatar
+      summary: Remove your profile avatar
+      description: Clears the caller's uploaded avatar back to the default initial monogram.
+      responses:
+        '204':
+          description: Avatar removed
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ===========================================================================
+  # PRESENCE
+  # ===========================================================================
+  /api/presence:
+    get:
+      tags: [Presence]
+      operationId: listPresence
+      summary: Fetch online presence and custom statuses
+      description: Returns presence snapshots for the comma-separated `?usernames=` list (omitting `usernames` returns an empty array `[]`).
+      parameters:
+        - name: usernames
+          in: query
+          description: Optional comma-separated usernames (e.g. `alice,bob`)
+          schema: { type: string }
+      responses:
+        '200':
+          description: Presence list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PresenceDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/presence/status:
+    post:
+      tags: [Presence]
+      operationId: setCustomStatus
+      summary: Set your custom status emoji and text
+      description: Updates your custom status (with optional auto-clear timestamp) and broadcasts it to connected clients.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetStatusRequest'
+      responses:
+        '200':
+          description: Updated presence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresenceDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Presence]
+      operationId: clearCustomStatus
+      summary: Clear your custom status
+      description: Clears your custom status emoji and text.
+      responses:
+        '200':
+          description: Updated presence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresenceDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/presence/kind:
+    put:
+      tags: [Presence]
+      operationId: setPresenceKind
+      summary: Set manual availability (`ACTIVE`, `AWAY`, `DND`, `OFFLINE`)
+      description: Pins your manual availability state (`AWAY`, `DND`, or `OFFLINE`), or resets back to automatic (`ACTIVE`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetPresenceKindRequest'
+      responses:
+        '200':
+          description: Updated presence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresenceDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Presence]
+      operationId: clearPresenceKind
+      summary: Reset availability to automatic
+      description: Removes any manual `AWAY`/`DND` override so presence follows active WebSocket sessions automatically.
+      responses:
+        '200':
+          description: Updated presence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresenceDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ===========================================================================
+  # NOTIFICATIONS
+  # ===========================================================================
+  /api/channels/{id}/notify:
+    get:
+      tags: [Notifications]
+      operationId: getChannelNotifyLevel
+      summary: Get notification level for a channel
+      description: Returns the caller's raw notification preference (`DEFAULT`, `ALL`, `MENTIONS`, `NONE`) for the channel.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Channel notification level
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotifyLevelDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      tags: [Notifications]
+      operationId: setChannelNotifyLevel
+      summary: Update notification level for a channel
+      description: Sets or resets (`DEFAULT`) the caller's notification preference for the channel.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetNotifyLevelRequest'
+      responses:
+        '200':
+          description: Updated notification level
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotifyLevelDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/conversations/{id}/notify:
+    get:
+      tags: [Notifications]
+      operationId: getConversationNotifyLevel
+      summary: Get notification level for a conversation
+      description: Returns the caller's raw notification preference for the conversation.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Conversation notification level
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotifyLevelDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      tags: [Notifications]
+      operationId: setConversationNotifyLevel
+      summary: Update notification level for a conversation
+      description: Sets or resets (`DEFAULT`) the caller's notification preference for a direct or group conversation.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetNotifyLevelRequest'
+      responses:
+        '200':
+          description: Updated notification level
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotifyLevelDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/profile/notify-default:
+    get:
+      tags: [Notifications]
+      operationId: getAccountChannelNotifyDefault
+      summary: Get account-wide channel notification default
+      description: Returns the caller's default notification level for channels (`ALL`, `MENTIONS`, or `NONE`).
+      responses:
+        '200':
+          description: Account channel notification default
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotifyLevelDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [Notifications]
+      operationId: setAccountChannelNotifyDefault
+      summary: Update account-wide channel notification default
+      description: Updates the default notification level inherited by channels set to `DEFAULT`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetNotifyLevelRequest'
+      responses:
+        '200':
+          description: Updated account default
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotifyLevelDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/profile/notify-dm-default:
+    get:
+      tags: [Notifications]
+      operationId: getAccountDmNotifyDefault
+      summary: Get account-wide DM notification default
+      description: Returns the caller's default notification level for direct and group conversations (defaults to `ALL`).
+      responses:
+        '200':
+          description: Account DM notification default
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotifyLevelDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [Notifications]
+      operationId: setAccountDmNotifyDefault
+      summary: Update account-wide DM notification default
+      description: Updates the default notification level inherited by conversations set to `DEFAULT`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetNotifyLevelRequest'
+      responses:
+        '200':
+          description: Updated DM default
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotifyLevelDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/channels/{id}/email-notify:
+    get:
+      tags: [Notifications]
+      operationId: getChannelEmailNotify
+      summary: Get unread-email settings for a channel
+      description: Returns raw overrides and resolved effective wait delay / repeat cooldown (1..1440 min) for the channel.
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Channel email notification preferences
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailNotifyDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      tags: [Notifications]
+      operationId: setChannelEmailNotify
+      summary: Update unread-email settings for a channel
+      description: Configures per-channel unread-email override (`null` inherits account/server defaults).
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetChannelEmailNotifyRequest'
+      responses:
+        '200':
+          description: Updated channel email preferences
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailNotifyDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/profile/email-notify-default:
+    get:
+      tags: [Notifications]
+      operationId: getAccountEmailNotifyDefault
+      summary: Get account-wide unread-email preferences
+      description: Returns account-wide unread-email toggle, wait delay (default 15 min), and repeat cooldown (default 120 min) applying to channels and self-DMs.
+      responses:
+        '200':
+          description: Account email preferences
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailNotifyDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [Notifications]
+      operationId: setAccountEmailNotifyDefault
+      summary: Update account-wide unread-email preferences
+      description: Updates global unread-email enablement, wait delay (1..1440 min), and repeat cooldown (1..1440 min). Re-enabling seeds watermarks to prevent retroactive backlog emails.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetAccountEmailNotifyRequest'
+      responses:
+        '200':
+          description: Updated account email preferences
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmailNotifyDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ===========================================================================
+  # ONE-TIME SECRETS
+  # ===========================================================================
+  /api/secrets:
+    post:
+      tags: [One-Time Secrets]
+      operationId: createOneTimeSecret
+      summary: Store an end-to-end encrypted one-time secret
+      description: Stores client-encrypted ciphertext plus a verifier derived from the link key. The decryption key stays in the URL fragment and is never sent to the server.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSecretRequest'
+      responses:
+        '201':
+          description: Secret created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedSecretDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    get:
+      tags: [One-Time Secrets]
+      operationId: listMySecrets
+      summary: List one-time secrets you created
+      description: Returns paginated metadata (status, expiry, opener audit summary) for secrets created by the caller.
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, default: 0, minimum: 0 }
+      responses:
+        '200':
+          description: Paginated list of created secrets
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecretPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/secrets/{publicId}:
+    delete:
+      tags: [One-Time Secrets]
+      operationId: revokeOneTimeSecret
+      summary: Revoke an unopened one-time secret
+      description: Destroys ciphertext before it is opened.
+      parameters:
+        - name: publicId
+          in: path
+          required: true
+          schema: { type: string, example: "AbCdEfGhIjKlMnOpQrStUv" }
+      responses:
+        '200':
+          description: Updated secret metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecretView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/secrets/{publicId}/status:
+    post:
+      tags: [One-Time Secrets]
+      operationId: checkOneTimeSecretStatus
+      summary: Check secret availability (public key-holder route)
+      description: Verifies whether a secret link is still unopened without consuming it. Reachable signed out and exempt from CSRF; requires the 43-character base64url `verifier`.
+      security: []
+      parameters:
+        - name: publicId
+          in: path
+          required: true
+          schema: { type: string, example: "AbCdEfGhIjKlMnOpQrStUv" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SecretVerifierRequest'
+      responses:
+        '200':
+          description: Secret status metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  creatorName: { type: string }
+                  expiresAt: { type: string, format: date-time }
+                  audience: { type: string, enum: [SIGNED_IN, ANYONE] }
+                  signedIn: { type: boolean }
+                  displaySeconds: { type: integer }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          description: Secret has already been opened, expired, or revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecretGoneResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/secrets/{publicId}/open:
+    post:
+      tags: [One-Time Secrets]
+      operationId: openOneTimeSecret
+      summary: Open and burn a one-time secret (public key-holder route)
+      description: Atomically returns the encrypted payload once and erases it on the server. Reachable signed out for `ANYONE` secrets; requires authentication for `SIGNED_IN` secrets.
+      security: []
+      parameters:
+        - name: publicId
+          in: path
+          required: true
+          schema: { type: string, example: "AbCdEfGhIjKlMnOpQrStUv" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SecretVerifierRequest'
+      responses:
+        '200':
+          description: One-time encrypted payload (burnt on read)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  payload: { type: string, description: Base64url-encoded AES-GCM ciphertext }
+                  displaySeconds: { type: integer }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          description: Secret has already been opened, expired, or revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SecretGoneResponse'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  # ===========================================================================
+  # CALLS
+  # ===========================================================================
+  /api/calls/ice:
+    get:
+      tags: [Calls]
+      operationId: getCallIceConfig
+      summary: Fetch WebRTC ICE/TURN server configuration
+      description: Returns ephemeral TURN credentials and STUN/TURN server URLs for 1:1 WebRTC calls.
+      responses:
+        '200':
+          description: ICE server configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IceConfigDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ===========================================================================
+  # MARKDOWN & PASTE
+  # ===========================================================================
+  /api/preview:
+    post:
+      tags: [Markdown & Paste]
+      operationId: previewMarkdown
+      summary: Render Markdown preview HTML
+      description: Renders up to 8,000 characters of Markdown into sanitized HTML matching channel message rendering. Rate-limited to 60/min.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body:
+                  type: string
+                  maxLength: 8000
+                  example: "**Deploy** complete — see `changelog.md`."
+      responses:
+        '200':
+          description: Rendered HTML
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  html: { type: string }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/paste/markdown:
+    post:
+      tags: [Markdown & Paste]
+      operationId: convertRichPasteToMarkdown
+      summary: Convert rich HTML clipboard paste to Markdown
+      description: Converts pasted rich HTML (Word, Google Docs, web pages) into clean Markdown. Rate-limited to 30/min.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [html]
+              properties:
+                html:
+                  type: string
+                  example: "<p><strong>Release</strong> notes</p>"
+      responses:
+        '200':
+          description: Conversion result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  convert: { type: boolean }
+                  markdown: { type: [string, "null"] }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/link-previews/images/{key}:
+    get:
+      tags: [Attachments & Files]
+      operationId: getLinkPreviewImage
+      summary: Fetch a cached link-preview thumbnail
+      description: Serves the server's cached copy of an unfurled link preview's image (referenced by `LinkPreviewDto.imageUrl`). Rate-limited to 600/min and cached privately for 24 hours.
+      parameters:
+        - name: key
+          in: path
+          required: true
+          description: Opaque image key from `LinkPreviewDto.imageUrl`
+          schema: { type: string }
+      responses:
+        '200':
+          description: Cached preview image bytes
+          content:
+            image/*:
+              schema: { type: string, format: binary }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  # ===========================================================================
+  # SYSTEM & SESSION
+  # ===========================================================================
+  /api/session:
+    get:
+      tags: [System & Session]
+      operationId: getSessionStatus
+      summary: Check whether the current session is authenticated (public)
+      description: Always answers `200 OK` (never redirects to OIDC login) with `{ authenticated, username }` so browser tabs can detect expired sessions cleanly.
+      security: []
+      responses:
+        '200':
+          description: Session status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authenticated: { type: boolean }
+                  username: { type: [string, "null"] }
+
+  /api/about:
+    get:
+      tags: [System & Session]
+      operationId: getAboutInfo
+      summary: Get application build and license metadata
+      description: Returns application version, build time, and license metadata. Both `server` and `components` are populated only for callers holding live `ROLE_ADMIN` (and are `null` for non-admins).
+      responses:
+        '200':
+          description: Build and component metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AboutDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /branding/logo:
+    get:
+      tags: [System & Session]
+      operationId: getBrandingLogo
+      summary: Fetch custom workspace logo (public)
+      description: Serves the configured custom workspace logo image, or redirects (`302 Found` to `/img/logo.svg`) when using the default built-in emblem.
+      security: []
+      parameters:
+        - name: v
+          in: query
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Custom workspace logo image
+          content:
+            image/*:
+              schema: { type: string, format: binary }
+        '302':
+          description: No custom logo configured — redirects to `/img/logo.svg`
+          headers:
+            Location:
+              schema: { type: string, example: "/img/logo.svg" }
+        '304':
+          description: Not Modified (matching `ETag`)
+        '404':
+          description: Custom logo configured in settings but missing on disk
+
+  /actuator/health:
+    get:
+      tags: [System & Session]
+      operationId: getHealth
+      summary: Liveness and readiness health probe (public)
+      description: Spring Boot Actuator health endpoint for load balancers and systemd/container probes.
+      security: []
+      responses:
+        '200':
+          description: Application is UP
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: UP }
+        '503':
+          description: Application is DOWN or degraded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: DOWN }
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: ichat_<base64url>
+      description: |
+        Personal API key created under **Profile → API keys & MCP** (1, 7, or 30 day lifetime).
+        Pass as `Authorization: Bearer ichat_...`. Carries `ROLE_API_KEY` only (never `ROLE_ADMIN`) and is
+        refused on `/api/profile/api-keys/**`, `/ws/**`, and `/admin/**`.
+    KeycloakJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Stateless OAuth2/OIDC bearer JWT issued by Keycloak.
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: JSESSIONID
+      description: Browser OIDC session cookie (`SameSite=Strict`). Mutating requests also require the `X-XSRF-TOKEN` header matching the `XSRF-TOKEN` cookie.
+
+  parameters:
+    IdPath:
+      name: id
+      in: path
+      required: true
+      description: Numeric entity ID
+      schema:
+        type: string
+        example: "42"
+    MessageIdPath:
+      name: messageId
+      in: path
+      required: true
+      description: Numeric message ID
+      schema:
+        type: string
+        example: "1001"
+    PollIdPath:
+      name: pollId
+      in: path
+      required: true
+      description: Numeric poll ID
+      schema:
+        type: string
+        example: "12"
+    UsernamePath:
+      name: username
+      in: path
+      required: true
+      description: User handle (lowercase, without leading `@`)
+      schema:
+        type: string
+        example: alice
+    EmojiPath:
+      name: emoji
+      in: path
+      required: true
+      description: URL-encoded emoji glyph (e.g. `%F0%9F%91%8D` for 👍)
+      schema:
+        type: string
+        example: "👍"
+    UploadFilenameHeader:
+      name: X-Upload-Filename
+      in: header
+      required: true
+      description: Percent-encoded UTF-8 filename (e.g. `report%20q4.pdf`)
+      schema:
+        type: string
+        example: "report%20q4.pdf"
+    UploadCaptionHeader:
+      name: X-Upload-Caption
+      in: header
+      required: false
+      description: Optional percent-encoded UTF-8 Markdown caption (max 8,192 encoded chars)
+      schema:
+        type: string
+        example: "Q4%20summary"
+
+  responses:
+    BadRequest:
+      description: Validation error or invalid request parameters
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Unauthorized:
+      description: Missing, invalid, expired, or revoked credentials
+      headers:
+        WWW-Authenticate:
+          schema: { type: string, example: 'Bearer realm="intellistream-chat"' }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Forbidden:
+      description: 'Insufficient permissions, endpoint disallowed for API keys, or account suspended (`code: "account_suspended"`)'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    NotFound:
+      description: Resource not found (or not visible to the caller)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Conflict:
+      description: Conflicting resource state (e.g. duplicate channel slug or non-deletable file)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    PayloadTooLarge:
+      description: Upload exceeds per-file cap (`upload_too_large`) or account storage quota (`storage_quota_exceeded`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    RateLimited:
+      description: Sliding-window rate limit exceeded
+      headers:
+        Retry-After:
+          schema: { type: string, example: "30" }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    StorageUnavailable:
+      description: Attachment storage volume is full or unavailable
+      headers:
+        Retry-After:
+          schema: { type: string, example: "300" }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+  schemas:
+    ErrorEnvelope:
+      type: object
+      properties:
+        code: { type: string, example: bad_request }
+        message: { type: string, example: "Expiry must be 1, 7, or 30 days." }
+        traceId: { type: string, example: "a1b2c3d4" }
+        error: { type: string, example: "Expiry must be 1, 7, or 30 days." }
+
+    JsonRpcRequest:
+      type: object
+      required: [jsonrpc, method]
+      properties:
+        jsonrpc:
+          type: string
+          const: "2.0"
+        id:
+          description: Request correlation ID (string, number, or null). Omit for fire-and-forget notifications (`202 Accepted`).
+          oneOf:
+            - type: integer
+            - type: string
+            - type: "null"
+        method:
+          type: string
+          example: tools/call
+          description: Supported methods are `initialize`, `ping`, `tools/list`, `tools/call`, and `notifications/*`.
+        params:
+          type: object
+          additionalProperties: true
+
+    JsonRpcResponse:
+      type: object
+      required: [jsonrpc]
+      properties:
+        jsonrpc:
+          type: string
+          const: "2.0"
+        id:
+          oneOf:
+            - type: integer
+            - type: string
+            - type: "null"
+        result:
+          type: object
+          additionalProperties: true
+        error:
+          type: object
+          properties:
+            code: { type: integer, example: -32602 }
+            message: { type: string, example: "Unknown tool: nope" }
+
+    ApiKeyDto:
+      type: object
+      properties:
+        id: { type: string, example: "5" }
+        name: { type: string, example: "Claude Code agent" }
+        keyPrefix: { type: string, example: "ichat_9Xk2Lp" }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        lastUsedAt: { type: [string, "null"], format: date-time }
+        revokedAt: { type: [string, "null"], format: date-time }
+        status: { type: string, enum: [ACTIVE, EXPIRED, REVOKED] }
+
+    CreateApiKeyRequest:
+      type: object
+      required: [name, expiryDays]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: "CI deploy notifier"
+        expiryDays:
+          type: integer
+          enum: [1, 7, 30]
+          example: 7
+
+    CreatedApiKeyDto:
+      type: object
+      properties:
+        key:
+          $ref: '#/components/schemas/ApiKeyDto'
+        token:
+          type: string
+          description: Full plaintext API key (`ichat_...`). Returned **only once** at creation.
+          example: "ichat_9Xk2LpQ7mN4vR8sT1wY3zA5bC6dE7fG8hI9jK0lM1nO"
+
+    ChannelType:
+      type: string
+      enum: [PUBLIC, PRIVATE]
+
+    ChannelRole:
+      type: string
+      enum: [MEMBER, ADMIN]
+
+    NotificationLevel:
+      type: string
+      enum: [DEFAULT, ALL, MENTIONS, NONE]
+
+    ConversationType:
+      type: string
+      enum: [DIRECT, GROUP]
+
+    PresenceKind:
+      type: string
+      enum: [ACTIVE, AWAY, DND, OFFLINE]
+
+    ChannelDto:
+      type: object
+      properties:
+        id: { type: string, example: "42" }
+        slug: { type: string, example: "deployments" }
+        name: { type: string, example: "Deployments" }
+        description: { type: [string, "null"], example: "Production release notifications" }
+        type: { $ref: '#/components/schemas/ChannelType' }
+        createdAt: { type: string, format: date-time }
+        archived: { type: boolean }
+        archivedAt: { type: [string, "null"], format: date-time }
+        archivedBy: { type: [string, "null"] }
+
+    ChannelBrowseDto:
+      type: object
+      properties:
+        id: { type: string }
+        slug: { type: string }
+        name: { type: string }
+        description: { type: [string, "null"] }
+        memberCount: { type: integer, format: int64 }
+        joined: { type: boolean }
+
+    ChannelSidebarDto:
+      type: object
+      properties:
+        id: { type: string }
+        slug: { type: string }
+        name: { type: string }
+        type: { $ref: '#/components/schemas/ChannelType' }
+        joined: { type: boolean }
+        favourite: { type: boolean }
+        unreadCount: { type: integer, format: int64 }
+        mentionCount: { type: integer, format: int64 }
+        notifyLevel: { $ref: '#/components/schemas/NotificationLevel' }
+
+    CreateChannelRequest:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string, maxLength: 120, example: "Deployments" }
+        description: { type: [string, "null"], maxLength: 500 }
+        type: { $ref: '#/components/schemas/ChannelType' }
+
+    UpdateChannelRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 120 }
+        description: { type: [string, "null"], maxLength: 500 }
+
+    InviteRequest:
+      type: object
+      required: [username]
+      properties:
+        username: { type: string, example: bob }
+
+    SetMemberRoleRequest:
+      type: object
+      required: [role]
+      properties:
+        role: { $ref: '#/components/schemas/ChannelRole' }
+
+    SetFavouriteRequest:
+      type: object
+      required: [favourite]
+      properties:
+        favourite: { type: boolean }
+
+    ChannelMemberDto:
+      type: object
+      properties:
+        username: { type: string }
+        displayName: { type: string }
+        hasAvatar: { type: boolean }
+        avatarVersion: { type: integer, format: int64 }
+        role: { $ref: '#/components/schemas/ChannelRole' }
+        admin: { type: boolean }
+        joinedAt: { type: string, format: date-time }
+
+    SendMessageRequest:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          example: "Deployment **v2.4.0** succeeded!"
+        clientId:
+          type: [string, "null"]
+          description: Optional client-generated correlation token echoed on STOMP broadcasts.
+
+    EditMessageRequest:
+      type: object
+      required: [body]
+      properties:
+        body: { type: string, minLength: 1, maxLength: 8000 }
+
+    ReactionRequest:
+      type: object
+      required: [emoji]
+      properties:
+        emoji: { type: string, minLength: 1, maxLength: 64, example: "🚀" }
+
+    ForwardMessageRequest:
+      type: object
+      properties:
+        channelId: { type: [string, "null"], description: Target channel ID (provide either `channelId` or `conversationId`) }
+        conversationId: { type: [string, "null"], description: Target conversation ID }
+        comment: { type: [string, "null"], maxLength: 2000 }
+        acknowledgeDisclosure:
+          type: boolean
+          default: false
+          description: Must be `true` when forwarding a message out of a private channel to confirm disclosure.
+
+    AttachmentDto:
+      type: object
+      properties:
+        id: { type: string }
+        filename: { type: string, example: "report.pdf" }
+        contentType: { type: string, example: "application/pdf" }
+        sizeBytes: { type: integer, format: int64 }
+        downloadUrl:
+          type: [string, "null"]
+          example: "/api/attachments/64/download"
+          description: Download path, or `null` for a deleted attachment tombstone.
+        previewUrl: { type: [string, "null"] }
+        previewKind: { type: [string, "null"], enum: [markdown, html, null] }
+        createdAt: { type: string, format: date-time }
+        deletedAt: { type: [string, "null"], format: date-time }
+        deletedBy: { type: [string, "null"] }
+        videoType: { type: [string, "null"], description: "Playable video MIME type when applicable, or `null`." }
+
+    ReactionGroupDto:
+      type: object
+      properties:
+        emoji: { type: string, example: "👍" }
+        count: { type: integer, format: int64 }
+        mine: { type: boolean }
+        usernames:
+          type: array
+          items: { type: string }
+
+    VideoRef:
+      type: object
+      properties:
+        provider: { type: string, enum: [YouTube, Vimeo], example: "YouTube" }
+        embedUrl: { type: string, format: uri }
+        orientation:
+          type: [string, "null"]
+          enum: [vertical, null]
+          description: "`vertical` for 9:16 YouTube Shorts; `null` for standard 16:9 videos."
+
+    LinkPreviewDto:
+      type: object
+      properties:
+        url: { type: string, format: uri }
+        title: { type: [string, "null"] }
+        description: { type: [string, "null"] }
+        siteName: { type: [string, "null"] }
+        imageUrl: { type: [string, "null"] }
+        video:
+          oneOf:
+            - $ref: '#/components/schemas/VideoRef'
+            - type: "null"
+
+    PollOptionDto:
+      type: object
+      properties:
+        id: { type: string }
+        position: { type: integer }
+        label: { type: string }
+        voteCount: { type: integer }
+
+    PollDto:
+      type: object
+      properties:
+        id: { type: string }
+        question: { type: string }
+        options:
+          type: array
+          items: { $ref: '#/components/schemas/PollOptionDto' }
+        myVoteOptionId: { type: [string, "null"] }
+        totalVoters: { type: integer }
+
+    CastVoteRequest:
+      type: object
+      required: [optionId]
+      properties:
+        optionId: { type: string, example: "3" }
+
+    MessageDto:
+      type: object
+      properties:
+        id: { type: string, example: "1042" }
+        channelId: { type: string, example: "42" }
+        parentId: { type: [string, "null"] }
+        authorUsername: { type: string, example: alice }
+        authorDisplayName: { type: string, example: "Alice Anderson" }
+        authorHasAvatar: { type: boolean }
+        authorAvatarVersion: { type: integer, format: int64 }
+        bodyMarkdown: { type: string }
+        bodyHtml: { type: string }
+        createdAt: { type: string, format: date-time }
+        editedAt: { type: [string, "null"], format: date-time }
+        attachments:
+          type: array
+          items: { $ref: '#/components/schemas/AttachmentDto' }
+        reactions:
+          type: array
+          items: { $ref: '#/components/schemas/ReactionGroupDto' }
+        replyCount: { type: integer, format: int64 }
+        mentions:
+          type: array
+          items: { type: string }
+        poll:
+          oneOf:
+            - $ref: '#/components/schemas/PollDto'
+            - type: "null"
+        threadParticipants:
+          type: array
+          items: { type: string }
+        pinnedAt: { type: [string, "null"], format: date-time }
+        pinnedByUsername: { type: [string, "null"] }
+        linkPreview:
+          oneOf:
+            - $ref: '#/components/schemas/LinkPreviewDto'
+            - type: "null"
+
+    ThreadDto:
+      type: object
+      properties:
+        parent: { $ref: '#/components/schemas/MessageDto' }
+        replies:
+          type: array
+          items: { $ref: '#/components/schemas/MessageDto' }
+
+    ConversationDto:
+      type: object
+      properties:
+        id: { type: string, example: "7" }
+        type: { $ref: '#/components/schemas/ConversationType' }
+        title: { type: [string, "null"], example: "You" }
+        otherUsername: { type: [string, "null"] }
+        otherDisplayName: { type: [string, "null"] }
+        otherHasAvatar: { type: boolean }
+        otherAvatarVersion: { type: integer, format: int64 }
+        unreadCount: { type: integer, format: int64 }
+        notifyLevel: { $ref: '#/components/schemas/NotificationLevel' }
+
+    StartDirectRequest:
+      type: object
+      required: [username]
+      properties:
+        username: { type: string, example: bob }
+
+    CreateGroupRequest:
+      type: object
+      required: [title, members]
+      properties:
+        title: { type: string, maxLength: 120, example: "Incident Response" }
+        members:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { type: string }
+
+    AddGroupMemberRequest:
+      type: object
+      required: [username]
+      properties:
+        username: { type: string, example: carol }
+
+    ConversationMemberDto:
+      type: object
+      properties:
+        username: { type: string }
+        displayName: { type: string }
+        hasAvatar: { type: boolean }
+        avatarVersion: { type: integer, format: int64 }
+        admin: { type: boolean }
+        joinedAt: { type: string, format: date-time }
+
+    ConversationMessageDto:
+      type: object
+      properties:
+        id: { type: string, example: "311" }
+        conversationId: { type: string, example: "7" }
+        parentId: { type: [string, "null"] }
+        authorUsername: { type: string }
+        authorDisplayName: { type: string }
+        authorHasAvatar: { type: boolean }
+        authorAvatarVersion: { type: integer, format: int64 }
+        bodyMarkdown: { type: string }
+        bodyHtml: { type: string }
+        createdAt: { type: string, format: date-time }
+        editedAt: { type: [string, "null"], format: date-time }
+        replyCount: { type: integer, format: int64 }
+        threadParticipants:
+          type: array
+          items: { type: string }
+        attachments:
+          type: array
+          items: { $ref: '#/components/schemas/AttachmentDto' }
+        reactions:
+          type: array
+          items: { $ref: '#/components/schemas/ReactionGroupDto' }
+        linkPreview:
+          oneOf:
+            - $ref: '#/components/schemas/LinkPreviewDto'
+            - type: "null"
+
+    ConversationThreadDto:
+      type: object
+      properties:
+        parent: { $ref: '#/components/schemas/ConversationMessageDto' }
+        replies:
+          type: array
+          items: { $ref: '#/components/schemas/ConversationMessageDto' }
+
+    MarkdownPreviewDto:
+      type: object
+      properties:
+        filename: { type: string }
+        html: { type: string }
+        truncated: { type: boolean }
+
+    HtmlPreviewDto:
+      type: object
+      properties:
+        filename: { type: string }
+        source: { type: string }
+        truncated: { type: boolean }
+
+    ChannelFileDto:
+      type: object
+      properties:
+        id: { type: string }
+        filename: { type: string }
+        contentType: { type: string }
+        sizeBytes: { type: integer, format: int64 }
+        createdAt: { type: string, format: date-time }
+        downloadUrl: { type: string }
+        messageUrl: { type: string }
+        uploaderUsername: { type: string }
+        uploaderDisplayName: { type: string }
+        uploaderHasAvatar: { type: boolean }
+        uploaderAvatarVersion: { type: integer, format: int64 }
+
+    ChannelFilePage:
+      type: object
+      properties:
+        files:
+          type: array
+          items: { $ref: '#/components/schemas/ChannelFileDto' }
+        total: { type: integer, format: int64 }
+        page: { type: integer }
+        pageSize: { type: integer }
+        hasMore: { type: boolean }
+
+    UserFileDto:
+      type: object
+      properties:
+        scope: { type: string, enum: [channel, conversation] }
+        id: { type: string }
+        filename: { type: string }
+        contentType: { type: string }
+        sizeBytes: { type: integer, format: int64 }
+        createdAt: { type: string, format: date-time }
+        downloadUrl: { type: string }
+        locationLabel: { type: string }
+        locationUrl: { type: [string, "null"] }
+        locationKind: { type: string, enum: [channel, group, direct] }
+        deletable: { type: boolean }
+        blockedReason: { type: [string, "null"] }
+
+    UserFilePage:
+      type: object
+      properties:
+        files:
+          type: array
+          items: { $ref: '#/components/schemas/UserFileDto' }
+        total: { type: integer, format: int64 }
+        totalBytes: { type: integer, format: int64 }
+        quotaUsedBytes: { type: integer, format: int64 }
+        quotaBytes: { type: integer, format: int64 }
+        page: { type: integer }
+        pageSize: { type: integer }
+        hasMore: { type: boolean }
+
+    SearchHitDto:
+      type: object
+      properties:
+        id: { type: string }
+        scope: { type: string, enum: [channel, conversation] }
+        channelId: { type: [string, "null"] }
+        channelName: { type: [string, "null"] }
+        channelJoined: { type: boolean }
+        conversationId: { type: [string, "null"] }
+        conversationType: { type: [string, "null"], enum: [DIRECT, GROUP, null] }
+        conversationTitle: { type: [string, "null"] }
+        url: { type: string }
+        authorUsername: { type: string }
+        authorDisplayName: { type: string }
+        authorHasAvatar: { type: boolean }
+        authorAvatarVersion: { type: integer, format: int64 }
+        bodyMarkdown: { type: string }
+        bodyHtml: { type: string }
+        bodySnippet: { type: [string, "null"] }
+        matchedFilenames:
+          type: array
+          items: { type: string }
+        createdAt: { type: string, format: date-time }
+        editedAt: { type: [string, "null"], format: date-time }
+
+    SavedMessageDto:
+      type: object
+      properties:
+        saveId: { type: string }
+        savedAt: { type: string, format: date-time }
+        kind: { type: string, enum: [channel, conversation] }
+        messageId: { type: string }
+        channelId: { type: [string, "null"] }
+        channelName: { type: [string, "null"] }
+        channelArchived: { type: boolean }
+        channelPrivate: { type: boolean }
+        conversationId: { type: [string, "null"] }
+        conversationTitle: { type: [string, "null"] }
+        url: { type: [string, "null"] }
+        authorUsername: { type: [string, "null"] }
+        authorDisplayName: { type: [string, "null"] }
+        createdAt: { type: [string, "null"], format: date-time }
+        editedAt: { type: [string, "null"], format: date-time }
+        bodyHtml: { type: [string, "null"] }
+        readable: { type: boolean }
+
+    MentionInboxItemDto:
+      type: object
+      properties:
+        messageId: { type: string }
+        channelId: { type: string }
+        channelSlug: { type: string }
+        channelName: { type: string }
+        authorUsername: { type: string }
+        authorDisplayName: { type: string }
+        snippet: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    MentionCandidateDto:
+      type: object
+      properties:
+        kind: { type: string, enum: [user, broadcast] }
+        username: { type: string }
+        displayName: { type: [string, "null"] }
+        member: { type: boolean }
+        hasAvatar: { type: boolean }
+        avatarVersion: { type: integer, format: int64 }
+        notifyCount: { type: integer }
+
+    UserProfileDto:
+      type: object
+      properties:
+        username: { type: string }
+        displayName: { type: string }
+        createdAt: { type: string, format: date-time }
+        lastActiveAt: { type: [string, "null"], format: date-time }
+        hasAvatar: { type: boolean }
+        avatarVersion: { type: integer, format: int64 }
+        admin: { type: boolean }
+
+    UserSearchResultDto:
+      type: object
+      properties:
+        username: { type: string }
+        displayName: { type: string }
+        hasAvatar: { type: boolean }
+        avatarVersion: { type: integer, format: int64 }
+        createdAt: { type: string, format: date-time }
+
+    PresenceDto:
+      type: object
+      properties:
+        username: { type: string }
+        online: { type: boolean }
+        kind: { $ref: '#/components/schemas/PresenceKind' }
+        statusEmoji: { type: [string, "null"] }
+        statusText: { type: [string, "null"] }
+        statusClearAt: { type: [string, "null"], format: date-time }
+
+    SetStatusRequest:
+      type: object
+      properties:
+        emoji: { type: [string, "null"], example: "🚀" }
+        text: { type: [string, "null"], example: "Deploying release" }
+        clearAt: { type: [string, "null"], format: date-time }
+
+    SetPresenceKindRequest:
+      type: object
+      required: [kind]
+      properties:
+        kind: { $ref: '#/components/schemas/PresenceKind' }
+
+    NotifyLevelDto:
+      type: object
+      properties:
+        level: { $ref: '#/components/schemas/NotificationLevel' }
+
+    SetNotifyLevelRequest:
+      type: object
+      required: [level]
+      properties:
+        level: { $ref: '#/components/schemas/NotificationLevel' }
+
+    EmailNotifyDto:
+      type: object
+      properties:
+        enabled: { type: [boolean, "null"] }
+        delayMinutes: { type: [integer, "null"] }
+        repeatMinutes: { type: [integer, "null"] }
+        effectiveEnabled: { type: boolean }
+        effectiveDelayMinutes: { type: integer }
+        effectiveRepeatMinutes: { type: integer }
+        serverDefaultDelayMinutes: { type: integer }
+        serverDefaultRepeatMinutes: { type: integer }
+        mailConfigured: { type: boolean }
+
+    SetChannelEmailNotifyRequest:
+      type: object
+      properties:
+        enabled: { type: [boolean, "null"] }
+        delayMinutes: { type: [integer, "null"], minimum: 1, maximum: 1440 }
+        repeatMinutes: { type: [integer, "null"], minimum: 1, maximum: 1440 }
+
+    SetAccountEmailNotifyRequest:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+        delayMinutes: { type: [integer, "null"], minimum: 1, maximum: 1440 }
+        repeatMinutes: { type: [integer, "null"], minimum: 1, maximum: 1440 }
+
+    CreateSecretRequest:
+      type: object
+      required: [payload, verifier, lifetimeSeconds]
+      properties:
+        payload: { type: string, maxLength: 1000000, description: Base64url-encoded AES-GCM ciphertext }
+        verifier: { type: string, maxLength: 64, description: 43-character base64url verifier derived from link key }
+        label:
+          type: [string, "null"]
+          maxLength: 400
+          description: Optional note shown only to the creator (at most 80 characters after collapsing whitespace; raw field bound capped at 400 chars).
+        lifetimeSeconds:
+          type: integer
+          format: int64
+          example: 86400
+          description: Must match one of the workspace's configured `ichat.secrets.lifetimes` durations (defaults to `3600` = 1h, `86400` = 1d, or `604800` = 7d).
+        audience:
+          type: [string, "null"]
+          enum: [SIGNED_IN, ANYONE, null]
+          description: Who may open the secret; defaults to `SIGNED_IN` when omitted or `null`.
+
+    CreatedSecretDto:
+      type: object
+      properties:
+        publicId: { type: string }
+        expiresAt: { type: string, format: date-time }
+
+    SecretState:
+      type: string
+      enum: [WAITING, OPENED, EXPIRED, REVOKED]
+
+    SecretView:
+      type: object
+      properties:
+        publicId: { type: string }
+        label: { type: [string, "null"] }
+        state: { $ref: '#/components/schemas/SecretState' }
+        audience: { type: string, enum: [SIGNED_IN, ANYONE] }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        openedAt: { type: [string, "null"], format: date-time }
+        openedByName: { type: [string, "null"] }
+        openedAnonymously: { type: boolean }
+        openedIp: { type: [string, "null"] }
+        openedClient: { type: [string, "null"] }
+        revokedAt: { type: [string, "null"], format: date-time }
+
+    SecretGoneResponse:
+      type: object
+      properties:
+        code: { type: string, example: "gone" }
+        state: { $ref: '#/components/schemas/SecretState' }
+        endedAt: { type: [string, "null"], format: date-time }
+
+    SecretPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SecretView' }
+        page: { type: integer }
+        hasMore: { type: boolean }
+
+    SecretVerifierRequest:
+      type: object
+      required: [verifier]
+      properties:
+        verifier:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          example: "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE"
+
+    IceServerDto:
+      type: object
+      properties:
+        urls:
+          type: array
+          items: { type: string }
+        username: { type: [string, "null"] }
+        credential: { type: [string, "null"] }
+
+    IceConfigDto:
+      type: object
+      properties:
+        available: { type: boolean }
+        video: { type: boolean }
+        iceTransportPolicy: { type: string }
+        iceServers:
+          type: array
+          items: { $ref: '#/components/schemas/IceServerDto' }
+
+    AboutServerInfo:
+      type: object
+      properties:
+        javaVersion: { type: string }
+        javaVendor: { type: string }
+        jvm: { type: string }
+        os: { type: string }
+        arch: { type: string }
+        availableProcessors: { type: integer }
+        maxHeapMb: { type: integer, format: int64 }
+        uptimeSeconds: { type: integer, format: int64 }
+        timeZone: { type: string }
+
+    AboutComponent:
+      type: object
+      properties:
+        name: { type: string }
+        version: { type: [string, "null"] }
+
+    AboutDto:
+      type: object
+      properties:
+        name: { type: string, example: "IntelliStream Chat" }
+        version: { type: string, example: "1.0.0" }
+        buildTime: { type: [string, "null"], format: date-time }
+        license: { type: string, example: "Apache-2.0" }
+        licenseUrl: { type: string, format: uri }
+        copyright: { type: string }
+        server:
+          oneOf:
+            - $ref: '#/components/schemas/AboutServerInfo'
+            - type: "null"
+        components:
+          type: [array, "null"]
+          items:
+            $ref: '#/components/schemas/AboutComponent'

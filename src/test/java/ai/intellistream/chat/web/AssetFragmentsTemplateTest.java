@@ -253,6 +253,11 @@ class AssetFragmentsTemplateTest {
             assertThat(adminHtml).contains("Admin · IntelliStream Chat");
 
             // 5. profile.html
+            var apiKeySample = new ai.intellistream.chat.web.dto.ApiKeyDto(
+                    1L, "Claude agent", "ichat_123456",
+                    Instant.parse("2026-03-01T10:00:00Z"),
+                    Instant.parse("2026-03-08T10:00:00Z"),
+                    null, null, "ACTIVE");
             var profileHtml = holder.render("profile", Map.ofEntries(
                     Map.entry("me", meLight),
                     Map.entry("themes", UserService.ALLOWED_THEMES),
@@ -263,10 +268,36 @@ class AssetFragmentsTemplateTest {
                     Map.entry("hourCycles", HourCycle.values()),
                     Map.entry("dateStyles", DateStyle.values()),
                     Map.entry("emailNotifyDefault", emailNotifySample),
+                    Map.entry("apiKeysEnabled", true),
+                    Map.entry("mcpEnabled", true),
+                    Map.entry("apiDocsEnabled", true),
+                    Map.entry("apiKeys", List.of(apiKeySample)),
                     Map.entry("sampleNow", Instant.parse("2026-03-04T10:15:30Z"))));
             assertThat(profileHtml)
                     .contains("Profile · IntelliStream Chat")
-                    .contains("email-notify-default-form");
+                    .contains("email-notify-default-form")
+                    .contains("api-key-create-form")
+                    .contains("Claude agent")
+                    .contains("/api-docs");
+
+            var profileNoDocsHtml = holder.render("profile", Map.ofEntries(
+                    Map.entry("me", meLight),
+                    Map.entry("themes", UserService.ALLOWED_THEMES),
+                    Map.entry("zones", List.of("UTC")),
+                    Map.entry("effectiveZone", "UTC"),
+                    Map.entry("zoneSource", "default"),
+                    Map.entry("zoneIsChosen", false),
+                    Map.entry("hourCycles", HourCycle.values()),
+                    Map.entry("dateStyles", DateStyle.values()),
+                    Map.entry("emailNotifyDefault", emailNotifySample),
+                    Map.entry("apiKeysEnabled", true),
+                    Map.entry("mcpEnabled", true),
+                    Map.entry("apiDocsEnabled", false),
+                    Map.entry("apiKeys", List.of(apiKeySample)),
+                    Map.entry("sampleNow", Instant.parse("2026-03-04T10:15:30Z"))));
+            assertThat(profileNoDocsHtml)
+                    .doesNotContain("/api-docs")
+                    .doesNotContain("/openapi.yaml");
 
             // 6. files.html
             var usage = new StorageQuotaService.Usage(1L, "alice", "Alice A", 1024L, null, 2_147_483_648L);
@@ -307,6 +338,17 @@ class AssetFragmentsTemplateTest {
             // 11. landing.html
             var landingHtml = holder.render("landing", Map.of());
             assertThat(landingHtml).contains("Sign in with Keycloak");
+
+            // 12. api-docs.html (Redoc interactive API reference — no inline <script>)
+            var apiDocsHtml = holder.render("api-docs", Map.of());
+            assertThat(apiDocsHtml)
+                    .contains("id=\"redoc-container\"")
+                    .contains("/js/vendor/redoc.standalone.js?v=2.5.4")
+                    .contains(unbundled ? "/js/api-docs.js" : "/js/api-docs.bundle.min.js")
+                    .contains(".to-logo-ring")
+                    .contains(".to-logo-thread")
+                    .contains(".to-logo-core")
+                    .contains(".to-logo-bead");
 
             // Ensure every non-fragment template on disk (including any future subdirectories such
             // as templates/error/*.html) was ACTUALLY rendered above — not merely listed in a set.

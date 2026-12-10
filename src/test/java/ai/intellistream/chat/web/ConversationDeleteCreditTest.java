@@ -113,6 +113,13 @@ class ConversationDeleteCreditTest {
         verify(attachments, never()).deleteFiles(any());
     }
 
+    @Test
+    void conversationRestControllerInitializesWithoutAmbiguousMappings() {
+        org.assertj.core.api.Assertions.assertThat(
+                org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller).build())
+                .isNotNull();
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private void dmWithAttachments(long... sizes) {

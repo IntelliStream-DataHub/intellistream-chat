@@ -41,7 +41,7 @@ import java.util.UUID;
  * a user-reported error with a log line. Internal exception messages — which sometimes
  * include row IDs or user-supplied input — are not echoed back.
  */
-@RestControllerAdvice(basePackages = "ai.intellistream.chat.web")
+@RestControllerAdvice(basePackages = {"ai.intellistream.chat.web", "ai.intellistream.chat.mcp"})
 public class ApiExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);

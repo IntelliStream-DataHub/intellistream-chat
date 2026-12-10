@@ -129,4 +129,34 @@ class EmailNotificationFormatterTest {
                 "");
         assertThat(fallback.subject()).isEqualTo("[IntelliStream Chat] 1 unread in #channel");
     }
+
+    @Test
+    void formatsSelfDirectMessageWithConversationUrlAndNoHashPrefix() {
+        var snippets = List.of(
+                new EmailNotificationFormatter.Snippet("Alice", "alice", "Build #42 finished!",
+                        Instant.parse("2026-12-09T12:00:00Z")));
+        var email = EmailNotificationFormatter.formatSelfDirectMessage(
+                MailProperties.DEFAULT_SUBJECT,
+                "IntelliStream Chat",
+                77L,
+                1L,
+                snippets,
+                ZoneId.of("UTC"),
+                "https://chat.example.com");
+
+        assertThat(email.subject())
+                .isEqualTo("[IntelliStream Chat] 1 unread in Direct message (You)")
+                .doesNotContain("#Direct message");
+        assertThat(email.textBody())
+                .contains("1 unread message in Direct message (You)")
+                .contains("Build #42 finished!")
+                .contains("https://chat.example.com/conversations/77")
+                .contains("in your Profile")
+                .doesNotContain("Channel settings");
+        assertThat(email.htmlBody())
+                .contains("https://chat.example.com/conversations/77")
+                .contains("Open Direct message (You)")
+                .contains("in your Profile")
+                .doesNotContain("Channel settings");
+    }
 }

@@ -18,16 +18,20 @@ package ai.intellistream.chat.moderation;
 
 import ai.intellistream.chat.domain.AdminAudit;
 import ai.intellistream.chat.domain.User;
+import ai.intellistream.chat.repository.ApiKeyRepository;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.time.Instant;
 import java.util.Objects;
 
 /**
@@ -101,17 +105,29 @@ public class BanService {
     private final SuspensionRegistry suspensions;
     private final SuspendedSessionEvictor evictor;
     private final KeycloakAdminClient keycloak;
+    private final ObjectProvider<ApiKeyRepository> apiKeysProvider;
+
+    @Autowired
+    public BanService(UserRepository users,
+                      AuditService audit,
+                      SuspensionRegistry suspensions,
+                      SuspendedSessionEvictor evictor,
+                      KeycloakAdminClient keycloak,
+                      ObjectProvider<ApiKeyRepository> apiKeysProvider) {
+        this.users = users;
+        this.audit = audit;
+        this.suspensions = suspensions;
+        this.evictor = evictor;
+        this.keycloak = keycloak;
+        this.apiKeysProvider = apiKeysProvider;
+    }
 
     public BanService(UserRepository users,
                       AuditService audit,
                       SuspensionRegistry suspensions,
                       SuspendedSessionEvictor evictor,
                       KeycloakAdminClient keycloak) {
-        this.users = users;
-        this.audit = audit;
-        this.suspensions = suspensions;
-        this.evictor = evictor;
-        this.keycloak = keycloak;
+        this(users, audit, suspensions, evictor, keycloak, null);
     }
 
     /**
@@ -148,6 +164,13 @@ public class BanService {
 
         managed.suspend(admin, truncate(note));
         users.save(managed);
+
+        // Permanently revoke any active personal API keys so a suspended account's keys cannot
+        // silently resume working if the account is ever restored later.
+        var apiKeys = apiKeysProvider == null ? null : apiKeysProvider.getIfAvailable();
+        if (apiKeys != null) {
+            apiKeys.revokeAllForUser(managed.getId(), Instant.now());
+        }
 
         int closed = evictor.closeAllFor(managed.getId());
         // Best-effort, and last: everything above has already taken effect if this hangs or fails.

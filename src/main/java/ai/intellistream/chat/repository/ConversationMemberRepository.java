@@ -139,4 +139,109 @@ public interface ConversationMemberRepository extends JpaRepository<Conversation
     @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true)
     @org.springframework.data.jpa.repository.Query(value = "insert into conversation_members (conversation_id, user_id) values (:conversationId, :userId) on conflict (conversation_id, user_id) do nothing", nativeQuery = true)
     void insertMemberIgnore(@org.springframework.data.repository.query.Param("conversationId") Long conversationId, @org.springframework.data.repository.query.Param("userId") Long userId);
+
+    /**
+     * Find self-direct conversations ("You") with overdue unread messages (e.g. from an AI agent
+     * notifying the owner via MCP or a fired {@code /remind me}) that qualify for an unread-email
+     * notification as of {@code now}.
+     *
+     * <p>Honours the user's account email toggle, delay and repeat cooldown, mute setting
+     * ({@code notify_level <> 'NONE'}), suspension flag, and lookback cutoff — mirroring
+     * {@code ChannelMemberRepository.findDueEmailNotifications}.
+     */
+    @Query(value = """
+            with active_self_convs as (
+                select distinct msg.conversation_id
+                  from conversation_messages msg
+                 where msg.created_at > cast(:lookbackCutoff as timestamptz)
+            ),
+            eligible as (
+                select cm.id as member_id,
+                       c.id as conversation_id,
+                       u.id as user_id,
+                       btrim(u.email) as user_email,
+                       u.zone_id as zone_id,
+                       u.detected_zone_id as detected_zone_id,
+                       u.oidc_zone_id as oidc_zone_id,
+                       greatest(
+                           coalesce(cm.last_read_at, '-infinity'::timestamptz),
+                           coalesce(cm.last_email_message_at, '-infinity'::timestamptz),
+                           cast(:lookbackCutoff as timestamptz)
+                       ) as watermark,
+                       coalesce(u.email_notify_delay_minutes, :defaultDelayMinutes) as eff_delay,
+                       coalesce(u.email_notify_repeat_minutes, :defaultRepeatMinutes) as eff_repeat,
+                       cm.last_email_notified_at as last_notified_at,
+                       cm.last_read_at as last_read_at
+                  from active_self_convs ac
+                  join conversations c on c.id = ac.conversation_id
+                  join conversation_members cm on cm.conversation_id = c.id
+                  join users u on u.id = cm.user_id
+                 where c.type = 'DIRECT'
+                   and c.dm_key = cast(u.id as text) || ':' || cast(u.id as text)
+                   and u.suspended_at is null
+                   and u.email is not null
+                   and btrim(u.email) <> ''
+                   and u.email_notify_enabled = true
+                   and (case when cm.notify_level = 'DEFAULT' then u.notify_dm_default else cm.notify_level end) <> 'NONE'
+            )
+            select e.member_id,
+                   e.conversation_id,
+                   e.user_id,
+                   e.user_email,
+                   e.zone_id,
+                   e.detected_zone_id,
+                   e.oidc_zone_id,
+                   e.watermark,
+                   count(msg.id) as unread_count,
+                   min(msg.created_at) as oldest_unread_at,
+                   max(msg.created_at) as newest_unread_at
+              from eligible e
+              join conversation_messages msg on msg.conversation_id = e.conversation_id
+             where msg.created_at > e.watermark
+               and (
+                   e.last_notified_at is null
+                   or (e.last_read_at is not null and e.last_read_at >= e.last_notified_at)
+                   or e.last_notified_at <= cast(:now as timestamptz) - make_interval(mins => e.eff_repeat)
+               )
+             group by e.member_id, e.conversation_id, e.user_id, e.user_email,
+                      e.zone_id, e.detected_zone_id, e.oidc_zone_id,
+                      e.watermark, e.eff_delay
+            having min(msg.created_at) <= cast(:now as timestamptz) - make_interval(mins => e.eff_delay)
+             order by min(msg.created_at) asc
+             limit :batchSize
+            """, nativeQuery = true)
+    List<Object[]> findDueSelfDmEmailNotifications(@Param("now") java.time.Instant now,
+                                                   @Param("lookbackCutoff") java.time.Instant lookbackCutoff,
+                                                   @Param("defaultDelayMinutes") int defaultDelayMinutes,
+                                                   @Param("defaultRepeatMinutes") int defaultRepeatMinutes,
+                                                   @Param("batchSize") int batchSize);
+
+    @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update ConversationMember cm
+               set cm.lastEmailNotifiedAt = case
+                       when cm.lastEmailNotifiedAt is null or cm.lastEmailNotifiedAt < :notifiedAt
+                       then :notifiedAt else cm.lastEmailNotifiedAt end,
+                   cm.lastEmailMessageAt = case
+                       when cm.lastEmailMessageAt is null or cm.lastEmailMessageAt < :newestMessageAt
+                       then :newestMessageAt else cm.lastEmailMessageAt end
+             where cm.id = :memberId
+            """)
+    int stampEmailNotified(@Param("memberId") Long memberId,
+                           @Param("notifiedAt") java.time.Instant notifiedAt,
+                           @Param("newestMessageAt") java.time.Instant newestMessageAt);
+
+    /**
+     * Seed watermark on all conversation memberships for {@code userId} when the user re-enables
+     * email globally so stale self-DM backlog from while disabled is not retroactively emailed.
+     */
+    @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update ConversationMember cm
+               set cm.lastEmailMessageAt = :at
+             where cm.user.id = :userId
+               and (cm.lastEmailMessageAt is null or cm.lastEmailMessageAt < :at)
+            """)
+    int seedEmailWatermarkForUser(@Param("userId") Long userId,
+                                  @Param("at") java.time.Instant at);
 }

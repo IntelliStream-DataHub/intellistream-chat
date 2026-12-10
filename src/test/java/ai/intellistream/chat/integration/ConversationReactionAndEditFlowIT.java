@@ -315,8 +315,27 @@ class ConversationReactionAndEditFlowIT {
         var msg   = conversations.post(conv, alice, "ill-fitting message");
 
         when(currentUser.resolve(any(Principal.class))).thenReturn(bob);
-        var resp = controller.deleteMessage(msg.getId(), mock(Principal.class));
-        assertThat(resp.getStatusCode().value()).isEqualTo(204);
+        var prev = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        try {
+            // An admin's personal API key (ROLE_API_KEY, no ROLE_ADMIN) must NOT be allowed to
+            // delete another participant's DM message.
+            var apiKeyCtx = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+            apiKeyCtx.setAuthentication(new ai.intellistream.chat.security.ApiKeyAuthenticationToken(
+                    bob.getId(), bob.getSubject(), bob.getUsername(), 99L));
+            org.springframework.security.core.context.SecurityContextHolder.setContext(apiKeyCtx);
+            assertThatThrownBy(() -> controller.deleteMessage(msg.getId(), mock(Principal.class)))
+                    .isInstanceOf(AccessDeniedException.class);
+
+            // With live ROLE_ADMIN authority (browser session / JWT), admin deletion succeeds.
+            var adminCtx = org.springframework.security.core.context.SecurityContextHolder.createEmptyContext();
+            adminCtx.setAuthentication(new org.springframework.security.authentication.TestingAuthenticationToken(
+                    bob.getUsername(), "n/a", "ROLE_ADMIN"));
+            org.springframework.security.core.context.SecurityContextHolder.setContext(adminCtx);
+            var resp = controller.deleteMessage(msg.getId(), mock(Principal.class));
+            assertThat(resp.getStatusCode().value()).isEqualTo(204);
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.setContext(prev);
+        }
 
         when(currentUser.resolve(any(Principal.class))).thenReturn(alice);
         assertThat(controller.messages(conv.getId(), null, mock(Principal.class))).isEmpty();
