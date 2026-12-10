@@ -103,7 +103,17 @@ class ApiKeySecurityChainTest {
 
         @Bean
         JwtDecoder jwtDecoder() {
-            return mock(JwtDecoder.class);
+            var validJwt = org.springframework.security.oauth2.jwt.Jwt.withTokenValue("valid-jwt")
+                    .header("alg", "RS256")
+                    .subject("kc-alice")
+                    .claim("preferred_username", "alice")
+                    .build();
+            return token -> {
+                if ("valid-jwt".equals(token)) {
+                    return validJwt;
+                }
+                throw new org.springframework.security.oauth2.jwt.BadJwtException("invalid");
+            };
         }
 
         @Bean
@@ -211,7 +221,9 @@ class ApiKeySecurityChainTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isOk())
-                .andExpect(content().string("mcp-ok"));
+                .andExpect(content().string("mcp-ok"))
+                .andExpect(header().doesNotExist("Set-Cookie"))
+                .andExpect(res -> org.assertj.core.api.Assertions.assertThat(res.getRequest().getSession(false)).isNull());
 
         mvc.perform(get("/api/channels").header("Authorization", "Bearer " + VALID_KEY))
                 .andExpect(status().isOk())
@@ -222,7 +234,28 @@ class ApiKeySecurityChainTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isOk())
-                .andExpect(content().string("posted"));
+                .andExpect(content().string("posted"))
+                .andExpect(header().doesNotExist("Set-Cookie"))
+                .andExpect(res -> org.assertj.core.api.Assertions.assertThat(res.getRequest().getSession(false)).isNull());
+
+        // Valid Bearer JWT POST hits apiFilterChain without CSRF (200 OK) and stays stateless;
+        // invalid Bearer JWT fails with 401 (never 403 Invalid CSRF).
+        mvc.perform(post("/api/channels/1/messages")
+                        .header("Authorization", "Bearer valid-jwt")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isOk())
+                .andExpect(content().string("posted"))
+                .andExpect(header().doesNotExist("Set-Cookie"))
+                .andExpect(res -> org.assertj.core.api.Assertions.assertThat(res.getRequest().getSession(false)).isNull());
+
+        mvc.perform(post("/api/channels/1/messages")
+                        .header("Authorization", "Bearer not-a-real-jwt")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().doesNotExist("Set-Cookie"))
+                .andExpect(res -> org.assertj.core.api.Assertions.assertThat(res.getRequest().getSession(false)).isNull());
     }
 
     @Test

@@ -134,7 +134,9 @@ public class SecurityConfig {
         var apiKeyFilter = apiKeyFilterProvider.getIfAvailable();
         http
                 .securityMatcher(SecurityConfig::isApiKeyOrUnauthMcp)
-                .csrf(csrf -> csrf.disable())
+                // Stateless Bearer/unauthenticated-MCP chain (never authenticates via cookies):
+                // scope CSRF exemption to the exact chain matcher instead of csrf.disable().
+                .csrf(csrf -> csrf.ignoringRequestMatchers(SecurityConfig::isApiKeyOrUnauthMcp))
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .headers(h -> h
                         .contentTypeOptions(Customizer.withDefaults())
@@ -186,7 +188,9 @@ public class SecurityConfig {
                                               SuspensionEnforcementFilter suspensionFilter) throws Exception {
         http
                 .securityMatcher(SecurityConfig::isBearerApiOrWs)
-                .csrf(csrf -> csrf.disable())
+                // Stateless Bearer-JWT chain (never authenticates via cookies): scope CSRF
+                // exemption to the exact Bearer matcher instead of csrf.disable().
+                .csrf(csrf -> csrf.ignoringRequestMatchers(SecurityConfig::isBearerApiOrWs))
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .headers(h -> h
                         .contentTypeOptions(Customizer.withDefaults())
