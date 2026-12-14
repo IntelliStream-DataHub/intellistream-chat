@@ -1,0 +1,13 @@
+{
+  "conns": 100000,
+  "established": 100000,
+  "connectFailures": 0,
+  "connectMs": 120307,
+  "setupP50ms": 0.84,
+  "setupP99ms": 56.01,
+  "setupMaxMs": 436.66,
+  "serverMaxRssMb": 11188.27,
+  "serverMaxCpuPct": 2685.26,
+  "steady": {"sent":40000,"delivered":2000000,"expected":2000000,"dropped":0,"late":162482,"offeredPerSec":1000,"deliveredPerSec":47495,"postsPerSec":950,"latP50ms":490.8,"latP99ms":2195.6,"latMaxMs":3262.7,"offerMillis":-1},
+  "burst": null
+}

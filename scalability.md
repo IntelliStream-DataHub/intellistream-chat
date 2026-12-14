@@ -11,39 +11,44 @@ Every figure below is a measurement, not a projection. Raw results are committed
 
 ## Headline
 
-On a single 12-core / 31 GB machine, with no external message broker and no external search
-service:
+On a single 16-core / 32-thread AMD Ryzen 9 7950X (61 GiB RAM), with no external message broker and
+no external search service (co-located Postgres 18 and load generator):
 
 | | Measured | Conditions |
 |---|---:|---|
-| **Messages persisted + delivered** | **17,066 / second** | p50 21.6 ms end-to-end, p99 61.5 ms, 0 dropped over 427,251 messages |
-| **Fan-out** | **136,043 deliveries / second** | 2,000 connections, 50-member rooms, 0 dropped, p50 228 ms |
-| **Concurrent connections, served** | **100,000** | 100,000/100,000 established, 2,000,000/2,000,000 deliveries, 0 dropped, p50 792 ms |
-| **Connection setup** | **p50 5.0 ms** | at the 100,000-connection tier |
-| **Memory at 100k connections** | **11.2 GiB RSS** | whole JVM, including heap |
+| **Messages persisted + delivered** | **63,856 / second** | p50 6.0 ms end-to-end, p99 13.6 ms, 0 dropped over 1,916,469 messages |
+| **Fan-out** | **661,790 deliveries / second** | 2,000 connections, 50-member rooms, 13,236 posts/s, 0 dropped over 16.58M deliveries, p50 51.1 ms |
+| **Concurrent connections, served** | **100,000** | 100,000/100,000 established, 2,000,000/2,000,000 deliveries, 0 dropped, p50 490.8 ms, p99 2.20 s |
+| **Connection setup** | **p50 0.84 ms** | at the 100,000-connection tier |
+| **Memory at 100k connections** | **10.9 GiB RSS** | whole JVM (`-Xmx10g`, default G1GC) |
+
+*(Earlier baseline on a smaller 12-core Broadwell / 31 GB VM before the Wave 1/2 optimizations:
+17,066 messages/s, 136,043 fan-out deliveries/s, 100,000 connections in 11.2 GiB with ZGC and
+p50 792 ms / p99 13.1 s. The tuning history and per-stage breakdown below retain those Broadwell
+measurements where noted.)*
 
 "Persisted + delivered" is end-to-end and includes every step: the client only counts a message
 once it arrives back over its socket, so the number covers the Postgres commit, Markdown rendering
 and sanitization, Lucene indexing, broker fan-out and the WebSocket write. **A message is committed
 to the database before anyone sees it** — see [Durability](#durability-broadcast-happens-after-the-commit).
 
-For context on the throughput figure: the same code and box measured **109 messages/second** before
-the tuning described here, a factor of ~157.
+For context on the throughput figure: the initial untuned code measured **109 messages/second** on
+the 12-core Broadwell box before the tuning described here.
 
 ## The machine
 
-| | |
-|---|---|
-| CPU / RAM | 12 cores · 31 GB |
-| Kernel | Linux 6.12 |
-| Runtime | Java 25, Spring Boot 4.1, ZGC |
-| Storage | local NVMe |
-| Broker | in-process simple broker — no RabbitMQ, no external STOMP relay |
-| Search | embedded Apache Lucene on local disk |
-| Database | Postgres 18, same host |
+| | Current run | Earlier baseline |
+|---|---|---|
+| CPU / RAM | 16 cores / 32 threads (AMD Ryzen 9 7950X) · 61 GiB | 12 cores (Broadwell VM) · 31 GB |
+| Kernel | Linux 7.0 | Linux 6.12 |
+| Runtime | Java 25, Spring Boot 4.1, G1GC (100k) / ZGC (throughput) | Java 25, Spring Boot 4.1, ZGC |
+| Storage | local NVMe | local NVMe |
+| Broker | in-process simple broker — no RabbitMQ, no external STOMP relay | in-process simple broker |
+| Search | embedded Apache Lucene on local disk | embedded Apache Lucene |
+| Database | Postgres 18, same host | Postgres 18, same host |
 
-This is a workstation-class machine, deliberately. The point of the exercise was to find what a
-single ordinary server does before anyone needs to think about clustering.
+Both are single workstation-class machines, deliberately. The point of the exercise was to find what
+a single ordinary server does before anyone needs to think about clustering.
 
 ## How it was measured, and the one caveat that matters
 
@@ -76,43 +81,53 @@ The rest of the method:
 
 ## Message throughput
 
-Full path, `--room-size 1`, closed loop. The final configuration, verified over a 427,251-message
-run ([`final-verified.json`](benchmark/results/final-verified.json)):
+Full path, `--room-size 1`, closed loop (400 connections, 1 in flight per sender). Latest
+measurement on the Ryzen 9 7950X over a 1,916,469-message run
+([`ryzen-throughput-400.json`](benchmark/results/ryzen-throughput-400.json)):
 
-| | |
-|---|---:|
-| Posts/second | **17,066** |
-| Latency p50 | 21.6 ms |
-| Latency p99 | 61.5 ms |
-| Dropped | **0** |
-| Server CPU | 504% of 1200% |
+| | Current (Ryzen 9 7950X) | Earlier baseline (12c Broadwell, [`final-verified.json`](benchmark/results/final-verified.json)) |
+|---|---:|---:|
+| Posts/second | **63,856** | **17,066** |
+| Latency p50 | **6.0 ms** | 21.6 ms |
+| Latency p99 | **13.6 ms** | 61.5 ms |
+| Dropped | **0** (1,916,469 msgs) | **0** (427,251 msgs) |
+| Server CPU | 864% of 3,200% | 504% of 1,200% |
 
-Run-to-run spread across the final configuration is roughly 12,500–18,100/s, with the variance
-coming from the co-located generator rather than the server; the two runs of the last change
-recorded 16,889 and 18,135. Treat **~17,000/s** as the sustained figure and the spread as
-measurement noise.
-
-Server CPU at 504% is the number to notice: at 17k messages/second, on a 12-core box, **more than
-half the machine is still idle.** The constraint at this point is the generator.
+All 3,098,465 messages across the warmup, throughput, and fan-out runs were verified persisted in
+Postgres 18 (`rejected=0`, `failedRows=0`). Server CPU at 864% of 3,200% is the number to notice:
+at **63.9k messages/second**, almost three quarters of the machine is still idle — the constraint
+remains the co-located generator.
 
 ## Fan-out
 
-Realistic rooms: 2,000 connections spread over 50-member channels, one sender per room.
+Realistic rooms: 2,000 connections spread over 50-member channels, one sender per room. On the
+Ryzen 9 7950X with `--in-flight 16` ([`ryzen-rooms50-if16.json`](benchmark/results/ryzen-rooms50-if16.json)):
 
-| In flight per sender | Posts/s | Deliveries/s | Dropped | p50 | Server CPU |
-|---:|---:|---:|---:|---:|---:|
-| 4 | 2,490 | 124,477 | 0 | 60 ms | 384% |
-| 16 | 2,721 | **136,043** | 0 | 228 ms | 382% |
-| 48 | 2,631 | 131,536 | 0 | 679 ms | 370% |
+| Host | In flight per sender | Posts/s | Deliveries/s | Dropped | p50 | p99 | Server CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Ryzen 9 7950X (current) | 16 | **13,236** | **661,790** | **0** (16.58M) | **51.1 ms** | **95.8 ms** | 1,495% / 3,200% |
+| 12c Broadwell (baseline) | 4 | 2,490 | 124,477 | 0 | 60 ms | — | 384% / 1,200% |
+| 12c Broadwell (baseline) | 16 | 2,721 | **136,043** | 0 | 228 ms | 347 ms | 382% / 1,200% |
+| 12c Broadwell (baseline) | 48 | 2,631 | 131,536 | 0 | 679 ms | — | 370% / 1,200% |
 
-Throughput is flat from 16 in flight while latency grows linearly — the signature of a saturated
-queue. But server CPU sits at ~380% throughout, so the saturated party is the co-located client.
-**The in-process broker sustains at least 136,000 deliveries/second**, with no external message
-broker involved.
+On the Broadwell baseline, throughput flattened from 16 in flight while server CPU sat at ~380% —
+the co-located client ran out first. On the faster Ryzen 9 7950X with the Wave 1/2 optimizations,
+**the in-process broker sustains 661,790 deliveries/second** (16,575,550 of 16,575,550 delivered,
+zero dropped) with no external message broker involved.
 
 ## Concurrent connections
 
 Echo path (WebSocket + broker), measuring how many sockets the server holds *and still serves*.
+
+Current run on the Ryzen 9 7950X ([`ryzen-tier-50k.json`](benchmark/results/ryzen-tier-50k.json),
+[`ryzen-tier-100k-g1.json`](benchmark/results/ryzen-tier-100k-g1.json)):
+
+| Tier | Established | Setup p50 | Deliveries/s | Dropped | Delivery p50 | Delivery p99 | Server RSS | CPU |
+|-----:|:---:|---:|---:|---:|---:|---:|---:|---:|
+| 50,000 | 50,000 / 50,000 | 0.81 ms | 48,327 | **0.00%** | 69.0 ms | 938.8 ms | 7.26 GiB (`-Xmx6g`, ZGC) | 2,617% |
+| 100,000 | 100,000 / 100,000 | **0.84 ms** | **47,495** | **0.00%** | **490.8 ms** | **2.20 s** | **10.9 GiB** (`-Xmx10g`, G1GC) | 2,685% |
+
+Earlier 12-core Broadwell / 31 GB baseline (all tiers ZGC):
 
 | Tier | Established | Setup p50 | Deliveries/s | Dropped | Delivery p50 | Server RSS | CPU |
 |-----:|:---:|---:|---:|---:|---:|---:|---:|
@@ -120,8 +135,10 @@ Echo path (WebSocket + broker), measuring how many sockets the server holds *and
 | 50,000 | 50,000 / 50,000 | 4.8 ms | 49,154 | **0.00%** | 250 ms | 12.1 GiB | 1045% |
 | 100,000 | 100,000 / 100,000 | 5.0 ms | 47,484 | **0.00%** | 792 ms | 11.2 GiB | 1166% |
 
-At 50,000 every one of 3,000,000 expected deliveries arrived. At 100,000, every one of 2,000,000
-did. Neither tier recorded a single connect failure.
+At 50,000 every expected delivery arrived; at 100,000 every one of 2,000,000 did. Neither tier
+recorded a single connect failure, and running the 100k tier on the shipped default **G1GC**
+(`-Xmx10g`) held 100,000 connections in **10.9 GiB RSS** with a 6× lower p99 delivery tail
+(2.20 s vs 13.1 s on the saturated Broadwell box).
 
 Two things in that table look wrong and aren't:
 
@@ -182,7 +199,7 @@ thousands of channels and delivery collapses under load, check this before you b
 |---|---:|
 | Marginal RSS per connection (slope between two loaded points) | **32.8 KB** |
 | Server RSS growth per connection during a 150k ramp | **82 KB** |
-| Total server RSS holding 100,000 connections | **11.2 GiB** |
+| Total server RSS holding 100,000 connections | **10.9 GiB** (G1GC) / **11.2 GiB** (ZGC) |
 
 The two per-connection figures differ because they measure different things: the 32.8 KB slope is
 steady-state marginal cost, the 82 KB ramp figure includes transient handshake state while
@@ -191,7 +208,7 @@ connections are being established as fast as the client can open them. Both are 
 folds in the JVM's fixed footprint and, more importantly, ZGC heap that is committed but not live.
 
 **For sizing, use the empirical anchor rather than any per-connection figure:** 100,000 connections
-were held and served in 11.2 GiB of total RSS. Budget from there, add heap for your message rate,
+were held and served in 10.9–11.2 GiB of total RSS. Budget from there, add heap for your message rate,
 and leave headroom.
 
 A note on method, because it cost real time here: an earlier revision of this document reported
