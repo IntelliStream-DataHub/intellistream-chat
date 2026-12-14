@@ -45,8 +45,9 @@ class MessageModerationReadPathFilterTest {
     /**
      * Queries that must NOT filter on the removal flag, and why:
      * <ul>
-     *   <li>{@code findIdsByChannel} — runs just before the channel and all its rows are
-     *       hard-deleted, to purge the index. Filtering would leave permanently stale documents.</li>
+     *   <li>{@code findIdsByChannel} / {@code lockIdsByChannel} — run just before the channel and
+     *       all its rows are hard-deleted, to lock the rows and purge the index. Filtering would
+     *       leave permanently stale documents and miss locked rows.</li>
      *   <li>{@code findByIdIncludingDeleted} — how moderation reaches a removed message to
      *       restore it.</li>
      *   <li>{@code findRepliesIncludingDeleted} — the hard-delete path, which must enumerate
@@ -66,6 +67,7 @@ class MessageModerationReadPathFilterTest {
      */
     private static final Set<String> EXEMPT = Set.of(
             "findIdsByChannel",
+            "lockIdsByChannel",
             "findByIdIncludingDeleted",
             "findRepliesIncludingDeleted",
             "lockRepliesIncludingDeleted",

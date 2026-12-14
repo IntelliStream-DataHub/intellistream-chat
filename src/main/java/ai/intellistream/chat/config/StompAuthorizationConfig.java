@@ -108,8 +108,42 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
      */
     public static final String SESSION_USER_KEY = "intellistream.chatUser";
     private static final String SUBSCRIBE_BUDGET_KEY = "intellistream.subBudget";
+    private static final String ACTIVE_SUBS_KEY = "intellistream.activeSubs";
     private static final int SUBSCRIBE_LIMIT_PER_MIN = 2000;
+    /** Cross-session per-user subscribe cap so opening many sockets cannot multiply the budget. */
+    static final int SUBSCRIBE_USER_LIMIT_PER_MIN = 4000;
+    /** Maximum simultaneous live subscriptions on one STOMP session (bounds broker registry growth). */
+    static final int MAX_ACTIVE_SUBSCRIPTIONS_PER_SESSION = 512;
     private static final long SUBSCRIBE_WINDOW_NANOS = java.time.Duration.ofMinutes(1).toNanos();
+
+    /**
+     * Per-session live subscription-id set so a client that never sends UNSUBSCRIBE cannot grow
+     * {@code DefaultSubscriptionRegistry} unboundedly with duplicate subscriptions.
+     */
+    private static final class ActiveSubscriptions {
+        private final java.util.Set<String> ids = new java.util.HashSet<>();
+
+        synchronized boolean tryTrack(String subscriptionId) {
+            if (ids.contains(subscriptionId)) {
+                return true;
+            }
+            if (ids.size() >= MAX_ACTIVE_SUBSCRIPTIONS_PER_SESSION) {
+                return false;
+            }
+            ids.add(subscriptionId);
+            return true;
+        }
+
+        synchronized void untrack(String subscriptionId) {
+            if (subscriptionId != null) {
+                ids.remove(subscriptionId);
+            }
+        }
+
+        synchronized void clear() {
+            ids.clear();
+        }
+    }
 
     /**
      * Per-session sliding-window counter stored directly on STOMP session attributes instead of in
@@ -232,12 +266,32 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                     return message;
                 }
 
+                if (StompCommand.UNSUBSCRIBE.equals(command)) {
+                    var attrs = accessor.getSessionAttributes();
+                    if (attrs != null && attrs.get(ACTIVE_SUBS_KEY) instanceof ActiveSubscriptions active) {
+                        active.untrack(accessor.getSubscriptionId());
+                    }
+                    return message;
+                }
+
+                if (StompCommand.DISCONNECT.equals(command)) {
+                    var attrs = accessor.getSessionAttributes();
+                    if (attrs != null && attrs.get(ACTIVE_SUBS_KEY) instanceof ActiveSubscriptions active) {
+                        active.clear();
+                    }
+                    return message;
+                }
+
                 if (!isSubscribe) {
                     return message;
                 }
                 var dest = accessor.getDestination();
                 if (dest == null) {
                     throw new AccessDeniedException("SUBSCRIBE needs a destination");
+                }
+                var subscriptionId = accessor.getSubscriptionId();
+                if (subscriptionId == null || subscriptionId.isBlank()) {
+                    throw new AccessDeniedException("SUBSCRIBE needs a subscription id");
                 }
 
                 var sessionAttrs = accessor.getSessionAttributes();
@@ -256,6 +310,12 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                             return null;
                         }
                     }
+                    var userRateKey = userRateLimitKey(accessor, sessionAttrs);
+                    if (userRateKey != null
+                            && !rateLimiter.tryAcquire(userRateKey, "ws-subscribe-user",
+                                    SUBSCRIBE_USER_LIMIT_PER_MIN, java.time.Duration.ofMinutes(1))) {
+                        return null;
+                    }
                 }
 
                 // Deny by default. The broker matches subscriptions as Ant patterns, so a
@@ -263,6 +323,7 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                 // /topic/** is every room there is, and /queue/** is every user's private queue.
                 // Only the exact destinations the application publishes to may be subscribed to.
                 if (OPEN_DESTINATIONS.contains(dest)) {
+                    trackSubscriptionOrThrow(sessionAttrs, subscriptionId);
                     return message;
                 }
 
@@ -289,9 +350,29 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                     var conv = conversationService.requireByIdCached(targetId);
                     conversationService.requireMemberCached(conv, user);
                 }
+                trackSubscriptionOrThrow(sessionAttrs, subscriptionId);
                 return message;
             }
         };
+    }
+
+    private static String userRateLimitKey(StompHeaderAccessor accessor,
+                                           java.util.Map<String, Object> sessionAttrs) {
+        if (sessionAttrs != null && sessionAttrs.get(SESSION_USER_KEY) instanceof User u) {
+            return u.getId() != null ? "uid:" + u.getId() : u.getUsername();
+        }
+        var principal = accessor.getUser();
+        return principal != null ? principal.getName() : null;
+    }
+
+    private static void trackSubscriptionOrThrow(java.util.Map<String, Object> sessionAttrs,
+                                                 String subscriptionId) {
+        if (sessionAttrs == null) return;
+        var active = (ActiveSubscriptions) sessionAttrs.computeIfAbsent(
+                ACTIVE_SUBS_KEY, k -> new ActiveSubscriptions());
+        if (!active.tryTrack(subscriptionId)) {
+            throw new AccessDeniedException("Too many active subscriptions on this session");
+        }
     }
 
     private User resolveCached(StompHeaderAccessor accessor) {

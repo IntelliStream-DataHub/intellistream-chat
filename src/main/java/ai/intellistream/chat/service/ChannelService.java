@@ -577,34 +577,20 @@ public class ChannelService {
     @Transactional
     public void destroy(Channel channel, User actor) {
         requireCanDestroy();
-        // Capture the channel's message ids + attachment rows before the delete cascades them away,
-        // then purge the Lucene docs, reap the files and credit the bytes back after commit —
-        // otherwise all three leak forever (the index bloats, the disk fills, and everyone who ever
-        // posted a file here stays charged for it) since rebuildIfEmpty never reconciles a
-        // non-empty index and there is no reconcile at all for storage usage. Mirrors
-        // MessageService.delete.
-        //
-        // findIdsByChannel is deliberately unfiltered — it includes soft-deleted messages, whose rows
-        // are going with the channel and whose index documents would otherwise be stale forever
-        // (nothing reconciles a non-empty index down, so allIndexedIds would keep them alive as
-        // "present"). The attachment query is the opposite: it excludes tombstones, because those
-        // bytes were already reaped and already credited when the uploader deleted the file, and
-        // crediting them twice is unrecoverable. See both queries' javadoc.
-        var messageIds = messageRepository.findIdsByChannel(channel);
+        // Lock channel (full FOR UPDATE, blocking concurrent message INSERTs' FK KEY SHARE) ->
+        // messages (by id, unfiltered so soft-deleted index docs are purged) -> attachments (by id)
+        // before reading live attachments (tombstones were already credited) and issuing the
+        // in-transaction quota credit.
+        var channelId = channelRepository.lockById(channel.getId())
+                .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException(
+                        "Channel not found: " + channel.getId()));
+        var messageIds = messageRepository.lockIdsByChannel(channelId);
+        attachmentRepository.lockByChannel(channelId);
         var doomedAttachments = attachmentRepository.findLiveByChannelWithAuthor(channel);
         var fileKeys = doomedAttachments.stream().map(Attachment::getStorageKey).toList();
-        // Unlike a single message's attachments, a channel's belong to everyone who ever posted in
-        // it — hence the per-account map rather than one uploader. Read here for the usual reason:
-        // after the cascade the rows naming those accounts are gone.
-        // Applied inside this transaction, not after it: the delete and the refund then commit or
-        // roll back together and the recorded usage can never disagree with the rows. Crediting
-        // after the commit means a failed credit charges an account forever for bytes that are
-        // gone, and UserStorage exposes only an atomic delta so nothing can repair it. A failed
-        // file cleanup below leaves an orphan whose bytes read as free, which the orphan sweep
-        // already reconciles — a recoverable inconsistency in place of an unrecoverable one.
-        quotas.releaseAll(AttachmentService.creditsFor(doomedAttachments));
-        channelRepository.delete(channel);
-        var channelId = channel.getId();
+        var credits = AttachmentService.creditsFor(doomedAttachments);
+        channelRepository.deleteChannelById(channelId);
+        quotas.releaseAll(credits);
         // Destroy is the one event that can invalidate a cached channel or a cached "may write"
         // decision — everything else about a channel is immutable and membership is add-only.
         afterCommit(() -> accessCache.evictChannel(channelId));

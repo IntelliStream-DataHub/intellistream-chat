@@ -202,6 +202,115 @@ class ConcurrentDeleteAccountingIT {
         }
     }
 
+    @Test
+    void dmDeleteRacingFileManagerDeleteCreditsOnce() throws Exception {
+        var alice = newUser("dmcross-a");
+        var bob = newUser("dmcross-b");
+        var dm = conversations.directBetween(alice, bob);
+        uploadConversation(dm, alice, "keep-dm.bin", 1000);
+
+        for (int round = 0; round < 8; round++) {
+            var doomed = uploadConversation(dm, alice, "race-dm.bin", 512);
+            var messageId = doomed.getMessage().getId();
+            assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
+
+            raceDifferent(
+                    () -> userFiles.delete(alice, UserFileService.Scope.CONVERSATION, doomed.getId()),
+                    () -> conversations.deleteMessage(messageId, alice));
+            try {
+                conversations.deleteMessage(messageId, alice);
+            } catch (ResourceNotFoundException alreadyGone) {
+                // DM delete won
+            }
+
+            assertThat(quotas.usageFor(alice).bytesUsed())
+                    .as("round %d: race-dm.bin credited once", round)
+                    .isEqualTo(1000);
+        }
+    }
+
+    @Test
+    void channelDestroyRacingFileManagerDeleteCreditsOnce() throws Exception {
+        var alice = newUser("destroy-a");
+        var keeperRoom = newChannel(alice);
+        uploadChannel(keeperRoom, alice, "keep-destroy.bin", 1000);
+
+        for (int round = 0; round < 8; round++) {
+            var doomedRoom = newChannel(alice);
+            var doomed = uploadChannel(doomedRoom, alice, "doomed-ch.bin", 512);
+            assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
+
+            var adminAuth = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                    "root", "n/a",
+                    List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN")));
+            raceDifferent(
+                    () -> userFiles.delete(alice, UserFileService.Scope.CHANNEL, doomed.getId()),
+                    () -> {
+                        org.springframework.security.core.context.SecurityContextHolder.getContext()
+                                .setAuthentication(adminAuth);
+                        try {
+                            channels.destroy(doomedRoom, alice);
+                            return Boolean.TRUE;
+                        } finally {
+                            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+                        }
+                    });
+
+            assertThat(quotas.usageFor(alice).bytesUsed())
+                    .as("round %d: doomed-ch.bin credited once", round)
+                    .isEqualTo(1000);
+        }
+    }
+
+    @Test
+    void channelDestroyRacingUploadNeverLeavesUncreditedBytes() throws Exception {
+        var alice = newUser("destroy-up-a");
+        var keeperRoom = newChannel(alice);
+        uploadChannel(keeperRoom, alice, "keep-up.bin", 1000);
+
+        var adminAuth = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                "root", "n/a",
+                List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN")));
+
+        // 8 rounds + 1 keeper = 9 channels created by alice (below the 10/hour channel-create cap).
+        for (int round = 0; round < 8; round++) {
+            var doomedRoom = newChannel(alice);
+            var barrier = new CyclicBarrier(2);
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            try {
+                var uploadFuture = pool.submit(() -> {
+                    barrier.await();
+                    return uploadChannel(doomedRoom, alice, "raced-upload.bin", 512);
+                });
+                var destroyFuture = pool.submit(() -> {
+                    barrier.await();
+                    org.springframework.security.core.context.SecurityContextHolder.getContext()
+                            .setAuthentication(adminAuth);
+                    try {
+                        channels.destroy(doomedRoom, alice);
+                        return Boolean.TRUE;
+                    } finally {
+                        org.springframework.security.core.context.SecurityContextHolder.clearContext();
+                    }
+                });
+                // Upload either commits before destroy (then destroy credits it) or fails on FK/access
+                // after destroy commits (rolling back its quota charge). Destroy must always succeed.
+                try {
+                    uploadFuture.get();
+                } catch (ExecutionException expectedIfDestroyWon) {
+                    // Acceptable: channel vanished before or during upload transaction.
+                }
+                destroyFuture.get();
+            } finally {
+                pool.shutdownNow();
+            }
+
+            assertThat(quotas.usageFor(alice).bytesUsed())
+                    .as("round %d: upload racing destroy leaves zero permanent charge", round)
+                    .isEqualTo(1000);
+        }
+    }
+
     /** Run two different operations at once; each may succeed or find its target already gone. */
     private void raceDifferent(Callable<?> first, Callable<?> second) throws Exception {
         var barrier = new CyclicBarrier(2);

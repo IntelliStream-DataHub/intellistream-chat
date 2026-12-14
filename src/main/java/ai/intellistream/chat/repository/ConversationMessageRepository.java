@@ -115,6 +115,26 @@ public interface ConversationMessageRepository extends JpaRepository<Conversatio
     Optional<ConversationMessage> findByIdWithAuthor(Long id);
 
     /**
+     * Lock a conversation message row under {@code FOR UPDATE} before deleting it so concurrent
+     * deletes serialize and only the first credits storage quotas.
+     */
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @Query("select m from ConversationMessage m where m.id = :id")
+    Optional<ConversationMessage> findByIdForUpdate(@Param("id") Long id);
+
+    /**
+     * Lock every thread reply of {@code parentId} in id order before locking their attachments,
+     * matching the lock hierarchy used by {@code MessageRepository.lockRepliesIncludingDeleted}.
+     */
+    @Query(value = """
+            select m.id from conversation_messages m
+             where m.parent_id = :parentId
+             order by m.id
+               for update of m
+            """, nativeQuery = true)
+    List<Long> lockReplyIdsByParentId(@Param("parentId") Long parentId);
+
+    /**
      * Batch hydration of search hits: author and conversation are join-fetched so the caller can
      * build DTOs after the read transaction closes (open-in-view is off).
      *

@@ -57,6 +57,20 @@ public interface AttachmentRepository extends JpaRepository<Attachment, Long> {
     List<Long> lockByMessageIdsIncludingReplies(
             @org.springframework.data.repository.query.Param("messageIds") Collection<Long> messageIds);
 
+    /**
+     * Lock every attachment row in a channel in id order before {@code ChannelService.destroy}
+     * reads live rows to credit storage quotas. Serializes against concurrent file-manager deletes
+     * and message deletes.
+     */
+    @org.springframework.data.jpa.repository.Query(value = """
+            select a.id from attachments a
+              join messages m on m.id = a.message_id
+             where m.channel_id = :channelId
+             order by a.id
+               for update of a
+            """, nativeQuery = true)
+    List<Long> lockByChannel(@org.springframework.data.repository.query.Param("channelId") Long channelId);
+
     List<Attachment> findByMessageOrderByCreatedAtAsc(Message message);
 
     List<Attachment> findByMessageInOrderByCreatedAtAsc(Collection<Message> messages);

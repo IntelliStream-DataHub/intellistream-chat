@@ -215,6 +215,19 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
     @Query("select m.id from Message m where m.channel = :channel")
     List<Long> findIdsByChannel(Channel channel);
 
+    /**
+     * Lock every message row in a channel (including soft-deleted ones) in id order before
+     * {@code ChannelService.destroy} locks their attachments and computes quota credits, so a
+     * concurrent message delete or file-manager delete serializes cleanly without deadlock.
+     */
+    @Query(value = """
+            select m.id from messages m
+             where m.channel_id = :channelId
+             order by m.id
+               for update of m
+            """, nativeQuery = true)
+    List<Long> lockIdsByChannel(@Param("channelId") Long channelId);
+
     /** Flat (id, channelId, authorUsername, bodyMarkdown) projection, keyset-paged by id — used by
      *  the Lucene bootstrap to stream the whole table without materialising entities (BUG-24).
      *  Skips soft-deleted rows so a rebuild can't resurrect them into search. */

@@ -195,7 +195,9 @@ class StorageCreditBackTest {
                 .assertThatThrownBy(() -> fixture.service.destroy(fixture.channel, alice))
                 .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
         org.mockito.Mockito.verify(fixture.channelRepository, org.mockito.Mockito.never())
-                .delete(any());
+                .deleteChannelById(any());
+        org.mockito.Mockito.verify(fixture.channelRepository, org.mockito.Mockito.never())
+                .lockById(any());
     }
 
     /** ChannelService.destroy's collaborators, with two uploaders' files in the doomed channel. */
@@ -209,6 +211,7 @@ class StorageCreditBackTest {
 
         ChannelFixture() {
             var memberRepository = mock(ChannelMemberRepository.class);
+            when(channelRepository.lockById(channel.getId())).thenReturn(Optional.of(channel.getId()));
             when(memberRepository.findByChannelAndUser(channel, alice))
                     .thenReturn(Optional.of(new ChannelMember(channel, alice, ChannelRole.ADMIN)));
             // Only the live rows come back — a tombstoned attachment is excluded by the query itself,

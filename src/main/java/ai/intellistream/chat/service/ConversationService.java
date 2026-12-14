@@ -78,6 +78,10 @@ public class ConversationService {
     private final org.springframework.beans.factory.ObjectProvider<ConversationSubscriptionRevoker>
             subscriptionRevoker;
     private final org.springframework.transaction.support.TransactionTemplate primaryTx;
+    private final ai.intellistream.chat.repository.ConversationAttachmentRepository attachmentRepo;
+    private final org.springframework.beans.factory.ObjectProvider<ConversationAttachmentService>
+            attachmentServiceProvider;
+    private final ai.intellistream.chat.moderation.StorageQuotaService quotas;
 
     @org.springframework.beans.factory.annotation.Autowired
     public ConversationService(ConversationRepository conversations,
@@ -87,7 +91,11 @@ public class ConversationService {
                                org.springframework.beans.factory.ObjectProvider<ConversationSubscriptionRevoker>
                                        subscriptionRevoker,
                                org.springframework.beans.factory.ObjectProvider<org.springframework.transaction.PlatformTransactionManager>
-                                       txManagerProvider) {
+                                       txManagerProvider,
+                               ai.intellistream.chat.repository.ConversationAttachmentRepository attachmentRepo,
+                               org.springframework.beans.factory.ObjectProvider<ConversationAttachmentService>
+                                       attachmentServiceProvider,
+                               ai.intellistream.chat.moderation.StorageQuotaService quotas) {
         this.conversations = conversations;
         this.members = members;
         this.messages = messages;
@@ -96,6 +104,9 @@ public class ConversationService {
         var txManager = txManagerProvider == null ? null : txManagerProvider.getIfAvailable();
         this.primaryTx = txManager == null
                 ? null : new org.springframework.transaction.support.TransactionTemplate(txManager);
+        this.attachmentRepo = attachmentRepo;
+        this.attachmentServiceProvider = attachmentServiceProvider;
+        this.quotas = quotas;
     }
 
     public ConversationService(ConversationRepository conversations,
@@ -104,7 +115,7 @@ public class ConversationService {
                                MessageIndexService messageIndex,
                                org.springframework.beans.factory.ObjectProvider<ConversationSubscriptionRevoker>
                                        subscriptionRevoker) {
-        this(conversations, members, messages, messageIndex, subscriptionRevoker, null);
+        this(conversations, members, messages, messageIndex, subscriptionRevoker, null, null, null, null);
     }
 
     /**
@@ -359,24 +370,44 @@ public class ConversationService {
     /** Delete own message. Workspace admins can also delete anyone's DM (parity with channel delete). */
     @Transactional
     public ConversationMessage deleteMessage(Long messageId, User actor) {
+        // Lock the message row first so concurrent deletes serialize; the second caller blocks
+        // until commit, sees the row gone, and exits before computing or issuing a second credit.
+        messages.findByIdForUpdate(messageId)
+                .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException(
+                        "Message not found: " + messageId));
         var message = requireMessageById(messageId);
         requireMember(message.getConversation(), actor);
         boolean isAuthor = message.getAuthor().getId().equals(actor.getId());
         if (!isAuthor && !isWorkspaceAdmin()) {
             throw new AccessDeniedException("You can only delete your own messages.");
         }
-        // Replies go with the parent. The FK cascades the rows; the index does not cascade, so the
-        // ids are collected here — while they still exist — and their documents dropped after the
-        // commit. An index entry that outlives its row is content that stays searchable after
-        // somebody removed it, which is the one failure this ordering exists to prevent.
+        // Lock replies (in id order) before attachments (in id order), matching MessageService.delete,
+        // so racing against a reply delete or a file-manager delete cannot deadlock or double-credit.
         var doomed = new java.util.ArrayList<Long>();
         doomed.add(message.getId());
         if (!message.isThreadReply()) {
-            doomed.addAll(messages.findReplyIds(message.getId()));
+            doomed.addAll(messages.lockReplyIdsByParentId(message.getId()));
         }
+        if (attachmentRepo == null || quotas == null) {
+            throw new IllegalStateException(
+                    "ConversationService requires attachmentRepo and quotas to delete messages safely");
+        }
+        attachmentRepo.lockByMessageIds(doomed);
+        var doomedAttachments = attachmentRepo.findByMessageIdsWithAuthor(doomed);
+        var fileKeys = doomedAttachments.stream()
+                .map(ai.intellistream.chat.domain.ConversationAttachment::getStorageKey)
+                .toList();
+        var credits = ConversationAttachmentService.creditsForLive(doomedAttachments);
         messages.deleteByIdIn(doomed);
+        if (!credits.isEmpty()) {
+            quotas.releaseAll(credits);
+        }
         var doomedSnapshot = List.copyOf(doomed);
+        var fileKeysSnapshot = List.copyOf(fileKeys);
         afterCommit(() -> messageIndex.deleteAllConversationMessages(doomedSnapshot));
+        if (attachmentServiceProvider != null && !fileKeysSnapshot.isEmpty()) {
+            afterCommit(() -> attachmentServiceProvider.ifAvailable(s -> s.deleteFiles(fileKeysSnapshot)));
+        }
         return message;
     }
 

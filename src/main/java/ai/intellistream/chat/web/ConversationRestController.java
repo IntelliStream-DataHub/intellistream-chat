@@ -351,27 +351,10 @@ public class ConversationRestController {
     public ResponseEntity<Void> deleteMessage(@PathVariable Long messageId, Principal principal) {
         var me = currentUser.resolve(principal);
         requireRate(me, "dm-msg-delete", 30);
-        // Capture the attachment rows BEFORE the delete cascades them away: the storage keys so the
-        // files can be reaped, and the (uploader, size) pairs so the bytes can be credited back.
-        // Neither survives the cascade — the file on disk names no owner — and a DM delete is a
-        // hard delete, so the bytes really are freed and the credit is owed. Both are applied after
-        // deleteMessage's tx commits (it's @Transactional, so it has committed once it returns).
-        // deleteMessage does the authz — on failure it throws and neither is touched.
-        //
-        // The thread goes with its parent, so the replies' attachments are gathered here too.
-        // Missing them would leave their files on disk with no row naming them and their bytes
-        // charged to an uploader forever — the rows are the only record of either.
-        var replyIds = conversations.replyIdsOf(messageId);
-        var allIds = new java.util.ArrayList<Long>(1 + replyIds.size());
-        allIds.add(messageId);
-        allIds.addAll(replyIds);
-        var doomed = attachments.forMessages(allIds);
-        var keys = doomed.stream().map(ConversationAttachment::getStorageKey).toList();
-        // Live rows only: one the uploader already deleted from the file manager was credited then.
-        var credits = ConversationAttachmentService.creditsForLive(doomed);
+        // Locking, attachment capture, quota credit-back, and after-commit file reaping all live
+        // inside ConversationService.deleteMessage so concurrent deletes and file-manager deletes
+        // serialize and never double-credit user_storage.
         var deleted = conversations.deleteMessage(messageId, me);
-        attachments.deleteFiles(keys);
-        quotas.releaseAll(credits);
         var parent = deleted.getParent();
         broker.convertAndSend("/topic/conversations/" + deleted.getConversation().getId(),
                 ConversationEvent.messageDeleted(deleted.getConversation().getId(), deleted.getId(),

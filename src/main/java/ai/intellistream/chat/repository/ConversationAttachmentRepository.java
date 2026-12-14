@@ -38,6 +38,20 @@ public interface ConversationAttachmentRepository extends JpaRepository<Conversa
     @org.springframework.data.jpa.repository.Query("select a from ConversationAttachment a where a.id = :id")
     Optional<ConversationAttachment> findByIdForUpdate(@org.springframework.data.repository.query.Param("id") Long id);
 
+    /**
+     * Lock every attachment of the given conversation messages in id order before reading live
+     * rows to credit storage quotas. Serializes DM deletes against concurrent file-manager deletes
+     * and reply deletes.
+     */
+    @org.springframework.data.jpa.repository.Query(value = """
+            select a.id from conversation_attachments a
+             where a.conversation_message_id in (:messageIds)
+             order by a.id
+               for update of a
+            """, nativeQuery = true)
+    List<Long> lockByMessageIds(
+            @org.springframework.data.repository.query.Param("messageIds") Collection<Long> messageIds);
+
     /** Same join-fetch reasoning as the batch variant below. */
     @org.springframework.data.jpa.repository.Query("""
             select a from ConversationAttachment a

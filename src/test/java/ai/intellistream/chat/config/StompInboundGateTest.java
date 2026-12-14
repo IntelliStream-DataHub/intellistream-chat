@@ -94,8 +94,7 @@ class StompInboundGateTest {
      */
     @org.junit.jupiter.api.Test
     void subscribeBudget_dropsTheFramePastTheLimitOnOneSession() {
-        var limiter = mock(RateLimiter.class);
-        when(limiter.isEnabled()).thenReturn(true);
+        var limiter = new RateLimiter();
         var limited = new StompAuthorizationConfig(channels, conversations, mock(CurrentUser.class),
                 limiter, mock(SuspensionRegistry.class),
                 mock(SuspendedSessionEvictor.class)).inboundInterceptor();
@@ -269,5 +268,85 @@ class StompInboundGateTest {
     void framesThatCarryNoDestinationDecisionPassUntouched() {
         assertThat(pass(StompCommand.UNSUBSCRIBE, null)).isNotNull();
         assertThat(pass(StompCommand.DISCONNECT, null)).isNotNull();
+    }
+
+    @Test
+    void crossSessionSubscribeCapStopsMultiSocketFloods() {
+        var realGate = new StompAuthorizationConfig(channels, conversations, mock(CurrentUser.class),
+                new RateLimiter(), mock(SuspensionRegistry.class),
+                mock(SuspendedSessionEvictor.class)).inboundInterceptor();
+        // Opening fresh sessions (each with its own per-session SubscribeBudget) must still hit
+        // the cross-session per-user ceiling.
+        int perSession = 1000;
+        int sessionsNeeded = StompAuthorizationConfig.SUBSCRIBE_USER_LIMIT_PER_MIN / perSession;
+        for (int s = 0; s < sessionsNeeded; s++) {
+            var attrs = new java.util.HashMap<String, Object>();
+            attrs.put(StompAuthorizationConfig.SESSION_USER_KEY, carol);
+            for (int i = 0; i < perSession; i++) {
+                var header = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+                header.setSessionId("multi-sess-" + s);
+                header.setSessionAttributes(attrs);
+                header.setUser(() -> carol.getUsername());
+                header.setDestination("/topic/presence");
+                header.setSubscriptionId("sub-0");
+                var msg = MessageBuilder.createMessage(new byte[0], header.getMessageHeaders());
+                assertThat(realGate.preSend(msg, null)).isNotNull();
+            }
+        }
+        // Next subscribe from a brand-new session for the same user is dropped.
+        var freshAttrs = new java.util.HashMap<String, Object>();
+        freshAttrs.put(StompAuthorizationConfig.SESSION_USER_KEY, carol);
+        var extra = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+        extra.setSessionId("multi-sess-overflow");
+        extra.setSessionAttributes(freshAttrs);
+        extra.setUser(() -> carol.getUsername());
+        extra.setDestination("/topic/presence");
+        extra.setSubscriptionId("sub-0");
+        var extraMsg = MessageBuilder.createMessage(new byte[0], extra.getMessageHeaders());
+        assertThat(realGate.preSend(extraMsg, null)).isNull();
+    }
+
+    @Test
+    void activeSubscriptionCountCapStopsUnboundedRegistryGrowth() {
+        var attrs = new java.util.HashMap<String, Object>();
+        attrs.put(StompAuthorizationConfig.SESSION_USER_KEY, carol);
+        for (int i = 0; i < StompAuthorizationConfig.MAX_ACTIVE_SUBSCRIPTIONS_PER_SESSION; i++) {
+            var header = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+            header.setSessionId("cap-sess");
+            header.setSessionAttributes(attrs);
+            header.setDestination("/topic/presence");
+            header.setSubscriptionId("sub-" + i);
+            assertThat(gate.preSend(MessageBuilder.createMessage(new byte[0], header.getMessageHeaders()), null))
+                    .isNotNull();
+        }
+        // Re-subscribing with an already-tracked id does not consume another slot.
+        var dup = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+        dup.setSessionId("cap-sess");
+        dup.setSessionAttributes(attrs);
+        dup.setDestination("/topic/presence");
+        dup.setSubscriptionId("sub-0");
+        assertThat(gate.preSend(MessageBuilder.createMessage(new byte[0], dup.getMessageHeaders()), null))
+                .isNotNull();
+
+        // One more distinct subscription id is refused.
+        var overflow = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+        overflow.setSessionId("cap-sess");
+        overflow.setSessionAttributes(attrs);
+        overflow.setDestination("/topic/presence");
+        overflow.setSubscriptionId("sub-overflow");
+        assertThatThrownBy(() -> gate.preSend(
+                MessageBuilder.createMessage(new byte[0], overflow.getMessageHeaders()), null))
+                .isInstanceOf(AccessDeniedException.class);
+
+        // UNSUBSCRIBE frees a slot so the next subscription succeeds.
+        var unsub = StompHeaderAccessor.create(StompCommand.UNSUBSCRIBE);
+        unsub.setSessionId("cap-sess");
+        unsub.setSessionAttributes(attrs);
+        unsub.setSubscriptionId("sub-0");
+        assertThat(gate.preSend(MessageBuilder.createMessage(new byte[0], unsub.getMessageHeaders()), null))
+                .isNotNull();
+
+        assertThat(gate.preSend(MessageBuilder.createMessage(new byte[0], overflow.getMessageHeaders()), null))
+                .isNotNull();
     }
 }

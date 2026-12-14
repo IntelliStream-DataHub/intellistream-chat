@@ -25,6 +25,26 @@ import java.util.Optional;
 
 
 public interface ChannelRepository extends JpaRepository<Channel, Long> {
+    /**
+     * Take a true PostgreSQL {@code FOR UPDATE} lock on the channel row (not {@code FOR NO KEY UPDATE})
+     * so concurrent uploads inserting into {@code messages} (which acquire {@code FOR KEY SHARE} for
+     * the FK check) wait until {@code ChannelService.destroy} commits instead of slipping an
+     * uncredited attachment past the destroy scan.
+     */
+    @org.springframework.data.jpa.repository.Query(
+            value = "select id from channels where id = :id for update",
+            nativeQuery = true)
+    Optional<Long> lockById(@org.springframework.data.repository.query.Param("id") Long id);
+
+    /**
+     * Hard-delete a channel row directly (cascading messages, attachments, memberships, reads) and
+     * clear the persistence context so managed Message/Attachment entities loaded to compute quota
+     * credits cannot trip Hibernate's TransientPropertyValueException on flush.
+     */
+    @org.springframework.data.jpa.repository.Modifying(clearAutomatically = true, flushAutomatically = true)
+    @org.springframework.data.jpa.repository.Query("delete from Channel c where c.id = :id")
+    int deleteChannelById(@org.springframework.data.repository.query.Param("id") Long id);
+
     Optional<Channel> findBySlug(String slug);
 
     /**
