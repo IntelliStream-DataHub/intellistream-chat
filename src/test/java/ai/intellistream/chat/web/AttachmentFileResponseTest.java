@@ -108,9 +108,9 @@ class AttachmentFileResponseTest {
     void svgAndHtmlNeverRenderInlineWhateverTheParameterSays() throws Exception {
         mvc.perform(get("/file").param("name", "x.svg").param("type", "image/svg+xml")
                         .param("disposition", "inline"))
-                // Not its stored type either: a file that is not shown inline is not served as
-                // anything this origin's own pages could load as a subresource.
-                .andExpect(header().string("Content-Type", "application/octet-stream"))
+                // SVG keeps its type so the <img> thumbnail still decodes; it is the disposition
+                // that keeps it from opening as a document.
+                .andExpect(header().string("Content-Type", "image/svg+xml"))
                 .andExpect(header().string("Content-Disposition", "attachment; filename*=UTF-8''x.svg"));
         mvc.perform(get("/file").param("name", "x.html").param("type", "text/html")
                         .param("disposition", "inline"))

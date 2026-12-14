@@ -38,6 +38,25 @@ public interface AttachmentRepository extends JpaRepository<Attachment, Long> {
     @org.springframework.data.jpa.repository.Query("select a from Attachment a where a.id = :id")
     Optional<Attachment> findByIdForUpdate(@org.springframework.data.repository.query.Param("id") Long id);
 
+    /**
+     * Take {@code FOR UPDATE} locks on every attachment of these messages and of their replies, in
+     * id order, and return nothing useful — call it before reading the rows that a delete is about
+     * to credit back. A file-manager delete locks the one attachment it tombstones, so a message
+     * delete that reads its attachments without waiting for that lock can still see the row as
+     * live and credit the same bytes a second time; so can a thread delete racing the delete of
+     * one of its replies. Native, because {@code FOR UPDATE} cannot span the outer join the
+     * fetching query below needs.
+     */
+    @org.springframework.data.jpa.repository.Query(value = """
+            select a.id from attachments a
+              join messages m on m.id = a.message_id
+             where m.id in (:messageIds) or m.parent_id in (:messageIds)
+             order by a.id
+               for update of a
+            """, nativeQuery = true)
+    List<Long> lockByMessageIdsIncludingReplies(
+            @org.springframework.data.repository.query.Param("messageIds") Collection<Long> messageIds);
+
     List<Attachment> findByMessageOrderByCreatedAtAsc(Message message);
 
     List<Attachment> findByMessageInOrderByCreatedAtAsc(Collection<Message> messages);

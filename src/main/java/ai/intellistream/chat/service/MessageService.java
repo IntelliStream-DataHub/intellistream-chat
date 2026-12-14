@@ -569,6 +569,10 @@ public class MessageService {
         }
         indexedIds.add(messageId);
 
+        // Lock before reading: which of these rows are still live decides what is credited, and
+        // a file-manager delete or a reply's own delete may be tombstoning or removing one of them
+        // right now. Waiting for it here means the read below sees how that ended.
+        attachmentRepository.lockByMessageIdsIncludingReplies(List.of(messageId));
         var allAttachments = attachmentRepository.findByMessageIdsIncludingReplies(List.of(messageId));
         for (var a : allAttachments) {
             fileKeys.add(a.getStorageKey());

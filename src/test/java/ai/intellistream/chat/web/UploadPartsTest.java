@@ -61,12 +61,27 @@ class UploadPartsTest {
     @TempDir
     Path dir;
 
+    /**
+     * The one non-inline type that keeps its own: the client shows image attachments through
+     * {@code <img>}, which will not decode an SVG served as anything else. It still never opens
+     * as a document.
+     */
+    @org.junit.jupiter.api.Test
+    void svgKeepsItsTypeButIsNeverInline() {
+        var body = new ByteArrayResource("<svg/>".getBytes(StandardCharsets.UTF_8));
+        for (var disp : new String[] { null, "attachment", "inline" }) {
+            var response = UploadParts.fileResponse(body, "pic.svg", "image/svg+xml", disp, "\"etag-1\"");
+            assertThat(response.getHeaders().getContentType()).isEqualTo(MediaType.parseMediaType("image/svg+xml"));
+            assertThat(response.getHeaders().getFirst(HttpHeaders.CONTENT_DISPOSITION)).startsWith("attachment;");
+            assertThat(response.getHeaders().getFirst("X-Content-Type-Options")).isEqualTo("nosniff");
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({
             "app.js,     text/javascript",
             "app.js,     application/javascript",
             "page.html,  text/html",
-            "pic.svg,    image/svg+xml",
             "style.css,  text/css",
             "doc.xhtml,  application/xhtml+xml",
             "data.xml,   application/xml",
@@ -146,7 +161,7 @@ class UploadPartsTest {
         assertThat(chPreview.html()).contains("<h1>Hello").doesNotContain("<script");
 
         var convAttachments = mock(ConversationAttachmentService.class);
-        var convSvg = new ConversationAttachment(null, "pic.svg", "image/svg+xml", 8L, "k-svg");
+        var convSvg = new ConversationAttachment(null, "page.html", "text/html", 8L, "k-html");
         var convMd = new ConversationAttachment(null, "notes.md", "text/markdown", 32L, "k-cmd");
         when(convAttachments.requireForDownload(10L, 1L, alice)).thenReturn(convSvg);
         when(convAttachments.resolve(convSvg)).thenReturn(jsFile);

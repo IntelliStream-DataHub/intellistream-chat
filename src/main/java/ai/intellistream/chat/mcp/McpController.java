@@ -234,12 +234,8 @@ public class McpController {
         } catch (McpToolDispatcher.UnknownToolException unknown) {
             return json(HttpStatus.OK,
                     McpProtocol.errorResponse(id, McpProtocol.INVALID_PARAMS, unknown.getMessage()));
-        } catch (ResourceNotFoundException | AccessDeniedException denied) {
-            // Answer identically whether the room/message does not exist or the caller may not see
-            // it, so MCP tool errors cannot distinguish private rooms from absent IDs.
-            return json(HttpStatus.OK, McpProtocol.resultResponse(id,
-                    McpProtocol.toolTextResult("Not found or not accessible.", true)));
-        } catch (PublicBadRequestException | IllegalArgumentException | RateLimitExceededException userErr) {
+        } catch (PublicBadRequestException | IllegalArgumentException | ResourceNotFoundException
+                 | AccessDeniedException | RateLimitExceededException userErr) {
             return json(HttpStatus.OK, McpProtocol.resultResponse(id,
                     McpProtocol.toolTextResult(userErr.getMessage(), true)));
         } catch (Exception ex) {

@@ -49,6 +49,13 @@ public final class UploadParts {
         }
     }
 
+    private static boolean isSvg(String servedType) {
+        if (servedType == null) return false;
+        int semi = servedType.indexOf(';');
+        var bare = (semi >= 0 ? servedType.substring(0, semi) : servedType).strip();
+        return bare.equalsIgnoreCase("image/svg+xml");
+    }
+
     /**
      * The response both download endpoints send once they have decided the caller may have the
      * file. One copy, because the two used to carry the same disposition rule pasted side by side,
@@ -57,7 +64,7 @@ public final class UploadParts {
      * <ul>
      *   <li><b>Type</b> — {@link AttachmentMedia#servedType} only when
      *       {@link AttachmentMedia#inlineSafe} agrees (raster images and video). Everything else is
-     *       forced to {@code application/octet-stream} so an uploaded script, stylesheet, SVG, or
+     *       forced to {@code application/octet-stream} so an uploaded script, stylesheet or
      *       HTML/XML document served from this origin cannot be loaded as a same-origin subresource
      *       despite {@code Content-Disposition: attachment} and {@code nosniff}.</li>
      *   <li><b>Disposition</b> — {@code attachment} unless the caller asked for {@code inline}
@@ -83,7 +90,13 @@ public final class UploadParts {
         var inline = "inline".equalsIgnoreCase(dispositionParam) && inlineSafe;
         var encoded = URLEncoder.encode(filename, StandardCharsets.UTF_8).replace("+", "%20");
         var disposition = (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encoded;
-        var responseType = inlineSafe ? parseMediaType(served) : MediaType.APPLICATION_OCTET_STREAM;
+        // SVG keeps its type although it is never offered inline: the client shows every image/*
+        // attachment through <img>, which ignores the disposition and runs no script, and an <img>
+        // will not decode an SVG served as anything else. The contexts in which an SVG could act
+        // as a document are closed elsewhere — attachment disposition for navigation, and the
+        // page's own CSP (object-src 'none', a fixed frame-src) for embedding.
+        var keepType = inlineSafe || isSvg(served);
+        var responseType = keepType ? parseMediaType(served) : MediaType.APPLICATION_OCTET_STREAM;
         var builder = ResponseEntity.ok()
                 .contentType(responseType)
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition)
