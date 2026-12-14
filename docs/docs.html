@@ -2119,7 +2119,8 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
       reference doubles in width, so a 32 GiB heap holds <i>less</i> usable data than a 31 GiB one.
       Switch to ZGC when a pause is visible to users and you've confirmed it's the pause, not the
       database or the network &mdash; a real case above ~4 GiB with strict latency goals (the
-      <code>scalability.md</code> benchmarks use it at 100,000 connections / 11.2 GiB). Drop
+      <code>scalability.md</code> 100,000-connection benchmark runs in 10.9 GiB on default G1 and
+      11.2 GiB on ZGC). Drop
       <code>+UseStringDeduplication</code> under ZGC, it's G1-only, and fix <code>-Xms</code> to
       <code>-Xmx</code> at that size so the heap isn't resized while 100,000 sockets are attached.
     </p>

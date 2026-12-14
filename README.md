@@ -90,9 +90,9 @@ for containers all the way down, and [`frontend.md`](frontend.md) for the revers
 ### It fits on a very small machine
 
 Measured, not estimated: the whole application boots and serves inside a hard
-`MemoryMax=900M` / `CPUQuota=100%` cgroup, peaking at **490 MB** with `-Xmx320m` while posting,
-threading and searching. One core, well under a gigabyte, and no second service to run because the
-search index is embedded and the message broker is in-process.
+`MemoryMax=900M` / `CPUQuota=100%` cgroup, peaking at **507 MB** (cgroup peak; 522 MB `VmHWM`) with
+`-Xmx320m` while posting, threading and searching. One core, well under a gigabyte, and no second
+service to run because the search index is embedded and the message broker is in-process.
 
 Those numbers do not include calls. Media never touches this process — it goes through the TURN
 relay — but the relay is bandwidth the box has to have: about 128 kbit/s per voice call and 4 Mbit/s
@@ -161,16 +161,17 @@ Every one of those is replaceable behind an existing seam — see
 
 ## Performance
 
-Measured on one Broadwell 12-core / 31 GB virtual machine with the load generator running 
-**on the same box**, so these are floors rather than ceilings. Full method, raw results and 
-analysis in [`scalability.md`](scalability.md); the harness is in [`benchmark/`](benchmark/).
+Measured on one AMD Ryzen 9 7950X (16-core / 32-thread, 61 GiB) machine with Postgres 18 and the
+load generator running **on the same box**, so these are floors rather than ceilings. Full method,
+raw results, earlier 12-core Broadwell baseline and analysis in [`scalability.md`](scalability.md);
+the harness is in [`benchmark/`](benchmark/).
 
 | | |
 |---|---|
-| Messages persisted + delivered | **17,066 / second**, p50 21.6 ms end-to-end, 0 dropped |
-| Fan-out into 50-member rooms | **136,043 deliveries / second**, 0 dropped |
-| Concurrent connections served | **100,000**, 47,484 deliveries/s, 0 dropped, p50 792 ms |
-| Memory holding 100,000 connections | **11.2 GiB** RSS, whole JVM |
+| Messages persisted + delivered | **63,856 / second**, p50 6.0 ms end-to-end, p99 13.6 ms, 0 dropped |
+| Fan-out into 50-member rooms | **661,790 deliveries / second**, 0 dropped over 16.58M deliveries |
+| Concurrent connections served | **100,000**, 47,495 deliveries/s, 0 dropped, p50 490.8 ms, p99 2.20 s |
+| Memory holding 100,000 connections | **10.9 GiB** RSS, whole JVM (`-Xmx10g`, default G1GC) |
 | Attachment upload | **~380 MB/s** (~3 Gbps) single stream |
 
 Two design decisions behind those numbers are worth knowing before you fork:
@@ -193,7 +194,7 @@ Two design decisions behind those numbers are worth knowing before you fork:
 Performance is easy to demonstrate and hard to keep. What makes that possible here is that the
 codebase is small, conventional and covered:
 
-- **981 tests across 101 classes** (47 integration, 54 unit), running in about six minutes.
+- **1,680 tests across 185 classes** (59 integration, 126 unit), running in about three minutes.
   Integration tests run against a real PostgreSQL via Testcontainers — never H2, which silently
   accepts SQL that Postgres rejects.
 - **Conventions are written down.** [`AGENTS.md`](AGENTS.md) documents the decisions you cannot infer
@@ -241,7 +242,7 @@ scratch. A feature typically touches one service, one controller, one migration 
    migration plus a JPA entity plus a repository. New endpoint? Decide `requireMember` or
    `requireWriteAccess` first.
 5. **Keep the suite green.** Add a unit test for pure logic and an integration test under
-   `integration/` for anything database-shaped. The existing 981 tests are the floor, not the ceiling.
+   `integration/` for anything database-shaped. The existing 1,680 tests are the floor, not the ceiling.
 
 ### What's intentionally under-engineered (so a fork can swap it)
 
@@ -498,7 +499,7 @@ your behalf.
 systemctl --user enable --now podman.socket   # one-time: expose the socket Testcontainers needs
 export DOCKER_HOST=unix:///run/user/$(id -u)/podman/podman.sock
 
-./gradlew test                                            # full suite: 981 tests, ~6 min
+./gradlew test                                            # full suite: 1,680 tests, ~3 min
 ./gradlew test --tests 'ai.intellistream.chat.service.*'  # unit only — no Docker needed
 ```
 
@@ -528,10 +529,11 @@ being modified by whoever is around, and the pool of people who can safely chang
 codebase is very much larger than the pool who can safely change an async Rust one. That gap is the
 biggest number in the total cost of ownership, and it appears in no benchmark.
 
-**The performance argument does not apply here.** One machine already does 17,066 messages a second
-end to end and holds 100,000 concurrent connections in 11.2 GiB, while a small deployment runs in
-under 500 MB. The limits that matter in a chat server are the database, the search index and the
-network, not the language runtime. A faster language would move a number that is not the constraint.
+**The performance argument does not apply here.** One machine already does 63,856 messages a second
+end to end (661,790 fan-out deliveries/s) and holds 100,000 concurrent connections in 10.9 GiB,
+while a small deployment runs in ~510 MB. The limits that matter in a chat server are the database,
+the search index and the network, not the language runtime. A faster language would move a number
+that is not the constraint.
 
 **The libraries are the product.** Spring Security's OIDC support, Hibernate and Flyway, and
 embedded Lucene are decades of accumulated correctness in exactly the areas where a bug is a
