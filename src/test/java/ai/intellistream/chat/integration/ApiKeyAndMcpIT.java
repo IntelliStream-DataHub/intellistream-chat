@@ -25,6 +25,7 @@ import ai.intellistream.chat.repository.ApiKeyRepository;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.ApiKeyAuthenticationToken;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.service.ApiKeyService;
@@ -57,6 +58,12 @@ import tools.jackson.databind.ObjectMapper;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -248,5 +255,50 @@ class ApiKeyAndMcpIT {
                 mapper.readTree("{\"query\":\"Deploy complete\",\"limit\":10}"));
         assertThat(search.get("isError")).isEqualTo(false);
         assertThat(search.get("content").toString()).contains("Deploy complete");
+    }
+
+    @Test
+    void concurrentApiKeyCreatesNeverExceedPerUserCap() throws Exception {
+        var owner = newUser("race-owner");
+        // Default cap is 10; pre-fill 8 slots so 8 racing threads contend for the last 2 slots.
+        for (int i = 0; i < 8; i++) {
+            apiKeyService.create(owner, "Seed-" + i, 7);
+        }
+
+        int threads = 8;
+        var barrier = new CyclicBarrier(threads);
+        var pool = Executors.newFixedThreadPool(threads);
+        var succeeded = new AtomicInteger();
+        var rejected = new AtomicInteger();
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final int idx = i;
+                futures.add(pool.submit(() -> {
+                    barrier.await();
+                    try {
+                        apiKeyService.create(owner, "Race-" + idx, 7);
+                        succeeded.incrementAndGet();
+                    } catch (PublicBadRequestException ex) {
+                        assertThat(ex.getMessage()).contains("at most 10");
+                        rejected.incrementAndGet();
+                    }
+                    return null;
+                }));
+            }
+            for (var f : futures) {
+                try {
+                    f.get();
+                } catch (ExecutionException e) {
+                    throw new AssertionError("Unexpected failure in concurrent API key create", e.getCause());
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(succeeded.get()).isEqualTo(2);
+        assertThat(rejected.get()).isEqualTo(6);
+        assertThat(apiKeys.countActiveByUserId(owner.getId(), Instant.now())).isEqualTo(10L);
     }
 }

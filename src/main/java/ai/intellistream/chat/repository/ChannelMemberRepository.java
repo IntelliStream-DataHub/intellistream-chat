@@ -174,6 +174,7 @@ public interface ChannelMemberRepository extends JpaRepository<ChannelMember, Lo
                    and u.suspended_at is null
                    and u.email is not null
                    and btrim(u.email) <> ''
+                   and (:requireVerifiedEmail = false or u.email_verified = true)
                    and coalesce(cm.email_notify_enabled, u.email_notify_enabled) = true
                    and (case when cm.notify_level = 'DEFAULT' then u.notify_default else cm.notify_level end) <> 'NONE'
             )
@@ -218,7 +219,8 @@ public interface ChannelMemberRepository extends JpaRepository<ChannelMember, Lo
                                              @Param("lookbackCutoff") java.time.Instant lookbackCutoff,
                                              @Param("defaultDelayMinutes") int defaultDelayMinutes,
                                              @Param("defaultRepeatMinutes") int defaultRepeatMinutes,
-                                             @Param("batchSize") int batchSize);
+                                             @Param("batchSize") int batchSize,
+                                             @Param("requireVerifiedEmail") boolean requireVerifiedEmail);
 
     @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("""

@@ -179,4 +179,40 @@ class UserProvisioningFastPathTest {
         // null field would push every one of those accounts onto the write path on every request.
         assertThat(service.findUnchanged(claims)).containsSame(existing);
     }
+
+    @Test
+    void aChangedEmailVerifiedFlagFallsThroughToProvisioning() {
+        var unverifiedRow = rowMatching(SETTLED);
+        when(users.findBySubject(SUBJECT)).thenReturn(Optional.of(unverifiedRow));
+
+        var verifiedClaims = new ClaimView(SUBJECT, "alice", "alice@example.com", "Alice Example", false, true);
+        assertThat(service.findUnchanged(verifiedClaims)).isEmpty();
+
+        unverifiedRow.setEmailVerified(true);
+        assertThat(service.findUnchanged(verifiedClaims)).containsSame(unverifiedRow);
+        // Revoking verification on the IdP must also fall through rather than staying cached as verified.
+        assertThat(service.findUnchanged(SETTLED)).isEmpty();
+    }
+
+    @Test
+    void upsertPersistsEmailVerifiedFromTokenOnInsertAndUpdate() {
+        var inserted = new User(SUBJECT, "alice", "alice@example.com", "Alice Example");
+        when(users.findBySubject(SUBJECT))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(inserted));
+        when(users.findByUsernameIgnoreCase("alice")).thenReturn(Optional.empty());
+
+        var created = service.upsert(SUBJECT, "alice", "alice@example.com", "Alice Example", false, true);
+
+        verify(users).insertIgnore(SUBJECT, "alice", "alice@example.com", "Alice Example", false, true);
+        assertThat(created.isEmailVerified()).isTrue();
+
+        // Update path: flag follows the token in both directions (true -> false and false -> true).
+        when(users.findBySubject(SUBJECT)).thenReturn(Optional.of(inserted));
+        var downgraded = service.upsert(SUBJECT, "alice", "alice@example.com", "Alice Example", false, false);
+        assertThat(downgraded.isEmailVerified()).isFalse();
+
+        var reverified = service.upsert(SUBJECT, "alice", "alice@example.com", "Alice Example", false, true);
+        assertThat(reverified.isEmailVerified()).isTrue();
+    }
 }

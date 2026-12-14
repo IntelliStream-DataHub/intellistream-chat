@@ -131,7 +131,8 @@ public class ApiKeyService {
             throw new PublicBadRequestException("API key name must be at most " + MAX_NAME_LEN + " characters.");
         }
 
-        var managedOwner = users.findById(owner.getId())
+        // Lock the owner's user row so concurrent creates serialise the active-key count and insert.
+        var managedOwner = users.findByIdForUpdate(owner.getId())
                 .orElseThrow(() -> new IllegalStateException("User missing: " + owner.getId()));
         var now = Instant.now();
         long active = keys.countActiveByUserId(managedOwner.getId(), now);

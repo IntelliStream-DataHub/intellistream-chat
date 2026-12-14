@@ -468,6 +468,7 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
                     and cm.user.id = :recipientId
                     and cm.channel.archivedAt is null
                     and cm.user.suspendedAt is null
+                    and (:requireVerifiedEmail = false or cm.user.emailVerified = true)
                     and coalesce(cm.emailNotifyEnabled, cm.user.emailNotifyEnabled) = true
               )
               and not exists (
@@ -482,6 +483,7 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
                                              @Param("recipientId") Long recipientId,
                                              @Param("after") Instant after,
                                              @Param("upTo") Instant upTo,
+                                             @Param("requireVerifiedEmail") boolean requireVerifiedEmail,
                                              Pageable pageable);
 
     /**
@@ -502,6 +504,7 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
                     and cm.user.id = :recipientId
                     and cm.channel.archivedAt is null
                     and cm.user.suspendedAt is null
+                    and (:requireVerifiedEmail = false or cm.user.emailVerified = true)
                     and coalesce(cm.emailNotifyEnabled, cm.user.emailNotifyEnabled) = true
               )
               and not exists (
@@ -520,5 +523,6 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
                                                     @Param("recipientId") Long recipientId,
                                                     @Param("after") Instant after,
                                                     @Param("upTo") Instant upTo,
+                                                    @Param("requireVerifiedEmail") boolean requireVerifiedEmail,
                                                     Pageable pageable);
 }
