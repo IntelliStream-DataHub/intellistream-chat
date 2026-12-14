@@ -47,6 +47,7 @@ public class MailProperties {
     private String fromName = "";
     private String subject = DEFAULT_SUBJECT;
     private String baseUrl = "";
+    private boolean requireVerifiedEmail = true;
     private int defaultUnreadDelayMinutes = DEFAULT_UNREAD_DELAY_MINUTES;
     private int defaultRepeatDelayMinutes = DEFAULT_REPEAT_DELAY_MINUTES;
     private int maxSnippets = 5;
@@ -142,6 +143,11 @@ public class MailProperties {
 
     public String getBaseUrl() { return baseUrl; }
     public void setBaseUrl(String baseUrl) { this.baseUrl = baseUrl; }
+
+    public boolean isRequireVerifiedEmail() { return requireVerifiedEmail; }
+    public void setRequireVerifiedEmail(boolean requireVerifiedEmail) {
+        this.requireVerifiedEmail = requireVerifiedEmail;
+    }
 
     public int getDefaultUnreadDelayMinutes() { return defaultUnreadDelayMinutes; }
     public void setDefaultUnreadDelayMinutes(int defaultUnreadDelayMinutes) {

@@ -53,7 +53,7 @@ class ApiKeyServiceTest {
         service = new ApiKeyService(keyRepo, userRepo, true, 3);
         alice = new User("kc-alice", "alice", "alice@example.com", "Alice");
         ReflectionTestUtils.setField(alice, "id", 10L);
-        when(userRepo.findById(10L)).thenReturn(Optional.of(alice));
+        when(userRepo.findByIdForUpdate(10L)).thenReturn(Optional.of(alice));
         when(keyRepo.save(any(ApiKey.class))).thenAnswer(inv -> {
             ApiKey k = inv.getArgument(0);
             ReflectionTestUtils.setField(k, "id", 99L);
@@ -89,6 +89,7 @@ class ApiKeyServiceTest {
         assertThatThrownBy(() -> service.create(alice, "Fourth", 7))
                 .isInstanceOf(PublicBadRequestException.class)
                 .hasMessageContaining("at most 3");
+        verify(userRepo).findByIdForUpdate(10L);
 
         assertThatThrownBy(() -> service.create(alice, "   ", 7))
                 .isInstanceOf(PublicBadRequestException.class)

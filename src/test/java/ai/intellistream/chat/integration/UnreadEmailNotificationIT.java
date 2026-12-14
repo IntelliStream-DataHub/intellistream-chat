@@ -113,6 +113,13 @@ class UnreadEmailNotificationIT {
 
     private User newUser(String name) {
         var n = name + "-" + SEQ.incrementAndGet();
+        var u = new User("kc-" + n, n, n + "@example.com", n);
+        u.setEmailVerified(true);
+        return users.save(u);
+    }
+
+    private User newUnverifiedUser(String name) {
+        var n = name + "-" + SEQ.incrementAndGet();
         return users.save(new User("kc-" + n, n, n + "@example.com", n));
     }
 
@@ -146,8 +153,12 @@ class UnreadEmailNotificationIT {
     }
 
     private List<Object[]> findDue(Instant now) {
+        return findDue(now, true);
+    }
+
+    private List<Object[]> findDue(Instant now, boolean requireVerifiedEmail) {
         em.flush();
-        return members.findDueEmailNotifications(now, now.minus(Duration.ofHours(48)), 15, 120, 100);
+        return members.findDueEmailNotifications(now, now.minus(Duration.ofHours(48)), 15, 120, 100, requireVerifiedEmail);
     }
 
     @Test
@@ -159,6 +170,7 @@ class UnreadEmailNotificationIT {
         // Fresh user + memberships inherit server defaults (15m wait, 120m repeat, enabled),
         // and the YAML-bound MailProperties preserves the full default subject including #{channel}.
         assertThat(boundMailProperties.getSubject()).isEqualTo(MailProperties.DEFAULT_SUBJECT);
+        assertThat(boundMailProperties.isRequireVerifiedEmail()).isTrue();
         var initial = notify.emailFor(inherited, alice);
         assertThat(initial.enabled()).isNull();
         assertThat(initial.effectiveEnabled()).isTrue();
@@ -223,7 +235,7 @@ class UnreadEmailNotificationIT {
         em.flush();
         assertThat(findDue(now)).isEmpty();
         var snippetsAfterRead = messages.findUnreadSnippetsForEmail(
-                ch.getId(), bob.getId(), now.minus(Duration.ofHours(1)), now, PageRequest.of(0, 5));
+                ch.getId(), bob.getId(), now.minus(Duration.ofHours(1)), now, true, PageRequest.of(0, 5));
         assertThat(snippetsAfterRead).isEmpty();
 
         // A follow-up message after reading becomes due after just the 5m wait delay — without
@@ -252,8 +264,11 @@ class UnreadEmailNotificationIT {
         var mutedUser = newUser("muted");
         var disabledUser = newUser("disabled");
         var suspendedUser = newUser("suspended");
-        var blankEmailUser = users.save(new User("kc-blank-" + SEQ.incrementAndGet(),
-                "blank-" + SEQ.get(), "   ", "Blank"));
+        var blankEmail = new User("kc-blank-" + SEQ.incrementAndGet(),
+                "blank-" + SEQ.get(), "   ", "Blank");
+        // Verified, so that what keeps this user out is the blank address and nothing else.
+        blankEmail.setEmailVerified(true);
+        var blankEmailUser = users.save(blankEmail);
 
         var ch = newChannel("alerts", alice);
         for (var u : List.of(mentionsUser, mutedUser, disabledUser, suspendedUser, blankEmailUser)) {
@@ -286,7 +301,7 @@ class UnreadEmailNotificationIT {
         // Mention snippet query returns only the mention message, not the general chatter.
         var mentionSnippets = messages.findUnreadMentionSnippetsForEmail(
                 ch.getId(), mentionsUser.getId(), now.minus(Duration.ofHours(5)),
-                mentionMsg.getCreatedAt(), PageRequest.of(0, 5));
+                mentionMsg.getCreatedAt(), true, PageRequest.of(0, 5));
         assertThat(mentionSnippets).extracting(Message::getId).containsExactly(mentionMsg.getId());
 
         // Archiving the channel excludes it immediately.
@@ -541,5 +556,96 @@ class UnreadEmailNotificationIT {
         em.flush();
         em.clear();
         assertThat(service.sendDueNotifications(now.plus(Duration.ofMinutes(30)))).isZero();
+    }
+
+    @Test
+    void requireVerifiedEmailGatesChannelAndSelfDmRecipientsButAllowsPreferences() throws Exception {
+        var now = Instant.now();
+        var alice = newUser("alice-ver");
+        var verified = newUser("verified-rcpt");
+        var unverified = newUnverifiedUser("unverified-rcpt");
+
+        // Unverified users may still read and change email notification preferences.
+        var pref = notify.setAccountEmailDefault(unverified, true, 10, 60);
+        assertThat(pref.effectiveEnabled()).isTrue();
+        assertThat(pref.effectiveDelayMinutes()).isEqualTo(10);
+
+        var ch = newChannel("verified-only", alice);
+        for (var u : List.of(verified, unverified)) {
+            channels.join(ch, u);
+            notify.setLevelFor(ch, u, NotificationLevel.ALL);
+            backdateJoin(ch, u, now.minus(Duration.ofHours(4)));
+        }
+        var chMsg = postAt(ch, alice, "hey @" + unverified.getUsername() + " deploy ready",
+                now.minus(Duration.ofMinutes(25)));
+
+        // Self-DMs for both verified and unverified users.
+        var verifiedSelf = conversations.directBetween(verified, verified);
+        var unverifiedSelf = conversations.directBetween(unverified, unverified);
+        var vSelfMsg = conversations.post(verifiedSelf, verified, "Verified self-DM alert");
+        var uSelfMsg = conversations.post(unverifiedSelf, unverified, "Unverified self-DM alert");
+        em.flush();
+        for (var id : List.of(vSelfMsg.getId(), uSelfMsg.getId())) {
+            em.createNativeQuery("update conversation_messages set created_at = :ts where id = :id")
+                    .setParameter("ts", Timestamp.from(now.minus(Duration.ofMinutes(25))))
+                    .setParameter("id", id)
+                    .executeUpdate();
+        }
+        em.clear();
+
+        // Snippet TOCTOU queries respect requireVerifiedEmail on channel messages and mentions.
+        assertThat(messages.findUnreadSnippetsForEmail(
+                ch.getId(), unverified.getId(), now.minus(Duration.ofHours(1)), chMsg.getCreatedAt(),
+                true, PageRequest.of(0, 5))).isEmpty();
+        assertThat(messages.findUnreadMentionSnippetsForEmail(
+                ch.getId(), unverified.getId(), now.minus(Duration.ofHours(1)), chMsg.getCreatedAt(),
+                true, PageRequest.of(0, 5))).isEmpty();
+        assertThat(messages.findUnreadSnippetsForEmail(
+                ch.getId(), unverified.getId(), now.minus(Duration.ofHours(1)), chMsg.getCreatedAt(),
+                false, PageRequest.of(0, 5))).hasSize(1);
+        assertThat(messages.findUnreadMentionSnippetsForEmail(
+                ch.getId(), unverified.getId(), now.minus(Duration.ofHours(1)), chMsg.getCreatedAt(),
+                false, PageRequest.of(0, 5))).hasSize(1);
+
+        var props = new MailProperties();
+        props.setEnabled(true);
+        props.setHost("smtp.example.com");
+        props.setFrom("no-reply@example.com");
+        props.setBaseUrl("https://chat.example.com");
+        assertThat(props.isRequireVerifiedEmail()).isTrue();
+
+        var deliveredTo = new ArrayList<String>();
+        var delivery = mock(MailDelivery.class);
+        when(delivery.isAvailable()).thenReturn(true);
+        doAnswer(inv -> {
+            deliveredTo.add(inv.getArgument(2) + " | " + inv.getArgument(3));
+            return null;
+        }).when(delivery).send(anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+
+        var bf = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        bf.addBean("convMembers", conversationMembers);
+        bf.addBean("convMessages", conversationMessages);
+        var service = new UnreadEmailNotificationService(
+                members, messages,
+                bf.getBeanProvider(ConversationMemberRepository.class),
+                bf.getBeanProvider(ConversationMessageRepository.class),
+                appSettings, props, delivery, txManager, "UTC");
+
+        // Default (requireVerifiedEmail=true): only verified receives channel + self-DM mail;
+        // unverified receives nothing.
+        assertThat(service.sendDueNotifications(now)).isEqualTo(2);
+        assertThat(deliveredTo)
+                .hasSize(2)
+                .allSatisfy(line -> assertThat(line).startsWith(verified.getEmail() + " | "))
+                .noneSatisfy(line -> assertThat(line).contains(unverified.getEmail()));
+
+        // With requireVerifiedEmail=false: unverified receives both channel and self-DM mail
+        // (verified was already watermark-stamped above).
+        deliveredTo.clear();
+        props.setRequireVerifiedEmail(false);
+        assertThat(service.sendDueNotifications(now)).isEqualTo(2);
+        assertThat(deliveredTo)
+                .hasSize(2)
+                .allSatisfy(line -> assertThat(line).startsWith(unverified.getEmail() + " | "));
     }
 }

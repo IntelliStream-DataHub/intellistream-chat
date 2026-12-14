@@ -78,7 +78,24 @@ server:
   # to the maintainer's LAN IP so phones / other devices can reach the app during
   # mobile-layout testing.
   address: ${SERVER_ADDRESS:127.0.0.1}
-  forward-headers-strategy: framework
+  # Native (Tomcat's RemoteIpValve) rather than framework (Spring's ForwardedHeaderFilter) for two
+  # reasons: (1) RemoteIpValve only trusts X-Forwarded-* from internal-proxies and ignores RFC 7239
+  # Forwarded, so a client that is not a trusted proxy cannot choose getRemoteAddr() or the host in
+  # a redirect (a peer on the same private network still can — see internal-proxies below, and
+  # keep the app bound to loopback); (2) it rewrites
+  # the scheme at the container level so Tomcat's Request#configureSessionCookie marks JSESSIONID
+  # Secure behind a TLS proxy (a filter wrapper only affects Spring's CSRF cookie).
+  forward-headers-strategy: native
+  tomcat:
+    remoteip:
+      remote-ip-header: X-Forwarded-For
+      protocol-header: X-Forwarded-Proto
+      host-header: X-Forwarded-Host
+      port-header: X-Forwarded-Port
+      # Which peers count as the proxy is server.tomcat.remoteip.internal-proxies, left at Spring
+      # Boot's default: loopback and the private, link-local and CGNAT ranges. A proxy connecting
+      # from anywhere else is not trusted and its X-Forwarded-* headers are ignored — set
+      # SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES (a Java regex of peer addresses) for that case.
   servlet:
     session:
       # Match Keycloak's SSO Session Idle (8h). Keycloak is the authoritative
@@ -87,8 +104,9 @@ server:
       timeout: 8h
       # JSESSIONID Secure flag is auto-detected per request via Tomcat (it ORs
       # SessionCookieConfig.isSecure() with request.isSecure()). With
-      # forward-headers-strategy: framework (above), an X-Forwarded-Proto: https
-      # request is treated as secure and the cookie is marked Secure automatically.
+      # forward-headers-strategy: native (above), Tomcat's RemoteIpValve sees
+      # X-Forwarded-Proto: https from a trusted internal proxy at the container level,
+      # so both JSESSIONID and the CSRF cookie are marked Secure automatically.
       # SameSite is set programmatically via SecurityConfig.sessionCookieSameSite.
 
 ichat:
@@ -196,6 +214,17 @@ ichat:
   identity:
     link-by-verified-email: ${ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL:true}
 
+  # Bearer-JWT client allow-list for the stateless API / MCP / WebSocket chain
+  # (SecurityConfig.jwtDecoder). Alongside signature, issuer and expiry, every bearer JWT must
+  # carry one of these client ids in `azp` or `aud`, so tokens minted by the same realm for an
+  # unrelated client are refused. Comma-separated; defaults to this app's own Keycloak client id
+  # (including when supplied from Vault). To allow a second client on purpose (e.g. a dedicated
+  # CLI or integration client), list both: ICHAT_JWT_ACCEPTED_CLIENTS=ichat-client,my-cli-client
+  # — or add an Audience mapper on that client in Keycloak targeting ichat-client.
+  security:
+    jwt:
+      accepted-clients: ${ICHAT_JWT_ACCEPTED_CLIENTS:${spring.security.oauth2.client.registration.keycloak.client-id}}
+
   # Link previews: the card (title, description, site, picture) under a message that contains a
   # URL. The server fetches the page once the message is durable, on a small pool of its own, and
   # keeps one row per URL so the tenth person to paste an article costs no fetch. Every fetch —
@@ -290,6 +319,10 @@ ichat:
     subject: "${ICHAT_MAIL_SUBJECT:[{app}] {count} unread in #{channel}}"
     # External base URL for channel links in notification emails, e.g. https://chat.example.com
     base-url: ${ICHAT_MAIL_BASE_URL:}
+    # Only email recipients whose address the identity provider marked email_verified=true, so a
+    # self-registered account cannot direct mail at somebody else's address. Set false only for
+    # identity providers that do not send email_verified.
+    require-verified-email: ${ICHAT_MAIL_REQUIRE_VERIFIED_EMAIL:true}
     # Global defaults (each 1..1440 minutes; users can override globally in /profile or per channel).
     default-unread-delay-minutes: ${ICHAT_MAIL_DEFAULT_UNREAD_DELAY_MINUTES:15}
     default-repeat-delay-minutes: ${ICHAT_MAIL_DEFAULT_REPEAT_DELAY_MINUTES:120}

@@ -125,7 +125,7 @@ class StorageCreditBackTest {
             // alice's message with a 300-byte file; bob replied with a 700-byte one.
             var message = message(100L, channel, alice);
             var reply = message(101L, channel, bob);
-            when(messageRepository.findByIdWithChannelAndAuthor(100L)).thenReturn(Optional.of(message));
+            when(messageRepository.findByIdForUpdate(100L)).thenReturn(Optional.of(message));
             when(messageRepository.findRepliesIncludingDeleted(message)).thenReturn(List.of(reply));
             when(attachmentRepository.findByMessageIdsIncludingReplies(List.of(100L)))
                     .thenReturn(List.of(
@@ -185,6 +185,41 @@ class StorageCreditBackTest {
     }
 
     @Test
+    void destroyFiltersOutTombstonedAttachmentsDefensively() {
+        var fixture = new ChannelFixture();
+        var live = attachment(message(1L, fixture.channel, alice), "a-key", 500L);
+        var tombstoned = attachment(message(2L, fixture.channel, bob), "b-key", 250L);
+        tombstoned.softDelete(bob);
+        when(fixture.attachmentRepository.findLiveByChannelWithAuthor(fixture.channel))
+                .thenReturn(List.of(live, tombstoned));
+
+        asWorkspaceAdmin(() -> fixture.service.destroy(fixture.channel, alice));
+
+        // Even if the repository query ever stops filtering deleted rows, creditsForLive keeps
+        // tombstoned attachments out of releaseAll so they are never credited twice.
+        verify(fixture.quotas).releaseAll(Map.of(1L, 500L));
+    }
+
+    @Test
+    void destroyLocksChannelThenMessagesThenAttachmentsBeforeDeletingAndCrediting() {
+        var fixture = new ChannelFixture();
+
+        asWorkspaceAdmin(() -> fixture.service.destroy(fixture.channel, alice));
+
+        // Locking channel (FOR UPDATE) -> messages (by id) -> attachments (by id) prevents
+        // concurrent uploads from landing uncredited and prevents deadlocks against
+        // MessageService.delete and UserFileService.delete.
+        var ordered = inOrder(fixture.channelRepository, fixture.messageRepository,
+                fixture.attachmentRepository, fixture.quotas);
+        ordered.verify(fixture.channelRepository).lockById(10L);
+        ordered.verify(fixture.messageRepository).lockIdsByChannel(10L);
+        ordered.verify(fixture.attachmentRepository).lockByChannel(10L);
+        ordered.verify(fixture.attachmentRepository).findLiveByChannelWithAuthor(fixture.channel);
+        ordered.verify(fixture.channelRepository).deleteChannelById(10L);
+        ordered.verify(fixture.quotas).releaseAll(Map.of(1L, 500L, 2L, 250L));
+    }
+
+    @Test
     void onlyAWorkspaceAdminCanDestroyAChannel() {
         var fixture = new ChannelFixture();
 
@@ -195,12 +230,15 @@ class StorageCreditBackTest {
                 .assertThatThrownBy(() -> fixture.service.destroy(fixture.channel, alice))
                 .isInstanceOf(org.springframework.security.access.AccessDeniedException.class);
         org.mockito.Mockito.verify(fixture.channelRepository, org.mockito.Mockito.never())
-                .delete(any());
+                .deleteChannelById(any());
+        org.mockito.Mockito.verify(fixture.channelRepository, org.mockito.Mockito.never())
+                .lockById(any());
     }
 
     /** ChannelService.destroy's collaborators, with two uploaders' files in the doomed channel. */
     private final class ChannelFixture {
         final ChannelRepository channelRepository = mock(ChannelRepository.class);
+        final MessageRepository messageRepository = mock(MessageRepository.class);
         final AttachmentRepository attachmentRepository = mock(AttachmentRepository.class);
         final AttachmentService attachmentService = mock(AttachmentService.class);
         final StorageQuotaService quotas = mock(StorageQuotaService.class);
@@ -209,6 +247,7 @@ class StorageCreditBackTest {
 
         ChannelFixture() {
             var memberRepository = mock(ChannelMemberRepository.class);
+            when(channelRepository.lockById(channel.getId())).thenReturn(Optional.of(channel.getId()));
             when(memberRepository.findByChannelAndUser(channel, alice))
                     .thenReturn(Optional.of(new ChannelMember(channel, alice, ChannelRole.ADMIN)));
             // Only the live rows come back — a tombstoned attachment is excluded by the query itself,
@@ -223,7 +262,7 @@ class StorageCreditBackTest {
         private ChannelService channelService(ChannelMemberRepository memberRepository,
                                               ChannelService self) {
             return new ChannelService(channelRepository, memberRepository,
-                    mock(MessageRepository.class), attachmentRepository,
+                    messageRepository, attachmentRepository,
                     mock(MessageIndexService.class), attachmentService,
                     new ChannelAccessCache(60, 1024), mock(AppSettingsService.class),
                     new RateLimiter(), quotas,

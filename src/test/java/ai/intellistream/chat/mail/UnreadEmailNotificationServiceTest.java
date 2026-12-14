@@ -44,6 +44,7 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -112,10 +113,10 @@ class UnreadEmailNotificationServiceTest {
         var oldest = Instant.parse("2026-12-09T11:30:00Z");
         var newest = Instant.parse("2026-12-09T11:40:00Z");
 
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, true))
                 .thenReturn(List.<Object[]>of(candidateRow(10L, 42L, "general", 7L, "bob@example.com",
                         "ALL", watermark, 2L, oldest, newest)));
-        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), eq(7L), eq(watermark), eq(newest), any(Pageable.class)))
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), eq(7L), eq(watermark), eq(newest), eq(true), any(Pageable.class)))
                 .thenReturn(List.of(sampleMessage("alice", "Are you there?")));
 
         int sent = service.sendDueNotifications(now);
@@ -138,11 +139,11 @@ class UnreadEmailNotificationServiceTest {
         var wm = Instant.parse("2026-12-09T11:00:00Z");
         var oldest = Instant.parse("2026-12-09T11:30:00Z");
 
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, true))
                 .thenReturn(List.of(
                         candidateRow(10L, 42L, "general", 7L, "bob@example.com", "ALL", wm, 1L, oldest, oldest),
                         candidateRow(11L, 42L, "general", 8L, "carol@example.com", "ALL", wm, 1L, oldest, oldest)));
-        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), any(Pageable.class)))
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), eq(true), any(Pageable.class)))
                 .thenReturn(List.of(sampleMessage("alice", "hello")));
         doThrow(new MailAuthenticationException("bad creds"))
                 .when(delivery).send(anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
@@ -161,11 +162,11 @@ class UnreadEmailNotificationServiceTest {
         var wm = Instant.parse("2026-12-09T11:00:00Z");
         var oldest = Instant.parse("2026-12-09T11:30:00Z");
 
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, true))
                 .thenReturn(List.of(
                         candidateRow(10L, 42L, "general", 7L, "not-an-email", "MENTIONS", wm, 1L, oldest, oldest),
                         candidateRow(11L, 42L, "general", 8L, "carol@example.com", "MENTIONS", wm, 1L, oldest, oldest)));
-        when(messageRepo.findUnreadMentionSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), any(Pageable.class)))
+        when(messageRepo.findUnreadMentionSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), eq(true), any(Pageable.class)))
                 .thenReturn(List.of(sampleMessage("alice", "hi @carol")));
         doThrow(new AddressException("bad address"))
                 .when(delivery).send(anyString(), anyString(), eq("not-an-email"), anyString(), anyString(), anyString());
@@ -185,11 +186,11 @@ class UnreadEmailNotificationServiceTest {
         var wm = Instant.parse("2026-12-09T11:00:00Z");
         var oldest = Instant.parse("2026-12-09T11:30:00Z");
 
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, true))
                 .thenReturn(List.of(
                         candidateRow(10L, 42L, "general", 7L, "suppressed@example.com", "ALL", wm, 1L, oldest, oldest),
                         candidateRow(11L, 42L, "general", 8L, "carol@example.com", "ALL", wm, 1L, oldest, oldest)));
-        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), any(Pageable.class)))
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), eq(true), any(Pageable.class)))
                 .thenReturn(List.of(sampleMessage("alice", "update")));
 
         var sfe = new SendFailedException(
@@ -217,11 +218,11 @@ class UnreadEmailNotificationServiceTest {
         var wm = Instant.parse("2026-12-09T11:00:00Z");
         var oldest = Instant.parse("2026-12-09T11:30:00Z");
 
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, true))
                 .thenReturn(List.of(
                         candidateRow(10L, 42L, "general", 7L, "bob@example.com", "ALL", wm, 1L, oldest, oldest),
                         candidateRow(11L, 42L, "general", 8L, "carol@example.com", "ALL", wm, 1L, oldest, oldest)));
-        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), any(Pageable.class)))
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), eq(true), any(Pageable.class)))
                 .thenReturn(List.of(sampleMessage("alice", "update")));
         doThrow(new MailSendException("Connection timed out"))
                 .when(delivery).send(anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
@@ -254,11 +255,11 @@ class UnreadEmailNotificationServiceTest {
         var wm = Instant.parse("2026-12-09T11:00:00Z");
         var oldest = Instant.parse("2026-12-09T11:30:00Z");
 
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, true))
                 .thenReturn(List.of(
                         candidateRow(10L, 42L, "general", 7L, "bob@example.com", "ALL", wm, 1L, oldest, oldest),
                         candidateRow(11L, 42L, "general", 8L, "carol@example.com", "ALL", wm, 1L, oldest, oldest)));
-        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), any(Pageable.class)))
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), eq(true), any(Pageable.class)))
                 .thenReturn(List.of(sampleMessage("alice", "update")));
 
         // Angus Mail puts 4xx/552 RCPT TO failures into validUnsent with empty invalidAddresses,
@@ -287,11 +288,11 @@ class UnreadEmailNotificationServiceTest {
         var wm = Instant.parse("2026-12-09T11:00:00Z");
         var oldest = Instant.parse("2026-12-09T11:30:00Z");
 
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, true))
                 .thenReturn(List.of(
                         candidateRow(10L, 42L, "general", 7L, "bob@example.com", "ALL", wm, 1L, oldest, oldest),
                         candidateRow(11L, 42L, "general", 8L, "carol@example.com", "ALL", wm, 1L, oldest, oldest)));
-        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), any(Pageable.class)))
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), eq(true), any(Pageable.class)))
                 .thenReturn(List.of(sampleMessage("alice", "update")));
         doThrow(new IllegalStateException("Invalid configured ichat.mail.from address"))
                 .when(delivery).send(anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
@@ -308,11 +309,11 @@ class UnreadEmailNotificationServiceTest {
         var wm = Instant.parse("2026-12-09T11:00:00Z");
         var oldest = Instant.parse("2026-12-09T11:30:00Z");
 
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, true))
                 .thenReturn(List.of(
                         candidateRow(10L, 42L, "general", 7L, "bob@example.com", "ALL", wm, 1L, oldest, oldest),
                         candidateRow(11L, 42L, "general", 8L, "carol@example.com", "ALL", wm, 1L, oldest, oldest)));
-        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), any(Pageable.class)))
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), any(), eq(wm), eq(oldest), eq(true), any(Pageable.class)))
                 .thenReturn(List.of(sampleMessage("alice", "update")));
 
         // AWS SES account-level 554 (empty invalidAddresses) must NOT be treated as per-recipient.
@@ -338,7 +339,7 @@ class UnreadEmailNotificationServiceTest {
         props.setEnabled(false);
 
         assertThat(service.sendDueNotifications(Instant.now())).isZero();
-        verify(memberRepo, never()).findDueEmailNotifications(any(), any(), anyInt(), anyInt(), anyInt());
+        verify(memberRepo, never()).findDueEmailNotifications(any(), any(), anyInt(), anyInt(), anyInt(), anyBoolean());
     }
 
     @Test
@@ -367,22 +368,23 @@ class UnreadEmailNotificationServiceTest {
         var tMid = Instant.parse("2026-12-09T11:10:00Z");    // channel 1
         var tNewest = Instant.parse("2026-12-09T11:20:00Z"); // channel 2 (should be cut by batchSize=2)
 
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 2))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 2, true))
                 .thenReturn(List.of(
                         candidateRow(10L, 42L, "general", 7L, "bob@example.com", "ALL", wm, 1L, tMid, tMid),
                         candidateRow(11L, 42L, "general", 8L, "carol@example.com", "ALL", wm, 1L, tNewest, tNewest)));
-        when(convMemberRepo.findDueSelfDmEmailNotifications(now, cutoff, 15, 120, 2))
+        when(convMemberRepo.findDueSelfDmEmailNotifications(now, cutoff, 15, 120, 2, true))
                 .thenReturn(List.<Object[]>of(new Object[]{
                         99L, 500L, 1L, "alice@example.com", "UTC", null, null, wm, 1L, tOldest, tOldest
                 }));
 
         var alice = new User("kc-alice", "alice", "alice@example.com", "Alice");
+        alice.setEmailVerified(true);
         var selfConv = new ai.intellistream.chat.domain.Conversation(
                 ai.intellistream.chat.domain.ConversationType.DIRECT, null, "1:1", alice);
         var selfMsg = new ai.intellistream.chat.domain.ConversationMessage(selfConv, alice, "Agent task done");
         when(convMsgRepo.findUnreadSelfDmSnippetsForEmail(eq(500L), eq(1L), eq(wm), eq(tOldest), any(Pageable.class)))
                 .thenReturn(List.of(selfMsg));
-        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), eq(7L), eq(wm), eq(tMid), any(Pageable.class)))
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), eq(7L), eq(wm), eq(tMid), eq(true), any(Pageable.class)))
                 .thenReturn(List.of(sampleMessage("alice", "channel update")));
 
         int sent = merged.sendDueNotifications(now);
@@ -408,8 +410,8 @@ class UnreadEmailNotificationServiceTest {
                 bf2.getBeanProvider(ai.intellistream.chat.repository.ConversationMemberRepository.class),
                 bf2.getBeanProvider(ai.intellistream.chat.repository.ConversationMessageRepository.class),
                 appSettings, props, delivery2, txManager, "UTC");
-        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 10)).thenReturn(List.of());
-        when(convMemberRepo2.findDueSelfDmEmailNotifications(now, cutoff, 15, 120, 10))
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 10, true)).thenReturn(List.of());
+        when(convMemberRepo2.findDueSelfDmEmailNotifications(now, cutoff, 15, 120, 10, true))
                 .thenReturn(List.of(
                         new Object[]{101L, 501L, 1L, "empty@example.com", "UTC", null, null, wm, 1L, tOldest, tOldest},
                         new Object[]{102L, 502L, 2L, "bad-addr", "UTC", null, null, wm, 1L, tMid, tMid},
@@ -426,5 +428,64 @@ class UnreadEmailNotificationServiceTest {
         verify(convMemberRepo2).stampEmailNotified(102L, now, tMid);
         verify(convMemberRepo2, never()).stampEmailNotified(eq(103L), any(), any());
         verify(delivery2, never()).send(anyString(), anyString(), eq("never-reached@example.com"), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void forwardsRequireVerifiedEmailPropertyAndSuppressesUnverifiedSelfDmSnippets() throws Exception {
+        assertThat(new MailProperties().isRequireVerifiedEmail()).isTrue();
+
+        var convMemberRepo = mock(ai.intellistream.chat.repository.ConversationMemberRepository.class);
+        var convMsgRepo = mock(ai.intellistream.chat.repository.ConversationMessageRepository.class);
+        var bf = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+        bf.addBean("convMembers", convMemberRepo);
+        bf.addBean("convMessages", convMsgRepo);
+        var txManager = new PlatformTransactionManager() {
+            @Override public TransactionStatus getTransaction(TransactionDefinition def) { return new SimpleTransactionStatus(); }
+            @Override public void commit(TransactionStatus status) {}
+            @Override public void rollback(TransactionStatus status) {}
+        };
+        var sweep = new UnreadEmailNotificationService(
+                memberRepo, messageRepo,
+                bf.getBeanProvider(ai.intellistream.chat.repository.ConversationMemberRepository.class),
+                bf.getBeanProvider(ai.intellistream.chat.repository.ConversationMessageRepository.class),
+                appSettings, props, delivery, txManager, "UTC");
+
+        var now = Instant.parse("2026-12-09T12:00:00Z");
+        var cutoff = now.minusSeconds(48 * 3600L);
+        var wm = Instant.parse("2026-12-09T11:00:00Z");
+        var oldest = Instant.parse("2026-12-09T11:30:00Z");
+
+        // With default requireVerifiedEmail=true: an unverified self-DM author caught at snippet load is skipped.
+        var unverifiedAlice = new User("kc-alice", "alice", "alice@example.com", "Alice");
+        var selfConv = new ai.intellistream.chat.domain.Conversation(
+                ai.intellistream.chat.domain.ConversationType.DIRECT, null, "1:1", unverifiedAlice);
+        var selfMsg = new ai.intellistream.chat.domain.ConversationMessage(selfConv, unverifiedAlice, "Agent alert");
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, true)).thenReturn(List.of());
+        when(convMemberRepo.findDueSelfDmEmailNotifications(now, cutoff, 15, 120, 100, true))
+                .thenReturn(List.<Object[]>of(new Object[]{
+                        99L, 500L, 1L, "alice@example.com", "UTC", null, null, wm, 1L, oldest, oldest
+                }));
+        when(convMsgRepo.findUnreadSelfDmSnippetsForEmail(eq(500L), eq(1L), eq(wm), eq(oldest), any(Pageable.class)))
+                .thenReturn(List.of(selfMsg));
+
+        assertThat(sweep.sendDueNotifications(now)).isZero();
+        verify(delivery, never()).send(anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+
+        // With requireVerifiedEmail=false: flag is forwarded as false to all queries and unverified self-DM sends.
+        props.setRequireVerifiedEmail(false);
+        when(memberRepo.findDueEmailNotifications(now, cutoff, 15, 120, 100, false))
+                .thenReturn(List.<Object[]>of(candidateRow(10L, 42L, "general", 7L, "bob@example.com",
+                        "ALL", wm, 1L, oldest, oldest)));
+        when(messageRepo.findUnreadSnippetsForEmail(eq(42L), eq(7L), eq(wm), eq(oldest), eq(false), any(Pageable.class)))
+                .thenReturn(List.of(sampleMessage("alice", "hello")));
+        when(convMemberRepo.findDueSelfDmEmailNotifications(now, cutoff, 15, 120, 100, false))
+                .thenReturn(List.<Object[]>of(new Object[]{
+                        99L, 500L, 1L, "alice@example.com", "UTC", null, null, wm, 1L, oldest, oldest
+                }));
+
+        assertThat(sweep.sendDueNotifications(now)).isEqualTo(2);
+        verify(memberRepo).findDueEmailNotifications(now, cutoff, 15, 120, 100, false);
+        verify(messageRepo).findUnreadSnippetsForEmail(eq(42L), eq(7L), eq(wm), eq(oldest), eq(false), any(Pageable.class));
+        verify(convMemberRepo).findDueSelfDmEmailNotifications(now, cutoff, 15, 120, 100, false);
     }
 }

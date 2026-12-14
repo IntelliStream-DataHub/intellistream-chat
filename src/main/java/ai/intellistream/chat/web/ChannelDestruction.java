@@ -66,11 +66,13 @@ public class ChannelDestruction {
     }
 
     /**
-     * @throws PublicBadRequestException when {@code confirmName} does not name {@code channel}
      * @throws org.springframework.security.access.AccessDeniedException when {@code me} is not a
-     *         workspace admin (from {@link ChannelService#destroy})
+     *         workspace admin (checked via {@link ChannelService#requireCanDestroy} before the
+     *         confirmation name is compared, so a non-admin cannot probe channel names)
+     * @throws PublicBadRequestException when {@code confirmName} does not name {@code channel}
      */
     public void destroy(Channel channel, User me, String confirmName) {
+        channelService.requireCanDestroy();
         if (!confirms(channel, confirmName)) {
             throw new PublicBadRequestException("Type the channel's name exactly to confirm deletion.");
         }

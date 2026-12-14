@@ -76,11 +76,11 @@ writing this index and are marked *(re-checked)*.
 | **BUG-15** | Live append force-scrolls readers to the bottom | ✅ Fixed | `conversation.js` |
 | **BUG-16** | `appendMessage` has no de-dupe → duplicate rows | ✅ Fixed | — |
 | **SEC-8** | No rate limit on markdown preview** low | ✅ Fixed | — |
-| **SEC-9** | No rate limit on channel creation** low | ✅ Fixed | — |
+| **SEC-9** | No rate limit on channel creation** low | ✅ Fixed — twice. The limit was added, then a second one with a different window was added under the same key, and the two reset each other so neither was reached. Buckets are now per window. | `RateLimiterTest.java` |
 | **SEC-10** | Presence mutations & GET batch unbounded** low | ✅ Fixed | — |
 | **SEC-11** | No SUBSCRIBE-frame rate limit** low | ✅ Fixed | — |
 | **SEC-12** | `forward-headers-strategy: framework` trusts X-Forwarded-* unconditionally | ✅ Fixed | — |
-| **SEC-13** | Realm enables direct-access (ROPC) grant** low | ✅ Fixed | — |
+| **SEC-13** | Realm enables direct-access (ROPC) grant** low | ⚠️ Operator — Not turned off: the **dev** realm in `keycloak/realm.json` still has `directAccessGrantsEnabled: true`, because `scripts/e2e-call.py` and `benchmark/self-test.sh` sign in with it. Turn it off in a real realm. | — |
 | **SEC-14** | nginx example disables body-size cap** low | ✅ Fixed | — |
 | **SEC-15** | Presence is globally visible to all authenticated users** low | ✅ Fixed | `StompAuthorizationConfig.java` |
 | **BUG-17** | Check-then-act insert races surface as 500s** low | ✅ Fixed | — |

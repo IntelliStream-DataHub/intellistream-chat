@@ -19,8 +19,10 @@ package ai.intellistream.chat.repository;
 import ai.intellistream.chat.domain.Channel;
 import ai.intellistream.chat.domain.Message;
 import ai.intellistream.chat.domain.User;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -63,6 +65,27 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
             where m.id = :id and m.deletedAt is null
             """)
     Optional<Message> findByIdWithChannelAndAuthor(Long id);
+
+    /**
+     * Load a live message under a {@code FOR UPDATE} row lock for hard-deletion, so concurrent
+     * deletes of the same message serialize and only the first one credits its attachments' bytes
+     * back to {@code user_storage}. No {@code join fetch} so the lock stays on the message row
+     * rather than also locking {@code channels} or {@code users}.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select m from Message m where m.id = :id and m.deletedAt is null")
+    Optional<Message> findByIdForUpdate(@Param("id") Long id);
+
+    /**
+     * Lock a thread's reply rows, in id order, for the delete that is about to remove them with
+     * their parent. A reply's own delete locks the reply row first and its attachments second;
+     * taking the rows here before touching any attachment keeps the thread delete to the same
+     * order, so the two wait for each other instead of deadlocking. Removed replies included:
+     * they go with the thread too.
+     */
+    @Query(value = "select m.id from messages m where m.parent_id = :parentId order by m.id for update",
+            nativeQuery = true)
+    List<Long> lockRepliesIncludingDeleted(@Param("parentId") Long parentId);
 
     /** Channel is join-fetched as well as the author: search results render the channel's name,
      *  and the reconcile sweeps read its id, both after the transaction has closed. */
@@ -191,6 +214,19 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
      */
     @Query("select m.id from Message m where m.channel = :channel")
     List<Long> findIdsByChannel(Channel channel);
+
+    /**
+     * Lock every message row in a channel (including soft-deleted ones) in id order before
+     * {@code ChannelService.destroy} locks their attachments and computes quota credits, so a
+     * concurrent message delete or file-manager delete serializes cleanly without deadlock.
+     */
+    @Query(value = """
+            select m.id from messages m
+             where m.channel_id = :channelId
+             order by m.id
+               for update of m
+            """, nativeQuery = true)
+    List<Long> lockIdsByChannel(@Param("channelId") Long channelId);
 
     /** Flat (id, channelId, authorUsername, bodyMarkdown) projection, keyset-paged by id — used by
      *  the Lucene bootstrap to stream the whole table without materialising entities (BUG-24).
@@ -456,6 +492,7 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
                     and cm.user.id = :recipientId
                     and cm.channel.archivedAt is null
                     and cm.user.suspendedAt is null
+                    and (:requireVerifiedEmail = false or cm.user.emailVerified = true)
                     and coalesce(cm.emailNotifyEnabled, cm.user.emailNotifyEnabled) = true
               )
               and not exists (
@@ -470,6 +507,7 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
                                              @Param("recipientId") Long recipientId,
                                              @Param("after") Instant after,
                                              @Param("upTo") Instant upTo,
+                                             @Param("requireVerifiedEmail") boolean requireVerifiedEmail,
                                              Pageable pageable);
 
     /**
@@ -490,6 +528,7 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
                     and cm.user.id = :recipientId
                     and cm.channel.archivedAt is null
                     and cm.user.suspendedAt is null
+                    and (:requireVerifiedEmail = false or cm.user.emailVerified = true)
                     and coalesce(cm.emailNotifyEnabled, cm.user.emailNotifyEnabled) = true
               )
               and not exists (
@@ -508,5 +547,6 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
                                                     @Param("recipientId") Long recipientId,
                                                     @Param("after") Instant after,
                                                     @Param("upTo") Instant upTo,
+                                                    @Param("requireVerifiedEmail") boolean requireVerifiedEmail,
                                                     Pageable pageable);
 }

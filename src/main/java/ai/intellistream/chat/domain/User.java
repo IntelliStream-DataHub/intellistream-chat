@@ -49,6 +49,17 @@ public class User {
     @Column(length = 255)
     private String email;
 
+    /**
+     * Whether the identity provider vouched for {@link #email} via the OIDC {@code email_verified}
+     * claim on the most recent provisioning pass. Refreshed on every {@code UserService.upsert};
+     * outbound notification mail requires this to be {@code true} by default
+     * ({@code ichat.mail.require-verified-email}) so an unverified account cannot direct mail at
+     * somebody else's address.
+     */
+    @Setter
+    @Column(name = "email_verified", nullable = false)
+    private boolean emailVerified = false;
+
     @Setter
     @Column(name = "display_name", length = 255)
     private String displayName;

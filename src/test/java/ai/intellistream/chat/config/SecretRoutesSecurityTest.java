@@ -138,6 +138,7 @@ class SecretRoutesSecurityTest {
         mvc.perform(get("/s/" + ID).accept("text/html")).andExpect(status().isOk())
                 // The site-wide headers still apply to it.
                 .andExpect(header().string("Content-Security-Policy", org.hamcrest.Matchers.containsString("script-src 'self';")))
+                .andExpect(header().string("Content-Security-Policy", org.hamcrest.Matchers.containsString("object-src 'none';")))
                 .andExpect(header().string("X-Frame-Options", "DENY"))
                 // The page's own headers survive Spring Security's defaults rather than being doubled.
                 .andExpect(header().stringValues("Cache-Control", "no-store"))

@@ -123,7 +123,10 @@ public class StorageQuotaService {
      * @param uploader          the account the bytes will be charged to
      * @param declaredSize      client-declared length, or a negative value when unknown
      * @param perUploadCapBytes the already-resolved per-file cap; {@link AttachmentBytes#UNLIMITED}
-     *                          means this account is exempt from the total quota too (class javadoc)
+     *                          (any negative value) means this account is exempt from the total
+     *                          quota too (class javadoc), whereas
+     *                          {@link AttachmentBytes#NO_PER_FILE_CAP} imposes no per-file limit
+     *                          while still metering the account's total
      * @throws StorageQuotaExceededException the account is already full, or the declared length
      *                                       alone would not fit
      */
@@ -198,11 +201,13 @@ public class StorageQuotaService {
     @Transactional
     public void releaseAll(Map<Long, Long> bytesByUserId) {
         if (bytesByUserId == null || bytesByUserId.isEmpty()) return;
-        bytesByUserId.forEach((userId, bytes) -> {
-            if (userId != null && bytes != null && bytes > 0) {
-                storage.addBytes(userId, -bytes);
-            }
-        });
+        // In user-id order. Each credit locks one user_storage row, and two deletes that free
+        // files of the same two people must take those rows in the same order or they can
+        // deadlock; a map's own iteration order is not the same from one transaction to the next.
+        bytesByUserId.entrySet().stream()
+                .filter(e -> e.getKey() != null && e.getValue() != null && e.getValue() > 0)
+                .sorted(Map.Entry.comparingByKey())
+                .forEach(e -> storage.addBytes(e.getKey(), -e.getValue()));
     }
 
     // ------------------------------------------------------------------ the disk itself

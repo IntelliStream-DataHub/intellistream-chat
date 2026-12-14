@@ -145,9 +145,10 @@ class UserProvisioningIT {
         var linked = users.upsert("kc-new-realm", "mover", "mover@example.com", "Mover", false, true);
 
         assertThat(linked.getId()).isEqualTo(original.getId());
-        assertThat(users.findUnchanged(claims("kc-new-realm", "mover", "mover@example.com", "Mover", false)))
+        assertThat(linked.isEmailVerified()).isTrue();
+        assertThat(users.findUnchanged(new ClaimView("kc-new-realm", "mover", "mover@example.com", "Mover", false, true)))
                 .as("settled under the new subject").isPresent();
-        assertThat(users.findUnchanged(claims("kc-old-realm", "mover", "mover@example.com", "Mover", false)))
+        assertThat(users.findUnchanged(new ClaimView("kc-old-realm", "mover", "mover@example.com", "Mover", false, true)))
                 .as("the old subject no longer resolves").isEmpty();
     }
 
@@ -159,5 +160,31 @@ class UserProvisioningIT {
 
         assertThat(second.getId()).isNotEqualTo(original.getId());
         assertThat(second.getUsername()).as("the handle collided and was suffixed").isNotEqualTo("stayer");
+        assertThat(second.isEmailVerified()).isFalse();
+    }
+
+    @Test
+    void emailVerifiedFollowsTheTokenAcrossInsertUpdateAndFastPath() {
+        var unverified = new ClaimView("kc-ver-flow", "verflow", "verflow@example.com", "Ver Flow", false, false);
+        var created = users.upsert(unverified.subject(), unverified.username(), unverified.email(),
+                unverified.displayName(), unverified.admin(), unverified.emailVerified());
+        assertThat(created.isEmailVerified()).isFalse();
+        assertThat(users.findUnchanged(unverified)).isPresent();
+
+        var verified = new ClaimView("kc-ver-flow", "verflow", "verflow@example.com", "Ver Flow", false, true);
+        assertThat(users.findUnchanged(verified)).as("existing unverified row must fall through on verified sign-in").isEmpty();
+
+        var updated = users.upsert(verified.subject(), verified.username(), verified.email(),
+                verified.displayName(), verified.admin(), verified.emailVerified());
+        assertThat(updated.isEmailVerified()).isTrue();
+        assertThat(users.findUnchanged(verified)).isPresent();
+        assertThat(users.findUnchanged(unverified)).isEmpty();
+
+        // Insert path directly with emailVerified=true persists true immediately.
+        var direct = new ClaimView("kc-ver-direct", "verdirect", "verdirect@example.com", "Ver Direct", false, true);
+        var inserted = users.upsert(direct.subject(), direct.username(), direct.email(),
+                direct.displayName(), direct.admin(), direct.emailVerified());
+        assertThat(inserted.isEmailVerified()).isTrue();
+        assertThat(users.findUnchanged(direct)).isPresent();
     }
 }

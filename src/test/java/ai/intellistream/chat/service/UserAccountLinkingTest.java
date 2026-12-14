@@ -76,7 +76,8 @@ class UserAccountLinkingTest {
 
         assertThat(settled).isSameAs(alice);
         assertThat(alice.getSubject()).isEqualTo(NEW_SUBJECT);
-        verify(users, never()).insertIgnore(anyString(), anyString(), any(), any(), anyBoolean());
+        assertThat(alice.isEmailVerified()).isTrue();
+        verify(users, never()).insertIgnore(anyString(), anyString(), any(), any(), anyBoolean(), anyBoolean());
     }
 
     @Test
@@ -101,7 +102,7 @@ class UserAccountLinkingTest {
 
         assertThat(alice.getSubject()).isEqualTo(OLD_SUBJECT);
         verify(users, never()).findAllByEmailIgnoreCase(anyString());
-        verify(users).insertIgnore(eq(NEW_SUBJECT), anyString(), eq(EMAIL), eq("Alice Example"), eq(false));
+        verify(users).insertIgnore(eq(NEW_SUBJECT), anyString(), eq(EMAIL), eq("Alice Example"), eq(false), eq(false));
     }
 
     @Test
@@ -116,7 +117,7 @@ class UserAccountLinkingTest {
 
         assertThat(alice.getSubject()).isEqualTo(OLD_SUBJECT);
         assertThat(twin.getSubject()).isEqualTo("some-other-subject");
-        verify(users).insertIgnore(eq(NEW_SUBJECT), anyString(), eq(EMAIL), eq("Alice Example"), eq(false));
+        verify(users).insertIgnore(eq(NEW_SUBJECT), anyString(), eq(EMAIL), eq("Alice Example"), eq(false), eq(true));
     }
 
     @Test
@@ -130,7 +131,7 @@ class UserAccountLinkingTest {
 
         assertThat(alice.getSubject()).isEqualTo(OLD_SUBJECT);
         verify(users, never()).findAllByEmailIgnoreCase(anyString());
-        verify(users).insertIgnore(eq(NEW_SUBJECT), anyString(), eq(EMAIL), eq("Alice Example"), eq(false));
+        verify(users).insertIgnore(eq(NEW_SUBJECT), anyString(), eq(EMAIL), eq("Alice Example"), eq(false), eq(true));
     }
 
     @Test

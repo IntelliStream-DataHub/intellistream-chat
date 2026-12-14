@@ -540,7 +540,9 @@ public class MessageService {
      */
     @Transactional
     public DeletedMessage delete(Long messageId, User actor) {
-        var message = messageRepository.findByIdWithChannelAndAuthor(messageId)
+        // Lock the message row so concurrent deletes serialize; the second caller blocks until
+        // commit, sees the row gone, and exits before computing or issuing a second quota credit.
+        var message = messageRepository.findByIdForUpdate(messageId)
                 .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("Message not found: " + messageId));
 
         var channel = message.getChannel();
@@ -561,12 +563,18 @@ public class MessageService {
 
         // Collect all replies + parent ids once, load all attachments in 1 query, and bulk-delete
         // dependents instead of O(replies) individual SELECT + DELETE statements.
+        // Rows before attachments, the order a reply's own delete uses — see the repository note.
+        messageRepository.lockRepliesIncludingDeleted(messageId);
         var replies = messageRepository.findRepliesIncludingDeleted(message);
         for (var reply : replies) {
             indexedIds.add(reply.getId());
         }
         indexedIds.add(messageId);
 
+        // Lock before reading: which of these rows are still live decides what is credited, and
+        // a file-manager delete or a reply's own delete may be tombstoning or removing one of them
+        // right now. Waiting for it here means the read below sees how that ended.
+        attachmentRepository.lockByMessageIdsIncludingReplies(List.of(messageId));
         var allAttachments = attachmentRepository.findByMessageIdsIncludingReplies(List.of(messageId));
         for (var a : allAttachments) {
             fileKeys.add(a.getStorageKey());

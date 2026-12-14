@@ -289,10 +289,10 @@ public class UserFileService {
      * issued, nothing commits it, and there is no exception and no log line. Every post-commit hook
      * below is therefore filesystem or broadcast work and none of them touch the database.
      *
-     * <p>For channel files the credit is {@code MessageService.delete}'s own in-transaction
-     * {@code quotas.releaseAll}; for DM files {@code ConversationService.deleteMessage} has no
-     * credit of its own, so this method issues it — still inside this transaction, next to the
-     * delete, for the same reason.
+     * <p>Both channel and DM file-manager deletes tombstone the attachment row under a
+     * {@code FOR UPDATE} lock and issue their own in-transaction {@code quotas.releaseAll};
+     * {@code MessageService.delete} and {@code ConversationService.deleteMessage} lock the same
+     * attachment rows before reading live rows so neither path can double-credit.
      *
      * <p>File cleanup waits for the commit, because a rolled-back delete must not take the bytes
      * with it. If that cleanup fails the file is orphaned on disk with its row gone, which is the
@@ -308,7 +308,9 @@ public class UserFileService {
     }
 
     private DeletedFile deleteChannelFile(User owner, Long attachmentId) {
-        var attachment = channelFiles.findById(attachmentId).orElseThrow(UserFileService::notYours);
+        // Lock the attachment row so concurrent deletes serialize and only the first sees
+        // deletedAt == null and credits user_storage.
+        var attachment = channelFiles.findByIdForUpdate(attachmentId).orElseThrow(UserFileService::notYours);
         var message = attachment.getMessage();
         requireOwner(owner, message.getAuthor());
         if (attachment.isDeleted()) throw notYours();   // already a tombstone; nothing to remove
@@ -341,7 +343,9 @@ public class UserFileService {
     }
 
     private DeletedFile deleteConversationFile(User owner, Long attachmentId) {
-        var attachment = conversationFiles.findById(attachmentId).orElseThrow(UserFileService::notYours);
+        // Lock the attachment row so concurrent deletes serialize and only the first credits
+        // user_storage.
+        var attachment = conversationFiles.findByIdForUpdate(attachmentId).orElseThrow(UserFileService::notYours);
         var message = attachment.getMessage();
         requireOwner(owner, message.getAuthor());
         if (attachment.isDeleted()) throw notYours();

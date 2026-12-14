@@ -17,8 +17,10 @@
 package ai.intellistream.chat.repository;
 
 import ai.intellistream.chat.domain.User;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -28,6 +30,12 @@ import java.util.Optional;
 
 public interface UserRepository extends JpaRepository<User, Long> {
     Optional<User> findBySubject(String subject);
+
+    /** Lock a user row ({@code SELECT … FOR UPDATE}) so per-owner count-then-insert operations
+     *  (such as the personal API-key cap) serialise cleanly without racing past the limit. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select u from User u where u.id = :id")
+    Optional<User> findByIdForUpdate(@Param("id") Long id);
 
     /** Explicit {@code lower(username)} predicate so the V2 functional unique index is used —
      *  Spring's derived {@code IgnoreCase} generates {@code UPPER(username)=UPPER(?)}, which can't
@@ -108,6 +116,6 @@ public interface UserRepository extends JpaRepository<User, Long> {
     /** Insert a freshly-provisioned user if the subject is new, ignore on the subject conflict
      *  (N1: concurrent first login). Username uniqueness is disambiguated before this call. */
     @org.springframework.data.jpa.repository.Modifying(flushAutomatically = true)
-    @org.springframework.data.jpa.repository.Query(value = "insert into users (subject, username, email, display_name, admin) values (:subject, :username, :email, :displayName, :admin) on conflict (subject) do nothing", nativeQuery = true)
-    void insertIgnore(@org.springframework.data.repository.query.Param("subject") String subject, @org.springframework.data.repository.query.Param("username") String username, @org.springframework.data.repository.query.Param("email") String email, @org.springframework.data.repository.query.Param("displayName") String displayName, @org.springframework.data.repository.query.Param("admin") boolean admin);
+    @org.springframework.data.jpa.repository.Query(value = "insert into users (subject, username, email, display_name, admin, email_verified) values (:subject, :username, :email, :displayName, :admin, :emailVerified) on conflict (subject) do nothing", nativeQuery = true)
+    void insertIgnore(@org.springframework.data.repository.query.Param("subject") String subject, @org.springframework.data.repository.query.Param("username") String username, @org.springframework.data.repository.query.Param("email") String email, @org.springframework.data.repository.query.Param("displayName") String displayName, @org.springframework.data.repository.query.Param("admin") boolean admin, @org.springframework.data.repository.query.Param("emailVerified") boolean emailVerified);
 }

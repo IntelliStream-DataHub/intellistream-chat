@@ -18,13 +18,39 @@ package ai.intellistream.chat.repository;
 
 import ai.intellistream.chat.domain.ConversationAttachment;
 import ai.intellistream.chat.domain.ConversationMessage;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 
 
 public interface ConversationAttachmentRepository extends JpaRepository<ConversationAttachment, Long> {
+
+    /**
+     * Load a conversation attachment under a {@code FOR UPDATE} row lock so concurrent file-manager
+     * deletes serialize and only the first one sees {@code deletedAt == null} and credits the
+     * uploader's storage quota. No {@code join fetch} so the lock stays on the attachment row.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("select a from ConversationAttachment a where a.id = :id")
+    Optional<ConversationAttachment> findByIdForUpdate(@org.springframework.data.repository.query.Param("id") Long id);
+
+    /**
+     * Lock every attachment of the given conversation messages in id order before reading live
+     * rows to credit storage quotas. Serializes DM deletes against concurrent file-manager deletes
+     * and reply deletes.
+     */
+    @org.springframework.data.jpa.repository.Query(value = """
+            select a.id from conversation_attachments a
+             where a.conversation_message_id in (:messageIds)
+             order by a.id
+               for update of a
+            """, nativeQuery = true)
+    List<Long> lockByMessageIds(
+            @org.springframework.data.repository.query.Param("messageIds") Collection<Long> messageIds);
 
     /** Same join-fetch reasoning as the batch variant below. */
     @org.springframework.data.jpa.repository.Query("""

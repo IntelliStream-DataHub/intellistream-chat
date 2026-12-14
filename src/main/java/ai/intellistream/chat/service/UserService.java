@@ -172,7 +172,8 @@ public class UserService {
         return Objects.equals(user.getUsername(), claims.username())
                 && Objects.equals(user.getEmail(), claims.email())
                 && Objects.equals(user.getDisplayName(), claims.displayName())
-                && user.isAdmin() == claims.admin();
+                && user.isAdmin() == claims.admin()
+                && user.isEmailVerified() == claims.emailVerified();
     }
 
     @Transactional
@@ -309,6 +310,7 @@ public class UserService {
             var newUsername = uniqueUsername(username, subject, u);
             u.setUsername(newUsername);
             u.setEmail(email);
+            u.setEmailVerified(emailVerified);
             u.setDisplayName(displayName);
             u.setAdmin(admin);
             // The Lucene doc stores the author's username at write time; on a rename, reindex this
@@ -324,10 +326,11 @@ public class UserService {
         // poisoned transaction and threw). We then re-read the winning row and refresh its fields
         // so the latest claims win regardless of which INSERT landed first.
         var resolvedUsername = uniqueUsername(username, subject);
-        userRepository.insertIgnore(subject, resolvedUsername, email, displayName, admin);
+        userRepository.insertIgnore(subject, resolvedUsername, email, displayName, admin, emailVerified);
         var u = userRepository.findBySubject(subject).orElseThrow();
         u.setUsername(resolvedUsername);
         u.setEmail(email);
+        u.setEmailVerified(emailVerified);
         u.setDisplayName(displayName);
         u.setAdmin(admin);
         return u;

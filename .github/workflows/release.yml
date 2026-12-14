@@ -38,7 +38,9 @@ jobs:
       # bumped per tag, so the script names everything after the release tag instead. It picks the
       # runnable jar and leaves the plain classes jar Boot also writes out of the release.
       - name: Package the release tarball
-        run: ./scripts/package-release.sh "${{ github.event.release.tag_name }}"
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: ./scripts/package-release.sh "$RELEASE_TAG"
 
       - name: Attach the tarball, jar and checksums to the release
         uses: softprops/action-gh-release@v2

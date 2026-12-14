@@ -18,13 +18,58 @@ package ai.intellistream.chat.repository;
 
 import ai.intellistream.chat.domain.Attachment;
 import ai.intellistream.chat.domain.Message;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 
 
 public interface AttachmentRepository extends JpaRepository<Attachment, Long> {
+
+    /**
+     * Load an attachment under a {@code FOR UPDATE} row lock so concurrent file-manager deletes
+     * serialize and only the first one sees {@code deletedAt == null} and credits the uploader's
+     * storage quota. No {@code join fetch} so the lock stays on the attachment row.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("select a from Attachment a where a.id = :id")
+    Optional<Attachment> findByIdForUpdate(@org.springframework.data.repository.query.Param("id") Long id);
+
+    /**
+     * Take {@code FOR UPDATE} locks on every attachment of these messages and of their replies, in
+     * id order, and return nothing useful — call it before reading the rows that a delete is about
+     * to credit back. A file-manager delete locks the one attachment it tombstones, so a message
+     * delete that reads its attachments without waiting for that lock can still see the row as
+     * live and credit the same bytes a second time; so can a thread delete racing the delete of
+     * one of its replies. Native, because {@code FOR UPDATE} cannot span the outer join the
+     * fetching query below needs.
+     */
+    @org.springframework.data.jpa.repository.Query(value = """
+            select a.id from attachments a
+              join messages m on m.id = a.message_id
+             where m.id in (:messageIds) or m.parent_id in (:messageIds)
+             order by a.id
+               for update of a
+            """, nativeQuery = true)
+    List<Long> lockByMessageIdsIncludingReplies(
+            @org.springframework.data.repository.query.Param("messageIds") Collection<Long> messageIds);
+
+    /**
+     * Lock every attachment row in a channel in id order before {@code ChannelService.destroy}
+     * reads live rows to credit storage quotas. Serializes against concurrent file-manager deletes
+     * and message deletes.
+     */
+    @org.springframework.data.jpa.repository.Query(value = """
+            select a.id from attachments a
+              join messages m on m.id = a.message_id
+             where m.channel_id = :channelId
+             order by a.id
+               for update of a
+            """, nativeQuery = true)
+    List<Long> lockByChannel(@org.springframework.data.repository.query.Param("channelId") Long channelId);
 
     List<Attachment> findByMessageOrderByCreatedAtAsc(Message message);
 

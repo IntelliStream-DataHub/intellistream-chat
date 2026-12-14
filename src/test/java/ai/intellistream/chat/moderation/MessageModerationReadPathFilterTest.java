@@ -45,14 +45,17 @@ class MessageModerationReadPathFilterTest {
     /**
      * Queries that must NOT filter on the removal flag, and why:
      * <ul>
-     *   <li>{@code findIdsByChannel} — runs just before the channel and all its rows are
-     *       hard-deleted, to purge the index. Filtering would leave permanently stale documents.</li>
+     *   <li>{@code findIdsByChannel} / {@code lockIdsByChannel} — run just before the channel and
+     *       all its rows are hard-deleted, to lock the rows and purge the index. Filtering would
+     *       leave permanently stale documents and miss locked rows.</li>
      *   <li>{@code findByIdIncludingDeleted} — how moderation reaches a removed message to
      *       restore it.</li>
      *   <li>{@code findRepliesIncludingDeleted} — the hard-delete path, which must enumerate
      *       what {@code on delete cascade} is about to take so files and index docs go with it.</li>
      *   <li>{@code deleteByIdIn} — the retention purge itself; its candidate set is chosen by
      *       {@code findPurgeableIds}.</li>
+     *   <li>{@code lockRepliesIncludingDeleted} — the same hard-delete path, locking the rows
+     *       {@code findRepliesIncludingDeleted} is about to enumerate.</li>
      *   <li>{@code countRepliesIncludingDeletedByParentIds} — the file manager's delete guard. It
      *       asks "would deleting this message take other rows with it", and the hard delete it is
      *       guarding takes removed replies too, since {@code parent_id} cascades. Counting only
@@ -64,8 +67,10 @@ class MessageModerationReadPathFilterTest {
      */
     private static final Set<String> EXEMPT = Set.of(
             "findIdsByChannel",
+            "lockIdsByChannel",
             "findByIdIncludingDeleted",
             "findRepliesIncludingDeleted",
+            "lockRepliesIncludingDeleted",
             "countRepliesIncludingDeletedByParentIds",
             "deleteByIdIn");
 
