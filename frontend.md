@@ -263,6 +263,11 @@ server {
     set_real_ip_from 127.0.0.1;
     real_ip_header   proxy_protocol;
 
+    # The app builds its own URLs from X-Forwarded-Port, and $server_port is now the internal
+    # 8443, not the 443 a browser connects to. Say 443 — here and in the /ws location's copy — or
+    # the OAuth redirect URI comes out as https://chat.example.com:8443 and sign-in fails.
+    proxy_set_header X-Forwarded-Port 443;
+
     # ...unchanged below: ssl_certificate, /ws, the asset locations, everything else.
 }
 ```
