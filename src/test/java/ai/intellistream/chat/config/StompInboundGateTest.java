@@ -88,6 +88,33 @@ class StompInboundGateTest {
 
     // ------------------------------------------------------------------ SUBSCRIBE
 
+    /**
+     * The budget counts every SUBSCRIBE on a session, to an open destination as much as to a room,
+     * and the frame past it is dropped rather than answered.
+     */
+    @org.junit.jupiter.api.Test
+    void subscribeBudget_dropsTheFramePastTheLimitOnOneSession() {
+        var limiter = mock(RateLimiter.class);
+        when(limiter.isEnabled()).thenReturn(true);
+        var limited = new StompAuthorizationConfig(channels, conversations, mock(CurrentUser.class),
+                limiter, mock(SuspensionRegistry.class),
+                mock(SuspendedSessionEvictor.class)).inboundInterceptor();
+        var attrs = new java.util.concurrent.ConcurrentHashMap<String, Object>();
+        attrs.put(StompAuthorizationConfig.SESSION_USER_KEY, carol);
+        java.util.function.Supplier<Message<?>> subscribe = () -> {
+            var accessor = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+            accessor.setSessionId("s1");
+            accessor.setSessionAttributes(attrs);
+            accessor.setDestination("/topic/presence");
+            accessor.setSubscriptionId("sub-0");
+            return limited.preSend(MessageBuilder.createMessage(new byte[0], accessor.getMessageHeaders()), null);
+        };
+        for (int i = 1; i <= 2000; i++) {
+            assertThat(subscribe.get()).as("SUBSCRIBE #%d", i).isNotNull();
+        }
+        assertThat(subscribe.get()).as("SUBSCRIBE #2001").isNull();
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "/topic/channels/*",
