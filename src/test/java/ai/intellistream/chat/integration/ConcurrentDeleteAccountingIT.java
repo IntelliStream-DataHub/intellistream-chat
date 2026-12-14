@@ -97,6 +97,7 @@ class ConcurrentDeleteAccountingIT {
     @Autowired ConversationAttachmentService conversationAttachments;
     @Autowired UserFileService userFiles;
     @Autowired StorageQuotaService quotas;
+    @Autowired org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     private static final AtomicInteger SEQ = new AtomicInteger();
     private static final int THREADS = 8;
@@ -152,6 +153,79 @@ class ConcurrentDeleteAccountingIT {
         assertThat(quotas.usageFor(alice).bytesUsed())
                 .as("concurrent message deletes must credit the message's attachment once")
                 .isEqualTo(1000);
+    }
+
+    /** A thread delete and the delete of one of its replies both remove the reply's file. */
+    @Test
+    void threadDeleteRacingAReplyDeleteCreditsTheReplysFileOnce() throws Exception {
+        var alice = newUser("alice");
+        var room = newChannel(alice);
+        uploadChannel(room, alice, "keep-thread.bin", 1000);
+        for (int round = 0; round < 12; round++) {
+            var parent = uploadChannel(room, alice, "parent.bin", 300).getMessage();
+            var reply = uploadChannel(room, alice, "reply.bin", 212).getMessage();
+            jdbc.update("update messages set parent_id = ? where id = ?", parent.getId(), reply.getId());
+            assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
+
+            raceDifferent(() -> messages.delete(parent.getId(), alice),
+                    () -> messages.delete(reply.getId(), alice));
+
+            assertThat(quotas.usageFor(alice).bytesUsed())
+                    .as("round %d: parent.bin and reply.bin credited once each", round)
+                    .isEqualTo(1000);
+        }
+    }
+
+    /** The file manager tombstones one attachment while its message is being deleted. */
+    @Test
+    void fileDeleteRacingItsMessageDeleteCreditsTheFileOnce() throws Exception {
+        var alice = newUser("alice");
+        var room = newChannel(alice);
+        uploadChannel(room, alice, "keep-cross.bin", 1000);
+        for (int round = 0; round < 12; round++) {
+            var doomed = uploadChannel(room, alice, "cross.bin", 512);
+            var messageId = doomed.getMessage().getId();
+            assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
+
+            raceDifferent(() -> userFiles.delete(alice, UserFileService.Scope.CHANNEL, doomed.getId()),
+                    () -> messages.delete(messageId, alice));
+            // Whichever lost may have left the message behind (a tombstoned file keeps its message).
+            try {
+                messages.delete(messageId, alice);
+            } catch (ResourceNotFoundException alreadyGone) {
+                // the message delete won
+            }
+
+            assertThat(quotas.usageFor(alice).bytesUsed())
+                    .as("round %d: cross.bin credited once", round)
+                    .isEqualTo(1000);
+        }
+    }
+
+    /** Run two different operations at once; each may succeed or find its target already gone. */
+    private void raceDifferent(Callable<?> first, Callable<?> second) throws Exception {
+        var barrier = new CyclicBarrier(2);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (var op : List.of(first, second)) {
+                futures.add(pool.submit(() -> {
+                    barrier.await();
+                    return op.call();
+                }));
+            }
+            for (var f : futures) {
+                try {
+                    f.get();
+                } catch (ExecutionException e) {
+                    if (!(e.getCause() instanceof ResourceNotFoundException)) {
+                        fail("Unexpected failure during a cross-path delete race", e.getCause());
+                    }
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private record RaceOutcome(int succeeded, int notFound) {}

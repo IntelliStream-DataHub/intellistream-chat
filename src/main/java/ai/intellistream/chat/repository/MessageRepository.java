@@ -76,6 +76,17 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
     @Query("select m from Message m where m.id = :id and m.deletedAt is null")
     Optional<Message> findByIdForUpdate(@Param("id") Long id);
 
+    /**
+     * Lock a thread's reply rows, in id order, for the delete that is about to remove them with
+     * their parent. A reply's own delete locks the reply row first and its attachments second;
+     * taking the rows here before touching any attachment keeps the thread delete to the same
+     * order, so the two wait for each other instead of deadlocking. Removed replies included:
+     * they go with the thread too.
+     */
+    @Query(value = "select m.id from messages m where m.parent_id = :parentId order by m.id for update",
+            nativeQuery = true)
+    List<Long> lockRepliesIncludingDeleted(@Param("parentId") Long parentId);
+
     /** Channel is join-fetched as well as the author: search results render the channel's name,
      *  and the reconcile sweeps read its id, both after the transaction has closed. */
     @Query("""

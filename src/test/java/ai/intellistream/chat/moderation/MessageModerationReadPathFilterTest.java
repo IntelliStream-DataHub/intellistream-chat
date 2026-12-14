@@ -53,6 +53,8 @@ class MessageModerationReadPathFilterTest {
      *       what {@code on delete cascade} is about to take so files and index docs go with it.</li>
      *   <li>{@code deleteByIdIn} — the retention purge itself; its candidate set is chosen by
      *       {@code findPurgeableIds}.</li>
+     *   <li>{@code lockRepliesIncludingDeleted} — the same hard-delete path, locking the rows
+     *       {@code findRepliesIncludingDeleted} is about to enumerate.</li>
      *   <li>{@code countRepliesIncludingDeletedByParentIds} — the file manager's delete guard. It
      *       asks "would deleting this message take other rows with it", and the hard delete it is
      *       guarding takes removed replies too, since {@code parent_id} cascades. Counting only
@@ -66,6 +68,7 @@ class MessageModerationReadPathFilterTest {
             "findIdsByChannel",
             "findByIdIncludingDeleted",
             "findRepliesIncludingDeleted",
+            "lockRepliesIncludingDeleted",
             "countRepliesIncludingDeletedByParentIds",
             "deleteByIdIn");
 

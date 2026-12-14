@@ -563,6 +563,8 @@ public class MessageService {
 
         // Collect all replies + parent ids once, load all attachments in 1 query, and bulk-delete
         // dependents instead of O(replies) individual SELECT + DELETE statements.
+        // Rows before attachments, the order a reply's own delete uses — see the repository note.
+        messageRepository.lockRepliesIncludingDeleted(messageId);
         var replies = messageRepository.findRepliesIncludingDeleted(message);
         for (var reply : replies) {
             indexedIds.add(reply.getId());
