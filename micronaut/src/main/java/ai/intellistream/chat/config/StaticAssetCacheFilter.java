@@ -16,6 +16,8 @@
 
 package ai.intellistream.chat.config;
 
+import io.micronaut.core.annotation.Order;
+import io.micronaut.core.order.Ordered;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.http.MutableHttpResponse;
@@ -30,6 +32,7 @@ import io.micronaut.http.annotation.ServerFilter;
  * 404/500 during a rolling deploy is never pinned as {@code immutable} by a browser or proxy cache.
  */
 @ServerFilter({"/js/**", "/css/**", "/img/**", "/fonts/**"})
+@Order(Ordered.LOWEST_PRECEDENCE)
 public final class StaticAssetCacheFilter {
 
     public static final String VERSIONED = "public, max-age=31536000, immutable";
@@ -42,7 +45,10 @@ public final class StaticAssetCacheFilter {
             return;
         }
         String query = request.getUri().getRawQuery();
-        response.header(HttpHeaders.CACHE_CONTROL, hasVersionParam(query) ? VERSIONED : UNVERSIONED);
+        var headers = response.getHeaders();
+        headers.set(HttpHeaders.CACHE_CONTROL, hasVersionParam(query) ? VERSIONED : UNVERSIONED);
+        headers.remove(HttpHeaders.PRAGMA);
+        headers.remove(HttpHeaders.EXPIRES);
     }
 
     public static boolean hasVersionParam(String rawQuery) {

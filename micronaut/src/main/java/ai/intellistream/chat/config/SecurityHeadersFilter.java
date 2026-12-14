@@ -17,6 +17,9 @@
 package ai.intellistream.chat.config;
 
 import io.micronaut.context.annotation.Value;
+import io.micronaut.core.annotation.Order;
+import io.micronaut.core.order.Ordered;
+import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.http.MutableHttpResponse;
 import io.micronaut.http.annotation.ResponseFilter;
@@ -37,7 +40,10 @@ import java.net.URI;
  * {@code object-src 'none'}, {@code frame-ancestors 'none'}, and {@code form-action} scoped to
  * {@code 'self'} plus the configured Keycloak origin (required for Chromium RP-initiated logout).
  */
+// Response filters run in reverse @Order order: HIGHEST_PRECEDENCE executes LAST on responses,
+// after StaticAssetCacheFilter (LOWEST_PRECEDENCE) has already set Cache-Control on 2xx/304 assets.
 @ServerFilter("/**")
+@Order(Ordered.HIGHEST_PRECEDENCE)
 public final class SecurityHeadersFilter {
 
     private final String csp;
@@ -75,6 +81,16 @@ public final class SecurityHeadersFilter {
         }
         if (!headers.contains("Referrer-Policy")) {
             headers.add("Referrer-Policy", "strict-origin-when-cross-origin");
+        }
+        if (!headers.contains("X-XSS-Protection")) {
+            headers.add("X-XSS-Protection", "0");
+        }
+        // Mirror Spring Security's default no-store headers on dynamic responses without overriding
+        // explicit Cache-Control set by StaticAssetCacheFilter or file download controllers.
+        if (!headers.contains(HttpHeaders.CACHE_CONTROL)) {
+            headers.add(HttpHeaders.CACHE_CONTROL, "no-cache, no-store, max-age=0, must-revalidate");
+            headers.add(HttpHeaders.PRAGMA, "no-cache");
+            headers.add(HttpHeaders.EXPIRES, "0");
         }
         if (isEffectivelyHttps(request) && !headers.contains("Strict-Transport-Security")) {
             headers.add("Strict-Transport-Security", "max-age=31536000; includeSubDomains");

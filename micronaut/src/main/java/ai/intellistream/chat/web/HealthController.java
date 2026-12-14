@@ -27,6 +27,8 @@ import io.micronaut.security.annotation.Secured;
 import io.micronaut.security.rules.SecurityRule;
 import io.micronaut.serde.annotation.Serdeable;
 import io.micronaut.transaction.SynchronousTransactionManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
 
@@ -42,6 +44,8 @@ import java.sql.Connection;
 @Controller
 @Secured(SecurityRule.IS_ANONYMOUS)
 public class HealthController {
+
+    private static final Logger log = LoggerFactory.getLogger(HealthController.class);
 
     private final SynchronousTransactionManager<Connection> txManager;
     private final JdbcOperations jdbc;
@@ -65,8 +69,8 @@ public class HealthController {
             if (Boolean.TRUE.equals(ok)) {
                 return HttpResponse.ok(new HealthResponse("UP"));
             }
-        } catch (Exception ignored) {
-            // Fall through to 503 DOWN without leaking DB host/pool details to anonymous callers.
+        } catch (Exception ex) {
+            log.warn("Database health probe failed: {}: {}", ex.getClass().getSimpleName(), ex.getMessage());
         }
         return HttpResponse.status(HttpStatus.SERVICE_UNAVAILABLE).body(new HealthResponse("DOWN"));
     }

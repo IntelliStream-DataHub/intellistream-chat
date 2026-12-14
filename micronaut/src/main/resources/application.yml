@@ -75,7 +75,7 @@ flyway:
         - classpath:db/migration
 
 endpoints:
-  health:
+  all:
     enabled: false
 
 ichat:

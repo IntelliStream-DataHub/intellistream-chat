@@ -56,7 +56,8 @@ class MicronautStartupIT implements TestPropertyProvider {
         return Map.of(
                 "datasources.default.url", POSTGRES.getJdbcUrl(),
                 "datasources.default.username", POSTGRES.getUsername(),
-                "datasources.default.password", POSTGRES.getPassword()
+                "datasources.default.password", POSTGRES.getPassword(),
+                "ichat.security.keycloak.issuer-uri", "http://localhost:8081/realms/ichat-realm"
         );
     }
 
@@ -93,6 +94,9 @@ class MicronautStartupIT implements TestPropertyProvider {
         assertThat(response.header("X-Content-Type-Options")).isEqualTo("nosniff");
         assertThat(response.header("X-Frame-Options")).isEqualTo("DENY");
         assertThat(response.header("Referrer-Policy")).isEqualTo("strict-origin-when-cross-origin");
+        assertThat(response.header("X-XSS-Protection")).isEqualTo("0");
+        assertThat(response.getHeaders().getAll(HttpHeaders.CACHE_CONTROL))
+                .containsExactly("no-cache, no-store, max-age=0, must-revalidate");
         assertThat(response.header("Strict-Transport-Security")).isNull();
 
         // Loopback reverse proxy forwarding X-Forwarded-Proto: https triggers HSTS.
@@ -114,14 +118,18 @@ class MicronautStartupIT implements TestPropertyProvider {
 
         var versionedResp = client.toBlocking().exchange(HttpRequest.GET(versionedCss), String.class);
         assertThat(versionedResp.code()).isEqualTo(HttpStatus.OK.getCode());
-        assertThat(versionedResp.header(HttpHeaders.CACHE_CONTROL))
-                .isEqualTo(StaticAssetCacheFilter.VERSIONED);
+        assertThat(versionedResp.getHeaders().getAll(HttpHeaders.CACHE_CONTROL))
+                .containsExactly(StaticAssetCacheFilter.VERSIONED);
+        assertThat(versionedResp.header(HttpHeaders.PRAGMA)).isNull();
+        assertThat(versionedResp.header(HttpHeaders.EXPIRES)).isNotEqualTo("0");
 
         var unversionedPath = versionedCss.substring(0, versionedCss.indexOf('?'));
         var unversionedResp = client.toBlocking().exchange(HttpRequest.GET(unversionedPath), String.class);
         assertThat(unversionedResp.code()).isEqualTo(HttpStatus.OK.getCode());
-        assertThat(unversionedResp.header(HttpHeaders.CACHE_CONTROL))
-                .isEqualTo(StaticAssetCacheFilter.UNVERSIONED);
+        assertThat(unversionedResp.getHeaders().getAll(HttpHeaders.CACHE_CONTROL))
+                .containsExactly(StaticAssetCacheFilter.UNVERSIONED);
+        assertThat(unversionedResp.header(HttpHeaders.PRAGMA)).isNull();
+        assertThat(unversionedResp.header(HttpHeaders.EXPIRES)).isNotEqualTo("0");
 
         assertThatThrownBy(() -> client.toBlocking()
                 .exchange(HttpRequest.GET("/js/missing-during-deploy.js?v=deadbeef"), String.class))
@@ -129,7 +137,8 @@ class MicronautStartupIT implements TestPropertyProvider {
                 .satisfies(ex -> {
                     var resp = ((HttpClientResponseException) ex).getResponse();
                     assertThat(resp.code()).isEqualTo(HttpStatus.NOT_FOUND.getCode());
-                    assertThat(resp.header(HttpHeaders.CACHE_CONTROL)).isNull();
+                    assertThat(resp.getHeaders().getAll(HttpHeaders.CACHE_CONTROL))
+                            .noneMatch(v -> v.contains("immutable"));
                 });
     }
 }
