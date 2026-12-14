@@ -1,0 +1,144 @@
+/*
+ * Copyright 2026 IntelliStream AS
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.intellistream.chat.config;
+
+import io.micronaut.context.annotation.Value;
+import io.micronaut.http.HttpRequest;
+import io.micronaut.http.MutableHttpResponse;
+import io.micronaut.http.annotation.ResponseFilter;
+import io.micronaut.http.annotation.ServerFilter;
+
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URI;
+
+/**
+ * Applies the application's baseline security headers and strict CSP to every HTTP response.
+ *
+ * <p>Directives match the hardened Spring Boot {@code SecurityConfig} posture verbatim: same-origin
+ * {@code connect-src 'self'} (no {@code ws:}/{@code wss:} scheme wildcards), {@code worker-src}
+ * with {@code blob:} for backgrounded-tab heartbeats, explicit YouTube/Vimeo {@code frame-src},
+ * {@code object-src 'none'}, {@code frame-ancestors 'none'}, and {@code form-action} scoped to
+ * {@code 'self'} plus the configured Keycloak origin (required for Chromium RP-initiated logout).
+ */
+@ServerFilter("/**")
+public final class SecurityHeadersFilter {
+
+    private final String csp;
+
+    public SecurityHeadersFilter(
+            @Value("${ichat.security.keycloak.issuer-uri:`http://localhost:8081/realms/ichat-realm`}")
+            String keycloakIssuerUri) {
+        String keycloakOrigin = originOf(keycloakIssuerUri);
+        String formAction = keycloakOrigin.isEmpty() ? "form-action 'self'" : "form-action 'self' " + keycloakOrigin;
+        this.csp = "default-src 'self'; "
+                + "script-src 'self'; "
+                + "worker-src 'self' blob:; "
+                + "style-src 'self' 'unsafe-inline'; "
+                + "img-src 'self' data: blob:; "
+                + "font-src 'self' data:; "
+                + "connect-src 'self'; "
+                + "frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com; "
+                + "object-src 'none'; "
+                + "frame-ancestors 'none'; "
+                + "base-uri 'self'; "
+                + formAction;
+    }
+
+    @ResponseFilter
+    public void addSecurityHeaders(HttpRequest<?> request, MutableHttpResponse<?> response) {
+        var headers = response.getHeaders();
+        if (!headers.contains("Content-Security-Policy")) {
+            headers.add("Content-Security-Policy", csp);
+        }
+        if (!headers.contains("X-Content-Type-Options")) {
+            headers.add("X-Content-Type-Options", "nosniff");
+        }
+        if (!headers.contains("X-Frame-Options")) {
+            headers.add("X-Frame-Options", "DENY");
+        }
+        if (!headers.contains("Referrer-Policy")) {
+            headers.add("Referrer-Policy", "strict-origin-when-cross-origin");
+        }
+        if (isEffectivelyHttps(request) && !headers.contains("Strict-Transport-Security")) {
+            headers.add("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+        }
+    }
+
+    /**
+     * True when the transport itself is TLS or a trusted local/private reverse proxy terminated TLS
+     * and forwarded {@code X-Forwarded-Proto: https}. Public peers cannot spoof {@code X-Forwarded-Proto}.
+     */
+    static boolean isEffectivelyHttps(HttpRequest<?> request) {
+        if (request.isSecure()) {
+            return true;
+        }
+        String proto = request.getHeaders().get("X-Forwarded-Proto");
+        if (proto == null || !"https".equalsIgnoreCase(proto.trim())) {
+            return false;
+        }
+        return isTrustedProxyAddress(request.getRemoteAddress());
+    }
+
+    static boolean isTrustedProxyAddress(InetSocketAddress remote) {
+        if (remote == null || remote.getAddress() == null) {
+            return false;
+        }
+        return isTrustedProxy(remote.getAddress());
+    }
+
+    /**
+     * Matches Tomcat {@code RemoteIpValve}'s default internal-proxy ranges: loopback, RFC 1918
+     * private, link-local, CGNAT ({@code 100.64.0.0/10}), and IPv6 ULA ({@code fc00::/7}).
+     */
+    static boolean isTrustedProxy(InetAddress addr) {
+        if (addr.isLoopbackAddress() || addr.isSiteLocalAddress() || addr.isLinkLocalAddress()) {
+            return true;
+        }
+        byte[] bytes = addr.getAddress();
+        if (addr instanceof Inet4Address && bytes.length == 4) {
+            int b0 = bytes[0] & 0xFF;
+            int b1 = bytes[1] & 0xFF;
+            // RFC 6598 CGNAT: 100.64.0.0/10
+            return b0 == 100 && (b1 & 0xC0) == 64;
+        }
+        if (addr instanceof Inet6Address && bytes.length == 16) {
+            // RFC 4193 IPv6 Unique Local Address (ULA): fc00::/7
+            return (bytes[0] & 0xFE) == 0xFC;
+        }
+        return false;
+    }
+
+    static String originOf(String issuerUri) {
+        if (issuerUri == null || issuerUri.isBlank()) {
+            return "";
+        }
+        try {
+            URI u = URI.create(issuerUri.trim());
+            if (u.getScheme() == null || u.getHost() == null) {
+                return "";
+            }
+            return u.getPort() > 0
+                    ? u.getScheme() + "://" + u.getHost() + ":" + u.getPort()
+                    : u.getScheme() + "://" + u.getHost();
+        } catch (IllegalArgumentException ignored) {
+            return "";
+        }
+    }
+}

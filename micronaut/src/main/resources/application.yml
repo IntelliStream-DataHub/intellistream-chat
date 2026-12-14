@@ -1,0 +1,102 @@
+micronaut:
+  application:
+    name: intellistream-chat
+  server:
+    host: ${SERVER_ADDRESS:127.0.0.1}
+    port: ${SERVER_PORT:8080}
+    netty:
+      max-initial-line-length: 8192
+      max-header-size: 16384
+      max-chunk-size: 65536
+  executors:
+    io:
+      type: THREAD_PER_TASK
+      virtual: true
+    blocking:
+      type: THREAD_PER_TASK
+      virtual: true
+  router:
+    static-resources:
+      default:
+        enabled: true
+        mapping: /**
+        paths: classpath:static
+  security:
+    enabled: true
+    authentication: session
+    intercept-url-map:
+      - pattern: /actuator/health
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /js/**
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /css/**
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /img/**
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /fonts/**
+        http-method: GET
+        access:
+          - isAnonymous()
+    endpoints:
+      login:
+        enabled: false
+      logout:
+        enabled: false
+  views:
+    thymeleaf:
+      enabled: true
+      cacheable: ${ICHAT_THYMELEAF_CACHE:true}
+
+datasources:
+  default:
+    url: ${ICHAT_DB_URL:`jdbc:postgresql://localhost:5432/intellistream_chat`}
+    username: ${ICHAT_DB_USERNAME:ichat_role}
+    password: ${ICHAT_DB_PASSWORD:ichat_role}
+    driver-class-name: org.postgresql.Driver
+    dialect: POSTGRES
+    maximum-pool-size: ${ICHAT_DB_POOL_SIZE:20}
+    minimum-idle: 5
+    data-source-properties:
+      reWriteBatchedInserts: true
+
+flyway:
+  datasources:
+    default:
+      enabled: true
+      locations:
+        - classpath:db/migration
+
+endpoints:
+  health:
+    enabled: false
+
+ichat:
+  assets:
+    unbundled: ${ICHAT_ASSETS_UNBUNDLED:false}
+  security:
+    keycloak:
+      issuer-uri: ${KEYCLOAK_ISSUER_URI:`http://localhost:8081/realms/ichat-realm`}
+  attachments:
+    dir: ${ICHAT_ATTACHMENTS_DIR:./data/attachments}
+    user-quota-bytes: ${ICHAT_USER_QUOTA_BYTES:2147483648}
+    min-free-bytes: ${ICHAT_MIN_FREE_BYTES:67108864}
+  avatars:
+    dir: ${ICHAT_AVATARS_DIR:./data/avatars}
+  branding:
+    dir: ${ICHAT_BRANDING_DIR:./data/branding}
+  search:
+    lucene-dir: ${ICHAT_SEARCH_LUCENE_DIR:./data/lucene}
+  identity:
+    link-by-verified-email: ${ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL:true}
+  ratelimit:
+    enabled: ${ICHAT_RATELIMIT_ENABLED:true}
+  write-behind:
+    enabled: ${ICHAT_WRITE_BEHIND_ENABLED:true}
