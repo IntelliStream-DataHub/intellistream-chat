@@ -89,8 +89,10 @@ server {
 
     proxy_http_version 1.1;
 
-    # Read by server.forward-headers-strategy=framework. X-Forwarded-Proto is what decides the
-    # Secure flag on the session and CSRF cookies; without it over TLS they go out unmarked.
+    # Read by server.forward-headers-strategy=native (Tomcat's RemoteIpValve, which trusts only
+    # loopback and private-range peers unless SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES says otherwise).
+    # X-Forwarded-Proto is what decides the Secure flag on both the JSESSIONID and CSRF cookies at
+    # the container level; without it over TLS they go out unmarked.
     #
     # X-Forwarded-For is SET to the connecting address, not appended to with
     # $proxy_add_x_forwarded_for. The app treats the leftmost entry as the client's address, and
@@ -105,6 +107,8 @@ server {
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Host  $host;
     proxy_set_header X-Forwarded-Port  $server_port;
+    # Strip RFC 7239 Forwarded so a client-supplied header is never relayed to an upstream that parses it.
+    proxy_set_header Forwarded         "";
 
     # STOMP over a native WebSocket — there is no SockJS fallback, because its polling transports
     # inject inline <script> and the app's CSP forbids that. Drop the upgrade headers and real-time
@@ -115,6 +119,16 @@ server {
         proxy_http_version 1.1;
         proxy_set_header   Upgrade    $http_upgrade;
         proxy_set_header   Connection "upgrade";
+        # nginx inherits proxy_set_header from the server block only into a location that sets
+        # none of its own, and this one sets two — so the forwarding headers are repeated here.
+        # Without them the handshake reaches the app with whatever X-Forwarded-* the client sent.
+        proxy_set_header   Host              $host;
+        proxy_set_header   X-Real-IP         $remote_addr;
+        proxy_set_header   X-Forwarded-For   $remote_addr;
+        proxy_set_header   X-Forwarded-Proto $scheme;
+        proxy_set_header   X-Forwarded-Host  $host;
+        proxy_set_header   X-Forwarded-Port  $server_port;
+        proxy_set_header   Forwarded         "";
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }
@@ -152,6 +166,8 @@ server {
     proxy_set_header   X-Real-IP         $remote_addr;
     proxy_set_header   X-Forwarded-For   $remote_addr;
     proxy_set_header   X-Forwarded-Proto $scheme;
+    # Strip RFC 7239 Forwarded so a client-supplied header is never relayed to Keycloak.
+    proxy_set_header   Forwarded         "";
 
     location / { proxy_pass http://127.0.0.1:8081; }
 }
@@ -310,6 +326,13 @@ frontend https
     # and the app reads the leftmost entry as the client's address — the one a one-time secret's
     # receipt records and per-address rate limits count. See the nginx block for the full reason.
     http-request set-header X-Forwarded-For %[src]
+    # Strip RFC 7239 Forwarded so a client-supplied header is never relayed to an upstream that parses it.
+    http-request del-header Forwarded
+    # The app also reads X-Forwarded-Host and X-Forwarded-Port from its proxy. HAProxy passes Host
+    # through and the port follows from the scheme, so neither is set here — but a client-sent one
+    # must not get through either.
+    http-request del-header X-Forwarded-Host
+    http-request del-header X-Forwarded-Port
     http-response set-header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 
     # No request-body limit, matching the application: no per-file cap, an ordinary account bounded
