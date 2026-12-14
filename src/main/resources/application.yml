@@ -290,6 +290,10 @@ ichat:
     subject: "${ICHAT_MAIL_SUBJECT:[{app}] {count} unread in #{channel}}"
     # External base URL for channel links in notification emails, e.g. https://chat.example.com
     base-url: ${ICHAT_MAIL_BASE_URL:}
+    # Only email recipients whose address the identity provider marked email_verified=true, so a
+    # self-registered account cannot direct mail at somebody else's address. Set false only for
+    # identity providers that do not send email_verified.
+    require-verified-email: ${ICHAT_MAIL_REQUIRE_VERIFIED_EMAIL:true}
     # Global defaults (each 1..1440 minutes; users can override globally in /profile or per channel).
     default-unread-delay-minutes: ${ICHAT_MAIL_DEFAULT_UNREAD_DELAY_MINUTES:15}
     default-repeat-delay-minutes: ${ICHAT_MAIL_DEFAULT_REPEAT_DELAY_MINUTES:120}

@@ -327,7 +327,8 @@ public class UnreadEmailNotificationService {
                     lookbackCutoff,
                     properties.getDefaultUnreadDelayMinutes(),
                     properties.getDefaultRepeatDelayMinutes(),
-                    properties.getBatchSize());
+                    properties.getBatchSize(),
+                    properties.isRequireVerifiedEmail());
             var out = new ArrayList<Candidate>(rows.size());
             for (var r : rows) {
                 out.add(new Candidate(
@@ -354,9 +355,11 @@ public class UnreadEmailNotificationService {
             var page = PageRequest.of(0, properties.getMaxSnippets());
             var rows = c.mentionsOnly()
                     ? messageRepository.findUnreadMentionSnippetsForEmail(
-                            c.channelId(), c.userId(), c.watermark(), c.newestUnreadAt(), page)
+                            c.channelId(), c.userId(), c.watermark(), c.newestUnreadAt(),
+                            properties.isRequireVerifiedEmail(), page)
                     : messageRepository.findUnreadSnippetsForEmail(
-                            c.channelId(), c.userId(), c.watermark(), c.newestUnreadAt(), page);
+                            c.channelId(), c.userId(), c.watermark(), c.newestUnreadAt(),
+                            properties.isRequireVerifiedEmail(), page);
             if (rows.isEmpty()) return List.of();
             var ordered = new ArrayList<EmailNotificationFormatter.Snippet>(rows.size());
             for (var m : rows) {
@@ -379,7 +382,8 @@ public class UnreadEmailNotificationService {
                     lookbackCutoff,
                     properties.getDefaultUnreadDelayMinutes(),
                     properties.getDefaultRepeatDelayMinutes(),
-                    limit);
+                    limit,
+                    properties.isRequireVerifiedEmail());
             var out = new ArrayList<SelfDmCandidate>(rows.size());
             for (var r : rows) {
                 out.add(new SelfDmCandidate(
@@ -405,6 +409,11 @@ public class UnreadEmailNotificationService {
             var rows = conversationMessageRepository.findUnreadSelfDmSnippetsForEmail(
                     c.conversationId(), c.userId(), c.watermark(), c.newestUnreadAt(), page);
             if (rows.isEmpty()) return List.of();
+            // Self-DM has one member (the author); re-check email_verified here to close the
+            // TOCTOU window if verification was revoked after candidate discovery.
+            if (properties.isRequireVerifiedEmail() && !rows.getFirst().getAuthor().isEmailVerified()) {
+                return List.of();
+            }
             var ordered = new ArrayList<EmailNotificationFormatter.Snippet>(rows.size());
             for (var m : rows) {
                 ordered.add(new EmailNotificationFormatter.Snippet(
