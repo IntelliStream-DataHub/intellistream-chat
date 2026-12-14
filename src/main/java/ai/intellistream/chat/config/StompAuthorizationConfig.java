@@ -117,8 +117,12 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
     private static final long SUBSCRIBE_WINDOW_NANOS = java.time.Duration.ofMinutes(1).toNanos();
 
     /**
-     * Per-session live subscription-id set so a client that never sends UNSUBSCRIBE cannot grow
-     * {@code DefaultSubscriptionRegistry} unboundedly with duplicate subscriptions.
+     * Per-session set of distinct live subscription ids so a client that never sends UNSUBSCRIBE
+     * cannot grow {@code DefaultSubscriptionRegistry} unboundedly with ever-new subscription ids.
+     * Note: server-side revocations dispatched via {@code StompSubscriptionSweeper} send synthetic
+     * UNSUBSCRIBE frames without session attributes, so a server-revoked id still occupies one of
+     * the {@link #MAX_ACTIVE_SUBSCRIPTIONS_PER_SESSION} slots until the client unsubscribes or
+     * disconnects.
      */
     private static final class ActiveSubscriptions {
         private final java.util.Set<String> ids = new java.util.HashSet<>();
@@ -359,10 +363,10 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
     private static String userRateLimitKey(StompHeaderAccessor accessor,
                                            java.util.Map<String, Object> sessionAttrs) {
         if (sessionAttrs != null && sessionAttrs.get(SESSION_USER_KEY) instanceof User u) {
-            return u.getId() != null ? "uid:" + u.getId() : u.getUsername();
+            return u.getId() != null ? "uid:" + u.getId() : "name:" + u.getUsername();
         }
         var principal = accessor.getUser();
-        return principal != null ? principal.getName() : null;
+        return principal != null ? "name:" + principal.getName() : null;
     }
 
     private static void trackSubscriptionOrThrow(java.util.Map<String, Object> sessionAttrs,

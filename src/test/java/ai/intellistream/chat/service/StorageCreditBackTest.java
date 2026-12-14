@@ -185,6 +185,25 @@ class StorageCreditBackTest {
     }
 
     @Test
+    void destroyLocksChannelThenMessagesThenAttachmentsBeforeDeletingAndCrediting() {
+        var fixture = new ChannelFixture();
+
+        asWorkspaceAdmin(() -> fixture.service.destroy(fixture.channel, alice));
+
+        // Locking channel (FOR UPDATE) -> messages (by id) -> attachments (by id) prevents
+        // concurrent uploads from landing uncredited and prevents deadlocks against
+        // MessageService.delete and UserFileService.delete.
+        var ordered = inOrder(fixture.channelRepository, fixture.messageRepository,
+                fixture.attachmentRepository, fixture.quotas);
+        ordered.verify(fixture.channelRepository).lockById(10L);
+        ordered.verify(fixture.messageRepository).lockIdsByChannel(10L);
+        ordered.verify(fixture.attachmentRepository).lockByChannel(10L);
+        ordered.verify(fixture.attachmentRepository).findLiveByChannelWithAuthor(fixture.channel);
+        ordered.verify(fixture.channelRepository).deleteChannelById(10L);
+        ordered.verify(fixture.quotas).releaseAll(Map.of(1L, 500L, 2L, 250L));
+    }
+
+    @Test
     void onlyAWorkspaceAdminCanDestroyAChannel() {
         var fixture = new ChannelFixture();
 
@@ -203,6 +222,7 @@ class StorageCreditBackTest {
     /** ChannelService.destroy's collaborators, with two uploaders' files in the doomed channel. */
     private final class ChannelFixture {
         final ChannelRepository channelRepository = mock(ChannelRepository.class);
+        final MessageRepository messageRepository = mock(MessageRepository.class);
         final AttachmentRepository attachmentRepository = mock(AttachmentRepository.class);
         final AttachmentService attachmentService = mock(AttachmentService.class);
         final StorageQuotaService quotas = mock(StorageQuotaService.class);
@@ -226,7 +246,7 @@ class StorageCreditBackTest {
         private ChannelService channelService(ChannelMemberRepository memberRepository,
                                               ChannelService self) {
             return new ChannelService(channelRepository, memberRepository,
-                    mock(MessageRepository.class), attachmentRepository,
+                    messageRepository, attachmentRepository,
                     mock(MessageIndexService.class), attachmentService,
                     new ChannelAccessCache(60, 1024), mock(AppSettingsService.class),
                     new RateLimiter(), quotas,

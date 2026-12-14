@@ -262,6 +262,53 @@ class ConcurrentDeleteAccountingIT {
         }
     }
 
+    /**
+     * Channel destroy racing a single message delete in the same channel exercises the
+     * {@code messages (by id) -> attachments (by id)} lock order guarded by
+     * {@code MessageRepository.lockIdsByChannel}: without it, {@code MessageService.delete}
+     * (messages -> attachments) and {@code ChannelService.destroy} (attachments -> cascade messages)
+     * deadlock in Postgres.
+     */
+    @Test
+    void channelDestroyRacingMessageDeleteCreditsOnceWithoutDeadlock() throws Exception {
+        var alice = newUser("destroy-msg-a");
+        var keeperRoom = newChannel(alice);
+        uploadChannel(keeperRoom, alice, "keep-destroy-msg.bin", 1000);
+
+        var adminAuth = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                "root", "n/a",
+                List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN")));
+
+        // 8 rounds + 1 keeper = 9 channels created by alice (below the 10/hour channel-create cap).
+        for (int round = 0; round < 8; round++) {
+            var doomedRoom = newChannel(alice);
+            var doomed = uploadChannel(doomedRoom, alice, "doomed-msg-ch.bin", 512);
+            var messageId = doomed.getMessage().getId();
+            assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
+
+            raceDifferent(
+                    () -> messages.delete(messageId, alice),
+                    () -> {
+                        org.springframework.security.core.context.SecurityContextHolder.getContext()
+                                .setAuthentication(adminAuth);
+                        try {
+                            channels.destroy(doomedRoom, alice);
+                            return Boolean.TRUE;
+                        } finally {
+                            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+                        }
+                    });
+
+            assertThat(jdbc.queryForObject(
+                    "select count(*) from channels where id = ?", Long.class, doomedRoom.getId()))
+                    .as("round %d: channel destroy must have succeeded", round)
+                    .isZero();
+            assertThat(quotas.usageFor(alice).bytesUsed())
+                    .as("round %d: doomed-msg-ch.bin credited once with no deadlock", round)
+                    .isEqualTo(1000);
+        }
+    }
+
     @Test
     void channelDestroyRacingUploadNeverLeavesUncreditedBytes() throws Exception {
         var alice = newUser("destroy-up-a");

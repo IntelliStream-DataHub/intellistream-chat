@@ -577,10 +577,11 @@ public class ChannelService {
     @Transactional
     public void destroy(Channel channel, User actor) {
         requireCanDestroy();
-        // Lock channel (full FOR UPDATE, blocking concurrent message INSERTs' FK KEY SHARE) ->
-        // messages (by id, unfiltered so soft-deleted index docs are purged) -> attachments (by id)
-        // before reading live attachments (tombstones were already credited) and issuing the
-        // in-transaction quota credit.
+        // Lock channel (full FOR UPDATE, held while child rows are locked and deleted so
+        // concurrent message INSERTs' FK KEY SHARE blocks until commit) -> messages (by id,
+        // unfiltered so soft-deleted index docs are purged) -> attachments (by id) before reading
+        // live attachments (tombstones were already credited) and issuing the in-transaction quota
+        // credit.
         var channelId = channelRepository.lockById(channel.getId())
                 .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException(
                         "Channel not found: " + channel.getId()));
@@ -588,7 +589,7 @@ public class ChannelService {
         attachmentRepository.lockByChannel(channelId);
         var doomedAttachments = attachmentRepository.findLiveByChannelWithAuthor(channel);
         var fileKeys = doomedAttachments.stream().map(Attachment::getStorageKey).toList();
-        var credits = AttachmentService.creditsFor(doomedAttachments);
+        var credits = AttachmentService.creditsForLive(doomedAttachments);
         channelRepository.deleteChannelById(channelId);
         quotas.releaseAll(credits);
         // Destroy is the one event that can invalidate a cached channel or a cached "may write"

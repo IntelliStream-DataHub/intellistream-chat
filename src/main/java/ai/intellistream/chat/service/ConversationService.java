@@ -370,6 +370,10 @@ public class ConversationService {
     /** Delete own message. Workspace admins can also delete anyone's DM (parity with channel delete). */
     @Transactional
     public ConversationMessage deleteMessage(Long messageId, User actor) {
+        if (attachmentRepo == null || quotas == null) {
+            throw new IllegalStateException(
+                    "ConversationService requires attachmentRepo and quotas to delete messages safely");
+        }
         // Lock the message row first so concurrent deletes serialize; the second caller blocks
         // until commit, sees the row gone, and exits before computing or issuing a second credit.
         messages.findByIdForUpdate(messageId)
@@ -387,10 +391,6 @@ public class ConversationService {
         doomed.add(message.getId());
         if (!message.isThreadReply()) {
             doomed.addAll(messages.lockReplyIdsByParentId(message.getId()));
-        }
-        if (attachmentRepo == null || quotas == null) {
-            throw new IllegalStateException(
-                    "ConversationService requires attachmentRepo and quotas to delete messages safely");
         }
         attachmentRepo.lockByMessageIds(doomed);
         var doomedAttachments = attachmentRepo.findByMessageIdsWithAuthor(doomed);
