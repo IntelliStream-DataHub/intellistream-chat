@@ -264,8 +264,11 @@ class UnreadEmailNotificationIT {
         var mutedUser = newUser("muted");
         var disabledUser = newUser("disabled");
         var suspendedUser = newUser("suspended");
-        var blankEmailUser = users.save(new User("kc-blank-" + SEQ.incrementAndGet(),
-                "blank-" + SEQ.get(), "   ", "Blank"));
+        var blankEmail = new User("kc-blank-" + SEQ.incrementAndGet(),
+                "blank-" + SEQ.get(), "   ", "Blank");
+        // Verified, so that what keeps this user out is the blank address and nothing else.
+        blankEmail.setEmailVerified(true);
+        var blankEmailUser = users.save(blankEmail);
 
         var ch = newChannel("alerts", alice);
         for (var u : List.of(mentionsUser, mutedUser, disabledUser, suspendedUser, blankEmailUser)) {

@@ -80,7 +80,9 @@ server:
   address: ${SERVER_ADDRESS:127.0.0.1}
   # Native (Tomcat's RemoteIpValve) rather than framework (Spring's ForwardedHeaderFilter) for two
   # reasons: (1) RemoteIpValve only trusts X-Forwarded-* from internal-proxies and ignores RFC 7239
-  # Forwarded, so an untrusted client cannot spoof getRemoteAddr() or redirect hosts; (2) it rewrites
+  # Forwarded, so a client that is not a trusted proxy cannot choose getRemoteAddr() or the host in
+  # a redirect (a peer on the same private network still can — see internal-proxies below, and
+  # keep the app bound to loopback); (2) it rewrites
   # the scheme at the container level so Tomcat's Request#configureSessionCookie marks JSESSIONID
   # Secure behind a TLS proxy (a filter wrapper only affects Spring's CSRF cookie).
   forward-headers-strategy: native

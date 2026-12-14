@@ -117,8 +117,11 @@ public class SecurityConfig {
      * Why {@code native} instead of {@code framework} ({@code ForwardedHeaderFilter}):
      * (1) {@code RemoteIpValve} only honours {@code X-Forwarded-*} from peers matching
      * {@code server.tomcat.remoteip.internal-proxies} (loopback and private ranges by default)
-     * and ignores the RFC 7239 {@code Forwarded} header, so an untrusted client cannot spoof
-     * {@code getRemoteAddr()} or {@code {baseUrl}} expansion. (2) A servlet filter wrapper
+     * and ignores the RFC 7239 {@code Forwarded} header, so a client outside those ranges
+     * cannot choose {@code getRemoteAddr()} or the host in a {@code {baseUrl}} expansion. The
+     * default is not a proof against a neighbour: a peer on the same private network that can
+     * reach the app directly is trusted like the proxy, so keep the app bound to loopback, or
+     * narrow {@code internal-proxies} to the proxy's own address when it is not. (2) A servlet filter wrapper
      * never changes the scheme on Tomcat's underlying {@code Request}, so
      * {@code Request#configureSessionCookie} still saw {@code isSecure() == false} and sent
      * JSESSIONID without {@code Secure} while Spring's CSRF cookie was marked {@code Secure};
