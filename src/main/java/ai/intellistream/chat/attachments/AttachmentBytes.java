@@ -46,16 +46,29 @@ public final class AttachmentBytes {
     private static final Logger log = LoggerFactory.getLogger(AttachmentBytes.class);
 
     /**
-     * A conventional per-upload cap, for callers that want to impose one — tests mostly, and any
-     * operator wiring their own policy. <b>It is not the default.</b>
-     * {@link ai.intellistream.chat.security.CurrentUser#uploadCapBytes} returns {@link #UNLIMITED}
-     * unless a {@code chat_max_upload_bytes} claim says otherwise, so an ordinary user can send a
-     * file of any size: uploads stream to disk and are never held in memory, which makes a large
-     * one a question of disk and patience rather than of heap.
+     * A conventional per-upload cap, for callers that want to impose one — personal API keys,
+     * tests, and any operator wiring their own policy. <b>It is not the browser default.</b>
+     * {@link ai.intellistream.chat.security.CurrentUser#uploadCapBytes} returns
+     * {@link #NO_PER_FILE_CAP} unless a {@code chat_max_upload_bytes} claim or {@code ROLE_ADMIN}
+     * says otherwise, so an ordinary user has no per-file cap while still being held to their
+     * per-account storage quota: uploads stream to disk and are never held in memory, which makes
+     * a large one a question of disk and patience rather than of heap.
      */
     public static final long DEFAULT_MAX_BYTES = 50L * 1024 * 1024; // 50 MiB
 
-    /** Sentinel: pass this as {@code maxBytes} to disable the cap entirely (admins). */
+    /**
+     * Sentinel for an ordinary account with no per-file cap. Kept distinct from {@link #UNLIMITED}
+     * ({@code -1}) so every {@code maxBytes >= 0} per-file check keeps working (and never trips)
+     * while {@link ai.intellistream.chat.moderation.StorageQuotaService#allowanceFor} still meters
+     * the account against its total storage quota.
+     */
+    public static final long NO_PER_FILE_CAP = Long.MAX_VALUE;
+
+    /**
+     * Sentinel: pass this as {@code maxBytes} to disable both the per-file cap and the total
+     * account storage quota (admins, and accounts with an explicit negative
+     * {@code chat_max_upload_bytes} claim).
+     */
     public static final long UNLIMITED = -1L;
 
     /**

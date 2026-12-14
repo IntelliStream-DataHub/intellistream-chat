@@ -18,13 +18,25 @@ package ai.intellistream.chat.repository;
 
 import ai.intellistream.chat.domain.Attachment;
 import ai.intellistream.chat.domain.Message;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 
 
 public interface AttachmentRepository extends JpaRepository<Attachment, Long> {
+
+    /**
+     * Load an attachment under a {@code FOR UPDATE} row lock so concurrent file-manager deletes
+     * serialize and only the first one sees {@code deletedAt == null} and credits the uploader's
+     * storage quota. No {@code join fetch} so the lock stays on the attachment row.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("select a from Attachment a where a.id = :id")
+    Optional<Attachment> findByIdForUpdate(@org.springframework.data.repository.query.Param("id") Long id);
 
     List<Attachment> findByMessageOrderByCreatedAtAsc(Message message);
 

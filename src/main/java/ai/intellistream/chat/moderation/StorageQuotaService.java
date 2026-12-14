@@ -123,7 +123,10 @@ public class StorageQuotaService {
      * @param uploader          the account the bytes will be charged to
      * @param declaredSize      client-declared length, or a negative value when unknown
      * @param perUploadCapBytes the already-resolved per-file cap; {@link AttachmentBytes#UNLIMITED}
-     *                          means this account is exempt from the total quota too (class javadoc)
+     *                          (any negative value) means this account is exempt from the total
+     *                          quota too (class javadoc), whereas
+     *                          {@link AttachmentBytes#NO_PER_FILE_CAP} imposes no per-file limit
+     *                          while still metering the account's total
      * @throws StorageQuotaExceededException the account is already full, or the declared length
      *                                       alone would not fit
      */

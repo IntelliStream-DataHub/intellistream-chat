@@ -308,7 +308,9 @@ public class UserFileService {
     }
 
     private DeletedFile deleteChannelFile(User owner, Long attachmentId) {
-        var attachment = channelFiles.findById(attachmentId).orElseThrow(UserFileService::notYours);
+        // Lock the attachment row so concurrent deletes serialize and only the first sees
+        // deletedAt == null and credits user_storage.
+        var attachment = channelFiles.findByIdForUpdate(attachmentId).orElseThrow(UserFileService::notYours);
         var message = attachment.getMessage();
         requireOwner(owner, message.getAuthor());
         if (attachment.isDeleted()) throw notYours();   // already a tombstone; nothing to remove
@@ -341,7 +343,9 @@ public class UserFileService {
     }
 
     private DeletedFile deleteConversationFile(User owner, Long attachmentId) {
-        var attachment = conversationFiles.findById(attachmentId).orElseThrow(UserFileService::notYours);
+        // Lock the attachment row so concurrent deletes serialize and only the first credits
+        // user_storage.
+        var attachment = conversationFiles.findByIdForUpdate(attachmentId).orElseThrow(UserFileService::notYours);
         var message = attachment.getMessage();
         requireOwner(owner, message.getAuthor());
         if (attachment.isDeleted()) throw notYours();

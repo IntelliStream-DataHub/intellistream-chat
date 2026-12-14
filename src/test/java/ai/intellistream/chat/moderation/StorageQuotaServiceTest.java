@@ -142,6 +142,18 @@ class StorageQuotaServiceTest {
     }
 
     @Test
+    void noPerFileCapStillMetersTheAccountAgainstTheTotalQuota() {
+        when(storage.findById(1L)).thenReturn(Optional.of(row(1L, 900L, null)));
+
+        var allowance = service.allowanceFor(alice, -1, AttachmentBytes.NO_PER_FILE_CAP);
+        assertThat(allowance.unmetered()).isFalse();
+        assertThat(allowance.remaining()).isEqualTo(100L);
+
+        assertThatThrownBy(() -> service.allowanceFor(alice, 200, AttachmentBytes.NO_PER_FILE_CAP))
+                .isInstanceOf(StorageQuotaExceededException.class);
+    }
+
+    @Test
     void negativeConfiguredDefaultDisablesQuotasEntirely() {
         var disabled = new StorageQuotaService(storage, users, audit, -1L, 0L);
         when(storage.findById(1L)).thenReturn(Optional.of(row(1L, 5_000L, null)));

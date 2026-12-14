@@ -19,8 +19,10 @@ package ai.intellistream.chat.repository;
 import ai.intellistream.chat.domain.Channel;
 import ai.intellistream.chat.domain.Message;
 import ai.intellistream.chat.domain.User;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -63,6 +65,16 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
             where m.id = :id and m.deletedAt is null
             """)
     Optional<Message> findByIdWithChannelAndAuthor(Long id);
+
+    /**
+     * Load a message under a {@code FOR UPDATE} row lock for hard-deletion, so concurrent
+     * deletes of the same message serialize and only the first one credits its attachments' bytes
+     * back to {@code user_storage}. No {@code join fetch} so the lock stays on the message row
+     * rather than also locking {@code channels} or {@code users}.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select m from Message m where m.id = :id")
+    Optional<Message> findByIdForUpdate(@Param("id") Long id);
 
     /** Channel is join-fetched as well as the author: search results render the channel's name,
      *  and the reconcile sweeps read its id, both after the transaction has closed. */
