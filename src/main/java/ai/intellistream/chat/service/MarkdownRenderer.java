@@ -37,6 +37,13 @@ import java.util.regex.Pattern;
 @Component
 public class MarkdownRenderer {
 
+    /**
+     * Only CommonMark's fenced-code language marker (including {@code language-mermaid}, which
+     * {@code chat-kit.js} selects on) may survive on {@code <pre>}/{@code <code>}. Arbitrary class
+     * names from raw HTML would let a message inject the application's own layout/modal classes.
+     */
+    private static final Pattern SAFE_CODE_CLASS = Pattern.compile("^language-[A-Za-z0-9+#_.-]{1,40}$");
+
     private final Parser parser;
     private final HtmlRenderer renderer;
     private final Safelist safelist;
@@ -153,6 +160,19 @@ public class MarkdownRenderer {
         // Single Jsoup parse + clean + anchor hardening pass (avoids a second parse for links).
         var dirty = Jsoup.parseBodyFragment(rawHtml);
         var cleanDoc = new org.jsoup.safety.Cleaner(safelist).clean(dirty);
+        for (var el : cleanDoc.select("pre[class], code[class]")) {
+            var kept = new java.util.ArrayList<String>();
+            for (var token : el.className().split("\\s+")) {
+                if (SAFE_CODE_CLASS.matcher(token).matches()) {
+                    kept.add(token);
+                }
+            }
+            if (kept.isEmpty()) {
+                el.removeAttr("class");
+            } else {
+                el.attr("class", String.join(" ", kept));
+            }
+        }
         for (var a : cleanDoc.select("a[href]")) {
             a.attr("rel", "noopener noreferrer nofollow");
             a.attr("target", "_blank");

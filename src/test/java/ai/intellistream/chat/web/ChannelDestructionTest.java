@@ -25,12 +25,16 @@ import ai.intellistream.chat.web.dto.ChannelEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -60,12 +64,41 @@ class ChannelDestructionTest {
     }
 
     @Test
-    void wrongNameIsRefusedBeforeAnythingHappens() {
+    void wrongNameIsRefusedBeforeDestroying() {
         assertThatThrownBy(() -> destruction.destroy(channel, admin, "Ops"))
                 .isInstanceOf(PublicBadRequestException.class);
         assertThatThrownBy(() -> destruction.destroy(channel, admin, null))
                 .isInstanceOf(PublicBadRequestException.class);
-        verifyNoInteractions(channelService);
+        verify(channelService, never()).destroy(any(), any());
+        verify(channelService, never()).revokeAllSubscriptions(anyLong());
+        verifyNoInteractions(broker);
+    }
+
+    @Test
+    void nonAdminIsRefusedBeforeNameIsCompared() {
+        // A non-admin must get AccessDeniedException regardless of whether confirmName matches,
+        // so the endpoint cannot be used to probe private channel names.
+        doThrow(new AccessDeniedException("Workspace admin required"))
+                .when(channelService).requireCanDestroy();
+
+        assertThatThrownBy(() -> destruction.destroy(channel, admin, "wrong name"))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> destruction.destroy(channel, admin, "Ops Archive"))
+                .isInstanceOf(AccessDeniedException.class);
+        verify(channelService, never()).destroy(any(), any());
+        verifyNoInteractions(broker);
+    }
+
+    @Test
+    void realChannelServiceRejectsNonAdminBeforeNameCheck() {
+        var realService = new ChannelService(null, null, null, null, null, null, null, null, null, null, null);
+        var realDestruction = new ChannelDestruction(realService, broker);
+        SecurityContextHolder.clearContext();
+
+        assertThatThrownBy(() -> realDestruction.destroy(channel, admin, "wrong name"))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> realDestruction.destroy(channel, admin, "Ops Archive"))
+                .isInstanceOf(AccessDeniedException.class);
         verifyNoInteractions(broker);
     }
 
@@ -81,6 +114,7 @@ class ChannelDestructionTest {
         destruction.destroy(channel, admin, "Ops Archive");
 
         var order = inOrder(channelService, broker);
+        order.verify(channelService).requireCanDestroy();
         order.verify(channelService).destroy(channel, admin);
         order.verify(broker).convertAndSend(eq("/topic/channels/42"), any(ChannelEvent.class));
         order.verify(channelService).revokeAllSubscriptions(42L);

@@ -217,17 +217,25 @@ public class SecretShareRestController {
     }
 
     /**
-     * Two budgets for a caller with no account, checked in this order.
+     * Two budgets for a caller with no account, checked in this order:
      *
-     * <p>The shared one comes first and is the real guard. The per-address one is keyed on
-     * {@code getRemoteAddr()}, which is the leftmost {@code X-Forwarded-For} entry — the client's own
-     * choice unless the proxy overwrites the header — so on its own a client could mint a fresh
-     * "address" per request, and every one would also be a new key in the limiter's map. Behind the
-     * shared ceiling, both the request rate and the number of new keys a minute are bounded.
+     * <ol>
+     *   <li>Read-only check on the shared ceiling: once 300 anonymous requests/min have been spent
+     *       across all addresses, refuse immediately without allocating new per-address buckets for
+     *       a caller rotating {@code X-Forwarded-For}.</li>
+     *   <li>Per-address budget (30/min): checked <em>before</em> charging the shared bucket, so a
+     *       single address that hammers the endpoint is refused at 30 without draining the shared
+     *       budget and locking out every other signed-out visitor for the rest of the minute.</li>
+     *   <li>Shared budget (300/min): charged only after the per-address check passes, keeping the
+     *       overall bound for callers that vary their address.</li>
+     * </ol>
      */
     private void requireAnonymousBudget(HttpServletRequest request) {
-        budget(ANONYMOUS_KEY, "secret-anonymous", 300);
+        if (rateLimiter.isOverLimit(ANONYMOUS_KEY, "secret-anonymous", 300, Duration.ofMinutes(1))) {
+            throw new RateLimitExceededException("secret-anonymous rate exceeded");
+        }
         var address = ClientAddress.literalOrNull(request.getRemoteAddr());
         budget(address == null ? "(unknown address)" : address, "secret-anonymous-address", 30);
+        budget(ANONYMOUS_KEY, "secret-anonymous", 300);
     }
 }

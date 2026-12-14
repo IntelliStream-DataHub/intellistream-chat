@@ -205,13 +205,15 @@ public class ConversationService {
      */
     @Transactional
     public void leave(Conversation conversation, User user) {
+        // Check membership before conversation type so a non-member gets the same 404 whether the
+        // conversation is a direct message, a group, or does not exist.
+        var membership = members.findByConversationAndUser(conversation, user)
+                .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException(
+                        "Not a participant in this conversation."));
         if (conversation.getType() != ConversationType.GROUP) {
             throw new ai.intellistream.chat.security.PublicBadRequestException(
                     "A direct message can't be left — close it instead.");
         }
-        var membership = members.findByConversationAndUser(conversation, user)
-                .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException(
-                        "Not a participant in this conversation."));
         members.delete(membership);
 
         var conversationId = conversation.getId();

@@ -211,6 +211,19 @@ class ConversationLeaveIT {
         assertThat(conversations.members(conv)).hasSize(2);
     }
 
+    @Test
+    void aStrangerLeavingADirectConversationGetsNotFoundJustLikeAGroup() {
+        // Non-members must not learn whether a conversation id is a DM, a group, or absent.
+        var alice = newUser("alice");
+        var bob = newUser("bob");
+        var carol = newUser("carol");
+        var dm = conversations.directBetween(alice, bob);
+
+        assertThatThrownBy(() -> conversations.leave(dm, carol))
+                .isInstanceOf(ResourceNotFoundException.class);
+        assertThat(conversations.members(dm)).hasSize(2);
+    }
+
     // ---------- What cannot be left ----------
 
     @Test

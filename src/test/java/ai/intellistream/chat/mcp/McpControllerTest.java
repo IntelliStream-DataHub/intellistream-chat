@@ -25,6 +25,7 @@ import ai.intellistream.chat.domain.Message;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.service.AttachmentService;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationService;
@@ -195,7 +196,8 @@ class McpControllerTest {
                 .andExpect(jsonPath("$.result.content[0].text", containsString("\"id\":101")));
         verify(broker).convertAndSend(eq("/topic/channels/42"), any(Object.class));
 
-        // AccessDeniedException becomes a clean MCP tool error (isError: true)
+        // AccessDeniedException becomes a clean MCP tool error (isError: true) without distinguishing
+        // inaccessible rooms from nonexistent ones
         when(channelService.requireById(99L)).thenThrow(new AccessDeniedException("Not a member"));
         mvc.perform(post("/mcp")
                         .principal(principal())
@@ -208,7 +210,7 @@ class McpControllerTest {
                                 """))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.result.isError").value(true))
-                .andExpect(jsonPath("$.result.content[0].text").value("Not a member"));
+                .andExpect(jsonPath("$.result.content[0].text").value("Not found or not accessible."));
 
         // Malformed JSON -> -32700 Parse Error
         mvc.perform(post("/mcp")
@@ -276,7 +278,7 @@ class McpControllerTest {
                 .andExpect(jsonPath("$.result.content[0].text", containsString("Do not combine")));
 
         // Null exception message does not throw NPE in toolTextResult
-        when(channelService.requireById(77L)).thenThrow(new AccessDeniedException(null));
+        when(channelService.requireById(77L)).thenThrow(new IllegalArgumentException((String) null));
         mvc.perform(post("/mcp")
                         .principal(principal())
                         .contentType(MediaType.APPLICATION_JSON)
@@ -418,5 +420,57 @@ class McpControllerTest {
                 .andExpect(status().isTooManyRequests())
                 .andExpect(header().string("Retry-After", "60"))
                 .andExpect(jsonPath("$.error.code").value(McpProtocol.INVALID_REQUEST));
+    }
+
+    @Test
+    void missingRoomAndInaccessibleRoomReturnIdenticalErrorText() throws Exception {
+        var hiddenChannel = new Channel("secret", "Secret", null, ChannelType.PRIVATE, alice);
+        ReflectionTestUtils.setField(hiddenChannel, "id", 100L);
+        when(channelService.requireById(100L)).thenReturn(hiddenChannel);
+        when(messageService.recent(hiddenChannel, alice, 20))
+                .thenThrow(new AccessDeniedException("Not a member of this channel."));
+        when(messageService.postWithMentions(hiddenChannel, alice, "probe"))
+                .thenThrow(new AccessDeniedException("Join the channel before posting."));
+        when(channelService.requireById(999L))
+                .thenThrow(new ResourceNotFoundException("Channel not found: 999"));
+
+        var readHidden = callToolText("get_channel_messages", "{\"channel_id\":100}");
+        var readMissing = callToolText("get_channel_messages", "{\"channel_id\":999}");
+        assertThat(readHidden).isEqualTo(readMissing).isEqualTo("Not found or not accessible.");
+
+        var sendHidden = callToolText("send_channel_message", "{\"channel_id\":100,\"body\":\"probe\"}");
+        var sendMissing = callToolText("send_channel_message", "{\"channel_id\":999,\"body\":\"probe\"}");
+        assertThat(sendHidden).isEqualTo(sendMissing).isEqualTo("Not found or not accessible.");
+
+        var hiddenConv = new Conversation(ConversationType.DIRECT, null, "1:2", alice);
+        ReflectionTestUtils.setField(hiddenConv, "id", 200L);
+        when(conversationService.requireById(200L)).thenReturn(hiddenConv);
+        when(conversationService.recent(hiddenConv, alice, 20))
+                .thenThrow(new AccessDeniedException("Not a participant in this conversation."));
+        when(conversationService.post(hiddenConv, alice, "probe"))
+                .thenThrow(new AccessDeniedException("Not a participant in this conversation."));
+        when(conversationService.requireById(888L))
+                .thenThrow(new ResourceNotFoundException("Conversation not found: 888"));
+
+        var readHiddenConv = callToolText("get_conversation_messages", "{\"conversation_id\":200}");
+        var readMissingConv = callToolText("get_conversation_messages", "{\"conversation_id\":888}");
+        assertThat(readHiddenConv).isEqualTo(readMissingConv).isEqualTo("Not found or not accessible.");
+
+        var sendHiddenConv = callToolText("send_direct_message", "{\"conversation_id\":200,\"body\":\"probe\"}");
+        var sendMissingConv = callToolText("send_direct_message", "{\"conversation_id\":888,\"body\":\"probe\"}");
+        assertThat(sendHiddenConv).isEqualTo(sendMissingConv).isEqualTo("Not found or not accessible.");
+    }
+
+    private String callToolText(String toolName, String argsJson) throws Exception {
+        var responseBody = mvc.perform(post("/mcp")
+                        .principal(principal())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\""
+                                + toolName + "\",\"arguments\":" + argsJson + "}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.isError").value(true))
+                .andReturn().getResponse().getContentAsString();
+        return McpProtocol.WIRE_MAPPER.readTree(responseBody)
+                .path("result").path("content").get(0).path("text").asString();
     }
 }
