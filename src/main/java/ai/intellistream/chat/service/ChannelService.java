@@ -589,11 +589,12 @@ public class ChannelService {
         attachmentRepository.lockByChannel(channelId);
         var doomedAttachments = attachmentRepository.findLiveByChannelWithAuthor(channel);
         var fileKeys = doomedAttachments.stream().map(Attachment::getStorageKey).toList();
+        // Defensive: findLiveByChannelWithAuthor already filters deleted rows, but bulk deletes
+        // always go through creditsForLive so tombstones can never be credited twice.
         var credits = AttachmentService.creditsForLive(doomedAttachments);
         channelRepository.deleteChannelById(channelId);
         quotas.releaseAll(credits);
-        // Destroy is the one event that can invalidate a cached channel or a cached "may write"
-        // decision — everything else about a channel is immutable and membership is add-only.
+        // Evict all cached channel/member entries for this room after commit.
         afterCommit(() -> accessCache.evictChannel(channelId));
         afterCommit(() -> messageIndex.deleteAll(messageIds));
         afterCommit(() -> attachmentService.deleteFiles(fileKeys));

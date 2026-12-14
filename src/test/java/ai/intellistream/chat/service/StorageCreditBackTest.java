@@ -185,6 +185,22 @@ class StorageCreditBackTest {
     }
 
     @Test
+    void destroyFiltersOutTombstonedAttachmentsDefensively() {
+        var fixture = new ChannelFixture();
+        var live = attachment(message(1L, fixture.channel, alice), "a-key", 500L);
+        var tombstoned = attachment(message(2L, fixture.channel, bob), "b-key", 250L);
+        tombstoned.softDelete(bob);
+        when(fixture.attachmentRepository.findLiveByChannelWithAuthor(fixture.channel))
+                .thenReturn(List.of(live, tombstoned));
+
+        asWorkspaceAdmin(() -> fixture.service.destroy(fixture.channel, alice));
+
+        // Even if the repository query ever stops filtering deleted rows, creditsForLive keeps
+        // tombstoned attachments out of releaseAll so they are never credited twice.
+        verify(fixture.quotas).releaseAll(Map.of(1L, 500L));
+    }
+
+    @Test
     void destroyLocksChannelThenMessagesThenAttachmentsBeforeDeletingAndCrediting() {
         var fixture = new ChannelFixture();
 

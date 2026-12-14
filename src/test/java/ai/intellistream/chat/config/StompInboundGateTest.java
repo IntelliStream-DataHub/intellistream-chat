@@ -35,6 +35,7 @@ import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.ChannelInterceptor;
 import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.HashMap;
 
@@ -347,6 +348,57 @@ class StompInboundGateTest {
                 .isNotNull();
 
         assertThat(gate.preSend(MessageBuilder.createMessage(new byte[0], overflow.getMessageHeaders()), null))
+                .isNotNull();
+    }
+
+    @Test
+    void uidAndNameRateLimitBucketsDoNotCollide() {
+        var realGate = new StompAuthorizationConfig(channels, conversations, mock(CurrentUser.class),
+                new RateLimiter(), mock(SuspensionRegistry.class),
+                mock(SuspendedSessionEvictor.class)).inboundInterceptor();
+        var resolvedUser = new User("sub-42", "realuser", "real@example.test", "Real");
+        ReflectionTestUtils.setField(resolvedUser, "id", 42L);
+
+        // Exhaust the per-user cap for resolvedUser ("uid:42") across multiple sessions.
+        int perSession = 1000;
+        int sessionsNeeded = StompAuthorizationConfig.SUBSCRIBE_USER_LIMIT_PER_MIN / perSession;
+        for (int s = 0; s < sessionsNeeded; s++) {
+            var attrs = new HashMap<String, Object>();
+            attrs.put(StompAuthorizationConfig.SESSION_USER_KEY, resolvedUser);
+            for (int i = 0; i < perSession; i++) {
+                var header = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+                header.setSessionId("uid-sess-" + s);
+                header.setSessionAttributes(attrs);
+                header.setDestination("/topic/presence");
+                header.setSubscriptionId("sub-0");
+                assertThat(realGate.preSend(
+                        MessageBuilder.createMessage(new byte[0], header.getMessageHeaders()), null))
+                        .isNotNull();
+            }
+        }
+
+        // Precondition: confirm resolvedUser's "uid:42" bucket is actually exhausted on a fresh session.
+        var exhaustedAttrs = new HashMap<String, Object>();
+        exhaustedAttrs.put(StompAuthorizationConfig.SESSION_USER_KEY, resolvedUser);
+        var exhausted = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+        exhausted.setSessionId("uid-sess-exhausted");
+        exhausted.setSessionAttributes(exhaustedAttrs);
+        exhausted.setDestination("/topic/presence");
+        exhausted.setSubscriptionId("sub-0");
+        assertThat(realGate.preSend(
+                MessageBuilder.createMessage(new byte[0], exhausted.getMessageHeaders()), null))
+                .isNull();
+
+        // A principal-only session whose name is literally "uid:42" uses the "name:uid:42" bucket
+        // and must NOT be blocked by user 42's exhausted "uid:42" bucket.
+        var colliding = StompHeaderAccessor.create(StompCommand.SUBSCRIBE);
+        colliding.setSessionId("name-sess");
+        colliding.setSessionAttributes(new HashMap<>());
+        colliding.setUser(() -> "uid:42");
+        colliding.setDestination("/topic/presence");
+        colliding.setSubscriptionId("sub-0");
+        assertThat(realGate.preSend(
+                MessageBuilder.createMessage(new byte[0], colliding.getMessageHeaders()), null))
                 .isNotNull();
     }
 }

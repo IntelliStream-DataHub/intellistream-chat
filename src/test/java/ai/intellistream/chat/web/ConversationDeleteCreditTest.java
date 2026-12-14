@@ -164,6 +164,26 @@ class ConversationDeleteCreditTest {
     }
 
     @Test
+    void deleteMessageFailsFastBeforeLockingWhenDependenciesAreMissing() {
+        var missingAttachments = new ConversationService(
+                mock(ConversationRepository.class), memberRepo, messageRepo,
+                mock(MessageIndexService.class), providerOf(null), providerOf(null),
+                null, providerOf(attachments), quotas);
+        var missingQuotas = new ConversationService(
+                mock(ConversationRepository.class), memberRepo, messageRepo,
+                mock(MessageIndexService.class), providerOf(null), providerOf(null),
+                attachmentRepo, providerOf(attachments), null);
+
+        for (var miswired : List.of(missingAttachments, missingQuotas)) {
+            assertThatThrownBy(() -> miswired.deleteMessage(5L, alice))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("requires attachmentRepo and quotas");
+        }
+
+        verify(messageRepo, never()).findByIdForUpdate(any());
+    }
+
+    @Test
     void conversationRestControllerInitializesWithoutAmbiguousMappings() {
         org.assertj.core.api.Assertions.assertThat(
                 org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller).build())

@@ -240,21 +240,12 @@ class ConcurrentDeleteAccountingIT {
             var doomed = uploadChannel(doomedRoom, alice, "doomed-ch.bin", 512);
             assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
 
-            var adminAuth = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
-                    "root", "n/a",
-                    List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN")));
             raceDifferent(
                     () -> userFiles.delete(alice, UserFileService.Scope.CHANNEL, doomed.getId()),
-                    () -> {
-                        org.springframework.security.core.context.SecurityContextHolder.getContext()
-                                .setAuthentication(adminAuth);
-                        try {
-                            channels.destroy(doomedRoom, alice);
-                            return Boolean.TRUE;
-                        } finally {
-                            org.springframework.security.core.context.SecurityContextHolder.clearContext();
-                        }
-                    });
+                    () -> asWorkspaceAdmin(() -> {
+                        channels.destroy(doomedRoom, alice);
+                        return Boolean.TRUE;
+                    }));
 
             assertThat(quotas.usageFor(alice).bytesUsed())
                     .as("round %d: doomed-ch.bin credited once", round)
@@ -263,49 +254,42 @@ class ConcurrentDeleteAccountingIT {
     }
 
     /**
-     * Channel destroy racing a single message delete in the same channel exercises the
-     * {@code messages (by id) -> attachments (by id)} lock order guarded by
-     * {@code MessageRepository.lockIdsByChannel}: without it, {@code MessageService.delete}
-     * (messages -> attachments) and {@code ChannelService.destroy} (attachments -> cascade messages)
-     * deadlock in Postgres.
+     * Real-Postgres concurrency smoke test for {@code ChannelService.destroy} racing
+     * {@code MessageService.delete} on the same channel: both lock
+     * {@code messages (by id) -> attachments (by id)} so neither deadlocks and the attachment is
+     * credited once. The lock order itself is deterministically pinned by
+     * {@code StorageCreditBackTest.destroyLocksChannelThenMessagesThenAttachmentsBeforeDeletingAndCrediting}.
      */
     @Test
     void channelDestroyRacingMessageDeleteCreditsOnceWithoutDeadlock() throws Exception {
-        var alice = newUser("destroy-msg-a");
-        var keeperRoom = newChannel(alice);
-        uploadChannel(keeperRoom, alice, "keep-destroy-msg.bin", 1000);
+        // 3 fresh users × (1 keeper + 8 doomed = 9 channels/user, below the 10/hour create cap)
+        // = 24 concurrent destroy-vs-message-delete races.
+        for (int batch = 0; batch < 3; batch++) {
+            var alice = newUser("destroy-msg-b" + batch);
+            var keeperRoom = newChannel(alice);
+            uploadChannel(keeperRoom, alice, "keep-destroy-msg.bin", 1000);
 
-        var adminAuth = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
-                "root", "n/a",
-                List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN")));
+            for (int round = 0; round < 8; round++) {
+                var doomedRoom = newChannel(alice);
+                var doomed = uploadChannel(doomedRoom, alice, "doomed-msg-ch.bin", 512);
+                var messageId = doomed.getMessage().getId();
+                assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
 
-        // 8 rounds + 1 keeper = 9 channels created by alice (below the 10/hour channel-create cap).
-        for (int round = 0; round < 8; round++) {
-            var doomedRoom = newChannel(alice);
-            var doomed = uploadChannel(doomedRoom, alice, "doomed-msg-ch.bin", 512);
-            var messageId = doomed.getMessage().getId();
-            assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
-
-            raceDifferent(
-                    () -> messages.delete(messageId, alice),
-                    () -> {
-                        org.springframework.security.core.context.SecurityContextHolder.getContext()
-                                .setAuthentication(adminAuth);
-                        try {
+                raceDifferent(
+                        () -> messages.delete(messageId, alice),
+                        () -> asWorkspaceAdmin(() -> {
                             channels.destroy(doomedRoom, alice);
                             return Boolean.TRUE;
-                        } finally {
-                            org.springframework.security.core.context.SecurityContextHolder.clearContext();
-                        }
-                    });
+                        }));
 
-            assertThat(jdbc.queryForObject(
-                    "select count(*) from channels where id = ?", Long.class, doomedRoom.getId()))
-                    .as("round %d: channel destroy must have succeeded", round)
-                    .isZero();
-            assertThat(quotas.usageFor(alice).bytesUsed())
-                    .as("round %d: doomed-msg-ch.bin credited once with no deadlock", round)
-                    .isEqualTo(1000);
+                assertThat(jdbc.queryForObject(
+                        "select count(*) from channels where id = ?", Long.class, doomedRoom.getId()))
+                        .as("batch %d round %d: channel destroy must have succeeded", batch, round)
+                        .isZero();
+                assertThat(quotas.usageFor(alice).bytesUsed())
+                        .as("batch %d round %d: doomed-msg-ch.bin credited once with no deadlock", batch, round)
+                        .isEqualTo(1000);
+            }
         }
     }
 
@@ -314,10 +298,6 @@ class ConcurrentDeleteAccountingIT {
         var alice = newUser("destroy-up-a");
         var keeperRoom = newChannel(alice);
         uploadChannel(keeperRoom, alice, "keep-up.bin", 1000);
-
-        var adminAuth = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
-                "root", "n/a",
-                List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN")));
 
         // 8 rounds + 1 keeper = 9 channels created by alice (below the 10/hour channel-create cap).
         for (int round = 0; round < 8; round++) {
@@ -331,14 +311,10 @@ class ConcurrentDeleteAccountingIT {
                 });
                 var destroyFuture = pool.submit(() -> {
                     barrier.await();
-                    org.springframework.security.core.context.SecurityContextHolder.getContext()
-                            .setAuthentication(adminAuth);
-                    try {
+                    return asWorkspaceAdmin(() -> {
                         channels.destroy(doomedRoom, alice);
                         return Boolean.TRUE;
-                    } finally {
-                        org.springframework.security.core.context.SecurityContextHolder.clearContext();
-                    }
+                    });
                 });
                 // Upload either commits before destroy (then destroy credits it) or fails on FK/access
                 // after destroy commits (rolling back its quota charge). Destroy must always succeed.
@@ -355,6 +331,19 @@ class ConcurrentDeleteAccountingIT {
             assertThat(quotas.usageFor(alice).bytesUsed())
                     .as("round %d: upload racing destroy leaves zero permanent charge", round)
                     .isEqualTo(1000);
+        }
+    }
+
+    private static <T> T asWorkspaceAdmin(Callable<T> body) throws Exception {
+        var adminAuth = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                "root", "n/a",
+                List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN")));
+        org.springframework.security.core.context.SecurityContextHolder.getContext()
+                .setAuthentication(adminAuth);
+        try {
+            return body.call();
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
         }
     }
 
