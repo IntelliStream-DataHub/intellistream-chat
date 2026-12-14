@@ -49,6 +49,12 @@ public interface UserRepository extends CrudRepository<User, Long> {
     @Query("SELECT * FROM users WHERE id = :id FOR UPDATE")
     Optional<User> findByIdForUpdate(Long id);
 
+    @Query("INSERT INTO users (subject, username, email, email_verified, display_name, admin, created_at) "
+            + "VALUES (:subject, :username, :email, :emailVerified, :displayName, :admin, :createdAt) "
+            + "ON CONFLICT DO NOTHING")
+    void insertIgnore(String subject, String username, @Nullable String email, boolean emailVerified,
+                      @Nullable String displayName, boolean admin, Instant createdAt);
+
     @Query("UPDATE users SET subject = :subject, username = :username, email = :email, "
             + "email_verified = :emailVerified, display_name = :displayName, admin = :admin "
             + "WHERE id = :id")
@@ -57,4 +63,8 @@ public interface UserRepository extends CrudRepository<User, Long> {
 
     @Query("UPDATE users SET last_active_at = :at WHERE id = :id")
     void touchLastActive(Long id, Instant at);
+
+    @Query("UPDATE users SET suspended_at = :suspendedAt, suspension_note = :note, suspended_by = :suspendedBy "
+            + "WHERE id = :id")
+    void updateSuspension(Long id, @Nullable Instant suspendedAt, @Nullable String note, @Nullable Long suspendedBy);
 }

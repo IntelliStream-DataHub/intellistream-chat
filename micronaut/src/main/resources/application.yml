@@ -21,6 +21,10 @@ micronaut:
         enabled: true
         mapping: /**
         paths: classpath:static
+  session:
+    http:
+      cookie-same-site: Strict
+      cookie-http-only: true
   security:
     enabled: true
     authentication: session
@@ -57,9 +61,9 @@ micronaut:
 
 datasources:
   default:
-    url: ${ICHAT_DB_URL:`jdbc:postgresql://localhost:5432/intellistream_chat`}
-    username: ${ICHAT_DB_USERNAME:ichat_role}
-    password: ${ICHAT_DB_PASSWORD:ichat_role}
+    url: ${ICHAT_DB_URL}
+    username: ${ICHAT_DB_USERNAME}
+    password: ${ICHAT_DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
     dialect: POSTGRES
     maximum-pool-size: ${ICHAT_DB_POOL_SIZE:20}
@@ -83,7 +87,13 @@ ichat:
     unbundled: ${ICHAT_ASSETS_UNBUNDLED:false}
   security:
     keycloak:
-      issuer-uri: ${KEYCLOAK_ISSUER_URI:`http://localhost:8081/realms/ichat-realm`}
+      client-id: ${KEYCLOAK_CLIENT_ID:ichat-client}
+      issuer-uri: ${KEYCLOAK_ISSUER_URI}
+    jwt:
+      accepted-clients: ${ICHAT_JWT_ACCEPTED_CLIENTS:${ichat.security.keycloak.client-id}}
+  api-keys:
+    enabled: ${ICHAT_API_KEYS_ENABLED:true}
+    max-active-per-user: ${ICHAT_API_KEYS_MAX_ACTIVE_PER_USER:10}
   attachments:
     dir: ${ICHAT_ATTACHMENTS_DIR:./data/attachments}
     user-quota-bytes: ${ICHAT_USER_QUOTA_BYTES:2147483648}

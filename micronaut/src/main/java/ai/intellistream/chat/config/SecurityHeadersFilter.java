@@ -49,7 +49,7 @@ public final class SecurityHeadersFilter {
     private final String csp;
 
     public SecurityHeadersFilter(
-            @Value("${ichat.security.keycloak.issuer-uri:`http://localhost:8081/realms/ichat-realm`}")
+            @Value("${ichat.security.keycloak.issuer-uri}")
             String keycloakIssuerUri) {
         String keycloakOrigin = originOf(keycloakIssuerUri);
         String formAction = keycloakOrigin.isEmpty() ? "form-action 'self'" : "form-action 'self' " + keycloakOrigin;
@@ -101,7 +101,7 @@ public final class SecurityHeadersFilter {
      * True when the transport itself is TLS or a trusted local/private reverse proxy terminated TLS
      * and forwarded {@code X-Forwarded-Proto: https}. Public peers cannot spoof {@code X-Forwarded-Proto}.
      */
-    static boolean isEffectivelyHttps(HttpRequest<?> request) {
+    public static boolean isEffectivelyHttps(HttpRequest<?> request) {
         if (request.isSecure()) {
             return true;
         }
@@ -112,7 +112,7 @@ public final class SecurityHeadersFilter {
         return isTrustedProxyAddress(request.getRemoteAddress());
     }
 
-    static boolean isTrustedProxyAddress(InetSocketAddress remote) {
+    public static boolean isTrustedProxyAddress(InetSocketAddress remote) {
         if (remote == null || remote.getAddress() == null) {
             return false;
         }
@@ -123,7 +123,7 @@ public final class SecurityHeadersFilter {
      * Matches Tomcat {@code RemoteIpValve}'s default internal-proxy ranges: loopback, RFC 1918
      * private, link-local, CGNAT ({@code 100.64.0.0/10}), and IPv6 ULA ({@code fc00::/7}).
      */
-    static boolean isTrustedProxy(InetAddress addr) {
+    public static boolean isTrustedProxy(InetAddress addr) {
         if (addr.isLoopbackAddress() || addr.isSiteLocalAddress() || addr.isLinkLocalAddress()) {
             return true;
         }

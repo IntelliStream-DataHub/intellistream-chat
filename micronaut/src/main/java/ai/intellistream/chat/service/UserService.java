@@ -1,0 +1,201 @@
+/*
+ * Copyright 2026 IntelliStream AS
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.intellistream.chat.service;
+
+import ai.intellistream.chat.domain.User;
+import ai.intellistream.chat.repository.UserRepository;
+import io.micronaut.context.annotation.Value;
+import io.micronaut.transaction.annotation.ReadOnly;
+import io.micronaut.transaction.annotation.Transactional;
+import jakarta.inject.Singleton;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.regex.Pattern;
+
+/**
+ * Identity provisioning and two-step fast-path resolution ({@link #findUnchanged} read-only lookup
+ * before falling through to {@link #upsert}), with Spring-parity handle sanitization,
+ * case-insensitive collision suffixing, concurrent-login {@code INSERT ... ON CONFLICT DO NOTHING},
+ * and verified-email realm-migration relinking.
+ */
+@Singleton
+public class UserService {
+
+    private static final Logger log = LoggerFactory.getLogger(UserService.class);
+    private static final Pattern SAFE_USERNAME = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
+
+    public record ClaimView(
+            String subject,
+            String username,
+            @Nullable String email,
+            boolean emailVerified,
+            @Nullable String displayName,
+            boolean admin
+    ) {}
+
+    private final UserRepository users;
+    private final boolean linkByVerifiedEmail;
+
+    public UserService(UserRepository users,
+                       @Value("${ichat.identity.link-by-verified-email:true}") boolean linkByVerifiedEmail) {
+        this.users = users;
+        this.linkByVerifiedEmail = linkByVerifiedEmail;
+    }
+
+    /**
+     * Force a candidate handle into the safe shape: strip {@code @domain} for email-shaped logins,
+     * validate the raw local part (no {@code trim()}, so spaces/control characters trigger fallback),
+     * or fall back to a deterministic {@code user-<subject-prefix>}.
+     */
+    public static String sanitizeUsername(@Nullable String candidate, @Nullable String subject) {
+        String raw = candidate == null ? "" : candidate;
+        String localPart = raw.contains("@") ? raw.substring(0, raw.indexOf('@')) : raw;
+        if (SAFE_USERNAME.matcher(localPart).matches()) {
+            return localPart;
+        }
+        String subjPrefix = subject == null ? "anon" : subject.replaceAll("[^A-Za-z0-9]", "");
+        if (subjPrefix.length() > 12) {
+            subjPrefix = subjPrefix.substring(0, 12);
+        }
+        if (subjPrefix.isEmpty()) {
+            subjPrefix = "anon";
+        }
+        return "user-" + subjPrefix;
+    }
+
+    /**
+     * Read-only fast path: returns the existing row only when every claim-driven field already
+     * matches the token (including {@code admin} and {@code emailVerified}).
+     */
+    @ReadOnly
+    public Optional<User> findUnchanged(ClaimView claims) {
+        return users.findBySubject(claims.subject())
+                .filter(u -> Objects.equals(u.username(), claims.username())
+                        && Objects.equals(u.email(), claims.email())
+                        && u.emailVerified() == claims.emailVerified()
+                        && Objects.equals(u.displayName(), claims.displayName())
+                        && u.admin() == claims.admin());
+    }
+
+    @Transactional
+    public User upsert(ClaimView claims) {
+        String desiredUsername = sanitizeUsername(claims.username(), claims.subject());
+        var existing = users.findBySubject(claims.subject())
+                .or(() -> linkableByVerifiedEmail(claims.subject(), claims.email(), claims.emailVerified()));
+        if (existing.isPresent()) {
+            var row = existing.get();
+            String resolvedUsername = uniqueUsername(desiredUsername, claims.subject(), row);
+            if (!Objects.equals(row.subject(), claims.subject())
+                    || !Objects.equals(row.username(), resolvedUsername)
+                    || !Objects.equals(row.email(), claims.email())
+                    || row.emailVerified() != claims.emailVerified()
+                    || !Objects.equals(row.displayName(), claims.displayName())
+                    || row.admin() != claims.admin()) {
+                // TODO(Phase 5): invoke SearchIndex reindexAuthorMessagesAfterCommit on username rename (N23)
+                users.updateIdentity(row.id(), claims.subject(), resolvedUsername, claims.email(),
+                        claims.emailVerified(), claims.displayName(), claims.admin());
+                return users.findById(row.id()).orElseThrow();
+            }
+            return row;
+        }
+        // Untargeted ON CONFLICT DO NOTHING covers BOTH uk_users_subject (same-subject concurrent
+        // first logins) AND uk_users_username_lower (distinct subjects racing for the same free
+        // handle). If findBySubject is empty after insertIgnore, another subject won the handle;
+        // recompute a collision-suffixed handle and retry within a bounded loop.
+        User winner = null;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            String resolvedUsername = uniqueUsername(desiredUsername, claims.subject(), null);
+            users.insertIgnore(claims.subject(), resolvedUsername, claims.email(),
+                    claims.emailVerified(), claims.displayName(), claims.admin(), Instant.now());
+            var found = users.findBySubject(claims.subject());
+            if (found.isPresent()) {
+                winner = found.get();
+                break;
+            }
+        }
+        if (winner == null) {
+            throw new IllegalStateException("Unable to provision unique username for subject " + claims.subject());
+        }
+        String settledUsername = uniqueUsername(desiredUsername, claims.subject(), winner);
+        if (!Objects.equals(winner.username(), settledUsername)
+                || !Objects.equals(winner.email(), claims.email())
+                || winner.emailVerified() != claims.emailVerified()
+                || !Objects.equals(winner.displayName(), claims.displayName())
+                || winner.admin() != claims.admin()) {
+            users.updateIdentity(winner.id(), claims.subject(), settledUsername, claims.email(),
+                    claims.emailVerified(), claims.displayName(), claims.admin());
+            return users.findById(winner.id()).orElseThrow();
+        }
+        return winner;
+    }
+
+    private Optional<User> linkableByVerifiedEmail(String subject, @Nullable String email, boolean emailVerified) {
+        if (!linkByVerifiedEmail || !emailVerified || email == null || email.isBlank()) {
+            return Optional.empty();
+        }
+        var candidates = users.findByEmailIgnoreCase(email.trim());
+        if (candidates.size() != 1) {
+            if (candidates.size() > 1) {
+                log.warn("Not linking new subject to any account: {} accounts share the verified email of "
+                                + "the arriving token (ids {}); resolve duplicates manually",
+                        candidates.size(), candidates.stream().map(User::id).toList());
+            }
+            return Optional.empty();
+        }
+        var target = candidates.getFirst();
+        log.info("Linking account #{} ({}) to new subject {} by verified email; previous subject {}",
+                target.id(), target.username(), subject, target.subject());
+        return Optional.of(target);
+    }
+
+    private String uniqueUsername(String desired, String subject, @Nullable User held) {
+        if (held != null && held.username() != null && held.username().equalsIgnoreCase(desired)) {
+            return desired;
+        }
+        var holder = users.findByUsernameIgnoreCase(desired);
+        if (holder.isEmpty()
+                || Objects.equals(holder.get().subject(), subject)
+                || (held != null && Objects.equals(holder.get().id(), held.id()))) {
+            return desired;
+        }
+        String suffix = subject == null ? "x" : subject.replaceAll("[^A-Za-z0-9]", "");
+        if (suffix.length() > 6) {
+            suffix = suffix.substring(0, 6);
+        }
+        if (suffix.isEmpty()) {
+            suffix = "x";
+        }
+        String candidate = desired + "-" + suffix;
+        int n = 2;
+        while (takenByOther(candidate, subject, held)) {
+            candidate = desired + "-" + suffix + n++;
+        }
+        return candidate;
+    }
+
+    private boolean takenByOther(String username, String subject, @Nullable User held) {
+        return users.findByUsernameIgnoreCase(username)
+                .filter(u -> !Objects.equals(u.subject(), subject)
+                        && (held == null || !Objects.equals(u.id(), held.id())))
+                .isPresent();
+    }
+}

@@ -122,6 +122,7 @@ class MicronautStartupIT implements TestPropertyProvider {
                 .containsExactly(StaticAssetCacheFilter.VERSIONED);
         assertThat(versionedResp.header(HttpHeaders.PRAGMA)).isNull();
         assertThat(versionedResp.header(HttpHeaders.EXPIRES)).isNotEqualTo("0");
+        assertThat(versionedResp.getHeaders().getAll(HttpHeaders.SET_COOKIE)).isEmpty();
 
         var unversionedPath = versionedCss.substring(0, versionedCss.indexOf('?'));
         var unversionedResp = client.toBlocking().exchange(HttpRequest.GET(unversionedPath), String.class);
