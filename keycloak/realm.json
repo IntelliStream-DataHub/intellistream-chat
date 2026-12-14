@@ -71,6 +71,7 @@
       "username": "alice",
       "enabled": true,
       "email": "alice@example.com",
+      "emailVerified": true,
       "firstName": "Alice",
       "lastName": "Anderson",
       "credentials": [
@@ -90,6 +91,7 @@
       "username": "bob",
       "enabled": true,
       "email": "bob@example.com",
+      "emailVerified": true,
       "firstName": "Bob",
       "lastName": "Brown",
       "credentials": [
