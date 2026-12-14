@@ -22,8 +22,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Guards the two destination patterns that gate STOMP SUBSCRIBE authorization. A regression
- * here is silent and catastrophic — anything that fails to match is allowed through
- * unchecked by the interceptor (see {@link StompAuthorizationConfig#preSend}). The class is
+ * here is what decides which room a SUBSCRIBE is checked against; a destination matching neither
+ * is refused by the interceptor (see {@link StompInboundGateTest}). The class is
  * written to pin both the shape of legitimate destinations (bigint ids, optional `/typing`
  * subtopic) and the fact that the pre-bigint UUID shape is no longer accepted as ids.
  */
@@ -52,8 +52,7 @@ class StompTopicPatternTest {
     @Test
     void rejectsNonNumericIds() {
         // Pre-bigint UUID format must not slip back in — the interceptor only authorises
-        // destinations that match these patterns. Anything else falls into the "unknown
-        // destination" pass-through, so accidental UUID-shape matches would bypass auth.
+        // destinations that match these patterns, and refuses a room topic that does not.
         var uuid = "550e8400-e29b-41d4-a716-446655440000";
         assertThat(StompAuthorizationConfig.CHANNEL_TOPIC.matcher("/topic/channels/" + uuid).matches()).isFalse();
         assertThat(StompAuthorizationConfig.CONVERSATION_TOPIC.matcher("/topic/conversations/" + uuid).matches()).isFalse();

@@ -27,6 +27,7 @@ import ai.intellistream.chat.service.ConversationService;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
+import org.springframework.messaging.simp.SimpMessageType;
 import org.springframework.messaging.simp.stomp.StompCommand;
 import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.ChannelInterceptor;
@@ -38,12 +39,21 @@ import org.springframework.messaging.simp.config.ChannelRegistration;
 
 import java.security.Principal;
 import java.time.Instant;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
  * Authorize STOMP {@code SUBSCRIBE} frames so a connected user can only subscribe to channels
  * they're allowed to read. Without this, anyone with a valid handshake could
  * {@code SUBSCRIBE /topic/channels/{any-id}} and silently observe private channels.
+ *
+ * <p><b>The gate is an allow-list, in both directions.</b> A SUBSCRIBE is accepted only for a
+ * destination named here — a room topic the user is a member of, or one of
+ * {@link #OPEN_DESTINATIONS} — and refused otherwise, because the simple broker matches
+ * subscriptions as Ant patterns and so treats {@code /topic/channels/*} or {@code /queue/**} as a
+ * request for everything underneath. A SEND is accepted only under {@code /app/}, because a frame
+ * addressed to the broker's own prefixes is fanned out to subscribers as it stands, without ever
+ * reaching the handler that checks membership, renders the Markdown and stores the message.
  *
  * <p>The resolved {@link User} is cached on the STOMP session attributes on the {@code CONNECT}
  * frame; subsequent {@code SUBSCRIBE} frames read from the cache instead of going back through
@@ -75,6 +85,22 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
             Pattern.compile("^/topic/channels/(\\d+)(?:/[a-zA-Z0-9_-]+)?$");
     static final Pattern CONVERSATION_TOPIC =
             Pattern.compile("^/topic/conversations/(\\d+)(?:/[a-zA-Z0-9_-]+)?$");
+    /** Where a client may SEND: the {@code @MessageMapping} handlers, and nothing else. */
+    static final String APP_PREFIX = "/app/";
+    /**
+     * Destinations any signed-in user may subscribe to as they are: workspace-wide presence (see
+     * the class note on SEC-15) and the caller's own user queues. {@code /user/queue/x} is resolved
+     * by Spring to a queue private to the subscribing session, so the exact string is safe where a
+     * direct {@code /queue/...} subscription is not. A new {@code convertAndSendToUser} or broadcast
+     * destination has to be added here, or its subscribers are refused.
+     */
+    static final Set<String> OPEN_DESTINATIONS = Set.of(
+            "/topic/presence",
+            "/topic/users",
+            "/user/queue/notices",
+            "/user/queue/channel-alerts",
+            "/user/queue/conversation-alerts",
+            "/user/queue/calls");
     /**
      * Session-attribute key holding the domain {@code User} resolved once at CONNECT. Public
      * because the message handlers read it instead of re-resolving the principal per frame —
@@ -141,14 +167,19 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
 
     @Override
     public void configureClientInboundChannel(ChannelRegistration registration) {
-        registration.interceptors(new ChannelInterceptor() {
+        registration.interceptors(inboundInterceptor());
+    }
+
+    /** The inbound gate. Package-visible so a test can hand it frames without a broker. */
+    ChannelInterceptor inboundInterceptor() {
+        return new ChannelInterceptor() {
             @Override
             public Message<?> preSend(Message<?> message, MessageChannel channel) {
                 var accessor = MessageHeaderAccessor.getAccessor(message, StompHeaderAccessor.class);
                 if (accessor == null) return message;
                 var command = accessor.getCommand();
 
-                if (StompCommand.CONNECT.equals(command)) {
+                if (StompCommand.CONNECT.equals(command) || StompCommand.STOMP.equals(command)) {
                     // Resolve once at session start and cache on the session attributes; reuse the
                     // User already resolved during the WebSocket handshake when present so a
                     // reconnect does not pay two CurrentUser.resolve() lookups.
@@ -179,24 +210,35 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                     return message;
                 }
 
-                if (StompCommand.SEND.equals(command) || StompCommand.SUBSCRIBE.equals(command)) {
+                // Anything that would be routed as a message, whatever the frame calls itself. SEND
+                // is the client's verb for it, but the broker decides by message type, and a frame a
+                // client labels MESSAGE carries the same type — so the test is the type, not the verb.
+                boolean isSend = SimpMessageType.MESSAGE.equals(accessor.getMessageType());
+                boolean isSubscribe = StompCommand.SUBSCRIBE.equals(command);
+
+                if (isSend || isSubscribe) {
                     refuseIfSuspended(accessor);
                 }
 
-                if (!StompCommand.SUBSCRIBE.equals(command)) {
+                if (isSend) {
+                    // A client speaks to the application, never to the broker. Without this a SEND
+                    // to /topic/channels/{id} is relayed verbatim to every subscriber — a message
+                    // nobody authorised, rendered or stored, under any author the sender cares to
+                    // name — and a SEND to /user/{name}/queue/... lands in that person's own queue.
+                    var dest = accessor.getDestination();
+                    if (dest == null || !dest.startsWith(APP_PREFIX)) {
+                        throw new AccessDeniedException("Messages are sent to " + APP_PREFIX + "** only");
+                    }
+                    return message;
+                }
+
+                if (!isSubscribe) {
                     return message;
                 }
                 var dest = accessor.getDestination();
-                if (dest == null) return message;
-
-                // Fast prefix check avoids compiling/running regex matchers on /topic/presence,
-                // /topic/users, /user/queue/*, etc.
-                boolean isChannel = dest.startsWith("/topic/channels/");
-                boolean isConversation = !isChannel && dest.startsWith("/topic/conversations/");
-                if (!isChannel && !isConversation) return message;
-
-                var matcher = isChannel ? CHANNEL_TOPIC.matcher(dest) : CONVERSATION_TOPIC.matcher(dest);
-                if (!matcher.matches()) return message;
+                if (dest == null) {
+                    throw new AccessDeniedException("SUBSCRIBE needs a destination");
+                }
 
                 var sessionAttrs = accessor.getSessionAttributes();
                 if (rateLimiter.isEnabled()) {
@@ -216,11 +258,29 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                     }
                 }
 
+                // Deny by default. The broker matches subscriptions as Ant patterns, so a
+                // destination this method does not recognise is not harmless: /topic/channels/* or
+                // /topic/** is every room there is, and /queue/** is every user's private queue.
+                // Only the exact destinations the application publishes to may be subscribed to.
+                if (OPEN_DESTINATIONS.contains(dest)) {
+                    return message;
+                }
+
+                boolean isChannel = dest.startsWith("/topic/channels/");
+                boolean isConversation = !isChannel && dest.startsWith("/topic/conversations/");
+                var matcher = isChannel ? CHANNEL_TOPIC.matcher(dest)
+                        : isConversation ? CONVERSATION_TOPIC.matcher(dest) : null;
+                if (matcher == null || !matcher.matches()) {
+                    throw new AccessDeniedException("Not a destination that can be subscribed to");
+                }
+
                 var user = resolveCached(accessor);
 
                 Long targetId;
                 try { targetId = Long.parseLong(matcher.group(1)); }
-                catch (IllegalArgumentException ex) { return message; }
+                catch (IllegalArgumentException ex) {
+                    throw new AccessDeniedException("Not a destination that can be subscribed to");
+                }
 
                 if (isChannel) {
                     var ch = channelService.requireByIdForMessaging(targetId);
@@ -231,7 +291,7 @@ public class StompAuthorizationConfig implements WebSocketMessageBrokerConfigure
                 }
                 return message;
             }
-        });
+        };
     }
 
     private User resolveCached(StompHeaderAccessor accessor) {
