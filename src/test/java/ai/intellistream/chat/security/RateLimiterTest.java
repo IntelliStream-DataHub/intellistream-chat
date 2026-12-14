@@ -66,4 +66,52 @@ class RateLimiterTest {
             assertThat(limiter.tryAcquire("alice", "send", 1, Duration.ofMinutes(1))).isTrue();
         }
     }
+
+    @Test
+    void alternatingWindowsOnSameKeyAndActionStayIndependentAndReachBothLimits() {
+        var limiter = new RateLimiter();
+        var perMinute = Duration.ofMinutes(1);
+        var perHour = Duration.ofHours(1);
+
+        // Mirrors ChannelRestController.create (20/min) + ChannelService.requireMayCreateChannel (10/hr)
+        // sharing ("alice", "channel-create"). Alternating windows must not reset each other.
+        for (int i = 0; i < 10; i++) {
+            assertThat(limiter.tryAcquire("alice", "channel-create", 20, perMinute)).isTrue();
+            assertThat(limiter.tryAcquire("alice", "channel-create", 10, perHour)).isTrue();
+        }
+
+        // Hourly budget is now spent; per-minute budget still has 10 tokens left.
+        assertThat(limiter.isOverLimit("alice", "channel-create", 10, perHour)).isTrue();
+        assertThat(limiter.isOverLimit("alice", "channel-create", 20, perMinute)).isFalse();
+        assertThat(limiter.tryAcquire("alice", "channel-create", 10, perHour)).isFalse();
+
+        for (int i = 0; i < 10; i++) {
+            assertThat(limiter.tryAcquire("alice", "channel-create", 20, perMinute)).isTrue();
+            assertThat(limiter.tryAcquire("alice", "channel-create", 10, perHour)).isFalse();
+        }
+
+        // Now the per-minute budget is also exhausted.
+        assertThat(limiter.isOverLimit("alice", "channel-create", 20, perMinute)).isTrue();
+        assertThat(limiter.tryAcquire("alice", "channel-create", 20, perMinute)).isFalse();
+    }
+
+    @Test
+    void pruneExpiresShortWindowWithoutClearingLongWindowForSameKeyAndAction() throws Exception {
+        var limiter = new RateLimiter();
+        var shortWin = Duration.ofMillis(40);
+        var longWin = Duration.ofHours(1);
+
+        assertThat(limiter.tryAcquire("alice", "channel-create", 1, shortWin)).isTrue();
+        assertThat(limiter.tryAcquire("alice", "channel-create", 1, longWin)).isTrue();
+        assertThat(limiter.isOverLimit("alice", "channel-create", 1, shortWin)).isTrue();
+        assertThat(limiter.isOverLimit("alice", "channel-create", 1, longWin)).isTrue();
+
+        Thread.sleep(100);
+        limiter.prune();
+
+        var map = (Map<?, ?>) ReflectionTestUtils.getField(limiter, "windows");
+        assertThat(map).hasSize(1);
+        assertThat(limiter.isOverLimit("alice", "channel-create", 1, shortWin)).isFalse();
+        assertThat(limiter.isOverLimit("alice", "channel-create", 1, longWin)).isTrue();
+    }
 }

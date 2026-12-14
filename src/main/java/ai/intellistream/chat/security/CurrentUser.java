@@ -240,27 +240,30 @@ public class CurrentUser {
     /**
      * Effective per-user upload cap in bytes. Resolution order:
      * <ol>
-     *   <li>{@code ROLE_ADMIN} → unlimited ({@link AttachmentBytes#UNLIMITED}).</li>
+     *   <li>Personal API key ({@link ApiKeyAuthenticationToken}) →
+     *       {@link AttachmentBytes#DEFAULT_MAX_BYTES} (50 MiB; metered against the account's total
+     *       storage quota).</li>
+     *   <li>{@code ROLE_ADMIN} → unlimited ({@link AttachmentBytes#UNLIMITED}, exempt from both
+     *       the per-file cap and the per-account total storage quota).</li>
      *   <li>JWT/OIDC claim {@code chat_max_upload_bytes} present → that value
-     *       (a positive byte count, or any negative value meaning unlimited).
+     *       (a positive byte count, metered against the total quota; or any negative value meaning
+     *       unlimited and exempt from the total quota too).
      *       Set per-user in Keycloak: <em>Users → pick user → Attributes →
      *       chat_max_upload_bytes</em>.</li>
-     *   <li>Default → {@link AttachmentBytes#UNLIMITED}. There is no size a file has to be under
-     *       to be worth sending to a colleague, and the number that used to be here (50 MiB) was
-     *       small enough to refuse a screen recording or a database dump — the two things people
-     *       most often need to hand over. Uploads stream straight to disk and are never buffered
-     *       in memory, so a large one costs disk and time rather than heap; what protects the
-     *       volume is the free-space floor ({@code ichat.attachments.min-free-bytes}) and, if an
-     *       operator wants one, a per-account quota.</li>
+     *   <li>Default → {@link AttachmentBytes#NO_PER_FILE_CAP}. There is no per-file cap for an
+     *       ordinary account — uploads stream straight to disk and are never buffered in memory,
+     *       so a large one costs disk and time rather than heap — while returning a non-negative
+     *       value rather than {@link AttachmentBytes#UNLIMITED} ensures
+     *       {@code StorageQuotaService.allowanceFor} still holds the account to its per-account
+     *       total quota ({@code ichat.attachments.user-quota-bytes}) alongside the volume
+     *       free-space floor ({@code ichat.attachments.min-free-bytes}).</li>
      * </ol>
-     * An unknown principal type also gets unlimited, matching the signed-in default: this is a cap
-     * an operator opts into per user, not a guard the application depends on. If you want one, set
-     * {@code chat_max_upload_bytes} in Keycloak — for everyone, or for the accounts you don't trust
-     * with the disk.
+     * An unknown principal type also gets {@link AttachmentBytes#NO_PER_FILE_CAP}, matching the
+     * ordinary signed-in default without bypassing the total storage quota.
      */
     public long uploadCapBytes(Principal principal) {
         if (!(principal instanceof Authentication auth) || auth.getPrincipal() == null) {
-            return AttachmentBytes.UNLIMITED;
+            return AttachmentBytes.NO_PER_FILE_CAP;
         }
         // Personal API keys carry neither ROLE_ADMIN nor a Keycloak chat_max_upload_bytes claim.
         // Returning a finite cap (50 MiB) keeps programmatic uploads bounded per file AND ensures
@@ -272,7 +275,7 @@ public class CurrentUser {
             return AttachmentBytes.UNLIMITED;
         }
         var claim = readClaim(auth);
-        return claim == null ? AttachmentBytes.UNLIMITED : claim;
+        return claim == null ? AttachmentBytes.NO_PER_FILE_CAP : claim;
     }
 
     private static boolean hasAdminAuthority(Collection<? extends GrantedAuthority> authorities) {

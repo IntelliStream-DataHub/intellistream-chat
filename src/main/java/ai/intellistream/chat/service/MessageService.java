@@ -540,7 +540,9 @@ public class MessageService {
      */
     @Transactional
     public DeletedMessage delete(Long messageId, User actor) {
-        var message = messageRepository.findByIdWithChannelAndAuthor(messageId)
+        // Lock the message row so concurrent deletes serialize; the second caller blocks until
+        // commit, sees the row gone, and exits before computing or issuing a second quota credit.
+        var message = messageRepository.findByIdForUpdate(messageId)
                 .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("Message not found: " + messageId));
 
         var channel = message.getChannel();

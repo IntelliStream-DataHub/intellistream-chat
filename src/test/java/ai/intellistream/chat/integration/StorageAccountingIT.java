@@ -25,8 +25,10 @@ import ai.intellistream.chat.moderation.RetentionPurgeScheduler;
 import ai.intellistream.chat.moderation.StorageQuotaService;
 import ai.intellistream.chat.repository.MessageRepository;
 import ai.intellistream.chat.repository.UserRepository;
+import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.StorageQuotaExceededException;
 import ai.intellistream.chat.service.AttachmentService;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.MessageService;
@@ -323,6 +325,53 @@ class StorageAccountingIT {
                 .isInstanceOf(ResourceNotFoundException.class);
     }
 
+    @Test
+    void ordinaryAccountOverQuotaIsRefusedWhileAdminAndExplicitUnlimitedClaimAreNot() throws IOException {
+        var admin = newUser("root");
+        var ordinary = newUser("ordinary");
+        var vip = newUser("vip");
+        var room = newChannel(admin);
+        channels.join(room, ordinary);
+        channels.join(room, vip);
+        // Commit users before setQuota: AuditService writes the audit row in REQUIRES_NEW and
+        // needs the actor/target rows visible in Postgres.
+        Tx.commit();
+
+        // Hold all three to the same small total quota in user_storage so the only thing deciding
+        // enforcement vs exemption is CurrentUser.uploadCapBytes.
+        quotas.setQuota(admin, admin, 256L);
+        quotas.setQuota(admin, ordinary, 256L);
+        quotas.setQuota(admin, vip, 256L);
+        Tx.commit();
+
+        var currentUser = new CurrentUser(null, users);
+        long adminCap = currentUser.uploadCapBytes(jwtAuth("root", java.util.Map.of(), "ROLE_USER", "ROLE_ADMIN"));
+        long ordinaryCap = currentUser.uploadCapBytes(jwtAuth("ordinary", java.util.Map.of(), "ROLE_USER"));
+        long vipCap = currentUser.uploadCapBytes(
+                jwtAuth("vip", java.util.Map.of("chat_max_upload_bytes", -1L), "ROLE_USER"));
+
+        // Admin is exempt from the 256-byte limit, while usage is still recorded.
+        uploadWithCap(room, admin, "a1.bin", 200, adminCap);
+        uploadWithCap(room, admin, "a2.bin", 100, adminCap);
+        // Explicit negative chat_max_upload_bytes claim keeps its documented exemption.
+        uploadWithCap(room, vip, "v1.bin", 200, vipCap);
+        uploadWithCap(room, vip, "v2.bin", 100, vipCap);
+        // Ordinary account can upload within its 256-byte quota.
+        uploadWithCap(room, ordinary, "o1.bin", 200, ordinaryCap);
+        Tx.commit();
+
+        assertThat(usedBy(admin)).isEqualTo(300);
+        assertThat(usedBy(vip)).isEqualTo(300);
+        assertThat(usedBy(ordinary)).isEqualTo(200);
+
+        // Last statement: allowanceFor is @Transactional and joins the test tx, so throwing marks
+        // it rollback-only. Pass declaredSize=-1 too so streaming enforces the allowance when
+        // Content-Length is absent.
+        assertThatThrownBy(() -> attachments.upload(room, ordinary, "o2.bin", "application/octet-stream",
+                -1L, ordinaryCap, "", new ByteArrayInputStream(new byte[100])))
+                .isInstanceOf(StorageQuotaExceededException.class);
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private long usedBy(User user) {
@@ -332,8 +381,28 @@ class StorageAccountingIT {
     private ai.intellistream.chat.domain.Attachment upload(Channel room, User uploader,
                                                            String filename, int bytes)
             throws IOException {
+        return uploadWithCap(room, uploader, filename, bytes, AttachmentBytes.DEFAULT_MAX_BYTES);
+    }
+
+    private ai.intellistream.chat.domain.Attachment uploadWithCap(Channel room, User uploader,
+                                                                  String filename, int bytes,
+                                                                  long maxBytes)
+            throws IOException {
         return attachments.upload(room, uploader, filename, "application/octet-stream",
-                bytes, AttachmentBytes.DEFAULT_MAX_BYTES, "", new ByteArrayInputStream(new byte[bytes]));
+                bytes, maxBytes, "", new ByteArrayInputStream(new byte[bytes]));
+    }
+
+    private static org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken jwtAuth(
+            String sub, java.util.Map<String, Object> extraClaims, String... roles) {
+        var claims = new java.util.HashMap<String, Object>();
+        claims.put("sub", sub);
+        claims.put("preferred_username", sub);
+        claims.putAll(extraClaims);
+        var now = Instant.now();
+        var jwt = new org.springframework.security.oauth2.jwt.Jwt(
+                "token-val", now, now.plusSeconds(300), java.util.Map.of("alg", "RS256"), claims);
+        return new org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken(
+                jwt, org.springframework.security.core.authority.AuthorityUtils.createAuthorityList(roles));
     }
 
     /**

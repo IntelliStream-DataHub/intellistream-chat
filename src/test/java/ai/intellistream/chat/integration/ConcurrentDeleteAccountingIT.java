@@ -1,0 +1,212 @@
+/*
+ * Copyright 2026 IntelliStream AS
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.intellistream.chat.integration;
+
+import ai.intellistream.chat.attachments.AttachmentBytes;
+import ai.intellistream.chat.domain.Channel;
+import ai.intellistream.chat.domain.ChannelType;
+import ai.intellistream.chat.domain.User;
+import ai.intellistream.chat.moderation.StorageQuotaService;
+import ai.intellistream.chat.repository.UserRepository;
+import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.service.AttachmentService;
+import ai.intellistream.chat.service.ChannelService;
+import ai.intellistream.chat.service.ConversationAttachmentService;
+import ai.intellistream.chat.service.ConversationService;
+import ai.intellistream.chat.service.MessageService;
+import ai.intellistream.chat.service.UserFileService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.fail;
+
+/**
+ * Concurrency guard for attachment and message deletes: several threads racing to delete the same
+ * row must serialize on {@code SELECT ... FOR UPDATE} so only the winner credits
+ * {@code user_storage}.
+ *
+ * <p>Deliberately not {@code @Transactional} at class level (mirroring {@link InsertRaceIT}), so
+ * setup writes commit and each racing thread invokes the {@code @Transactional} service method in
+ * its own real Postgres transaction. Every scenario keeps a second 1,000-byte file on the account
+ * so a double credit visibly eats into it instead of being masked by {@code user_storage}'s floor
+ * at zero.
+ */
+@Testcontainers
+@SpringBootTest(
+        classes = IntegrationTestApplication.class,
+        webEnvironment = SpringBootTest.WebEnvironment.NONE
+)
+class ConcurrentDeleteAccountingIT {
+
+    @Container
+    @SuppressWarnings("resource")
+    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:18-alpine")
+            .withDatabaseName("chat")
+            .withUsername("chat")
+            .withPassword("chat");
+
+    @DynamicPropertySource
+    static void datasource(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        registry.add("spring.datasource.username", POSTGRES::getUsername);
+        registry.add("spring.datasource.password", POSTGRES::getPassword);
+        registry.add("spring.flyway.enabled", () -> "true");
+        registry.add("spring.jpa.hibernate.ddl-auto", () -> "validate");
+        registry.add("ichat.attachments.dir", () -> "build/test-attachments-delete-race");
+        TestLuceneDirs.register(registry);
+    }
+
+    @Autowired UserRepository users;
+    @Autowired ChannelService channels;
+    @Autowired MessageService messages;
+    @Autowired AttachmentService attachments;
+    @Autowired ConversationService conversations;
+    @Autowired ConversationAttachmentService conversationAttachments;
+    @Autowired UserFileService userFiles;
+    @Autowired StorageQuotaService quotas;
+
+    private static final AtomicInteger SEQ = new AtomicInteger();
+    private static final int THREADS = 8;
+
+    @Test
+    void concurrentChannelFileDeletesCreditTheAccountExactlyOnce() throws Exception {
+        var alice = newUser("alice");
+        var room = newChannel(alice);
+        var doomed = uploadChannel(room, alice, "doomed.bin", 512);
+        uploadChannel(room, alice, "keep.bin", 1000);
+        assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
+
+        var outcome = raceDeletes(() -> userFiles.delete(alice, UserFileService.Scope.CHANNEL, doomed.getId()));
+
+        assertThat(outcome.succeeded()).isEqualTo(1);
+        assertThat(outcome.notFound()).isEqualTo(THREADS - 1);
+        assertThat(quotas.usageFor(alice).bytesUsed())
+                .as("concurrent deletes must credit the 512-byte attachment once, leaving keep.bin intact")
+                .isEqualTo(1000);
+    }
+
+    @Test
+    void concurrentConversationFileDeletesCreditTheAccountExactlyOnce() throws Exception {
+        var alice = newUser("alice");
+        var bob = newUser("bob");
+        var dm = conversations.directBetween(alice, bob);
+        var doomed = uploadConversation(dm, alice, "doomed-dm.bin", 512);
+        uploadConversation(dm, alice, "keep-dm.bin", 1000);
+        assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
+
+        var outcome = raceDeletes(() -> userFiles.delete(alice, UserFileService.Scope.CONVERSATION, doomed.getId()));
+
+        assertThat(outcome.succeeded()).isEqualTo(1);
+        assertThat(outcome.notFound()).isEqualTo(THREADS - 1);
+        assertThat(quotas.usageFor(alice).bytesUsed())
+                .as("concurrent DM file deletes must credit the 512-byte attachment once")
+                .isEqualTo(1000);
+    }
+
+    @Test
+    void concurrentChannelMessageDeletesCreditTheAccountExactlyOnce() throws Exception {
+        var alice = newUser("alice");
+        var room = newChannel(alice);
+        var doomed = uploadChannel(room, alice, "doomed-msg.bin", 512);
+        uploadChannel(room, alice, "keep-msg.bin", 1000);
+        assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(1512);
+
+        var messageId = doomed.getMessage().getId();
+        var outcome = raceDeletes(() -> messages.delete(messageId, alice));
+
+        assertThat(outcome.succeeded()).isEqualTo(1);
+        assertThat(outcome.notFound()).isEqualTo(THREADS - 1);
+        assertThat(quotas.usageFor(alice).bytesUsed())
+                .as("concurrent message deletes must credit the message's attachment once")
+                .isEqualTo(1000);
+    }
+
+    private record RaceOutcome(int succeeded, int notFound) {}
+
+    private RaceOutcome raceDeletes(Callable<?> op) throws Exception {
+        var barrier = new CyclicBarrier(THREADS);
+        ExecutorService pool = Executors.newFixedThreadPool(THREADS);
+        int succeeded = 0;
+        int notFound = 0;
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < THREADS; i++) {
+                futures.add(pool.submit(() -> {
+                    barrier.await();
+                    return op.call();
+                }));
+            }
+            for (var f : futures) {
+                try {
+                    f.get();
+                    succeeded++;
+                } catch (ExecutionException e) {
+                    if (e.getCause() instanceof ResourceNotFoundException) {
+                        notFound++;
+                    } else {
+                        fail("Unexpected failure during concurrent delete race", e.getCause());
+                    }
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return new RaceOutcome(succeeded, notFound);
+    }
+
+    private ai.intellistream.chat.domain.Attachment uploadChannel(
+            Channel room, User uploader, String filename, int bytes) throws IOException {
+        return attachments.upload(room, uploader, filename, "application/octet-stream",
+                bytes, AttachmentBytes.NO_PER_FILE_CAP, "", new ByteArrayInputStream(new byte[bytes]));
+    }
+
+    private ai.intellistream.chat.domain.ConversationAttachment uploadConversation(
+            ai.intellistream.chat.domain.Conversation dm, User uploader, String filename, int bytes)
+            throws IOException {
+        return conversationAttachments.upload(dm, uploader, filename, "application/octet-stream",
+                bytes, AttachmentBytes.NO_PER_FILE_CAP, "", new ByteArrayInputStream(new byte[bytes]));
+    }
+
+    private Channel newChannel(User creator) {
+        return channels.create("race-del-" + SEQ.incrementAndGet(), null, ChannelType.PUBLIC, creator);
+    }
+
+    private User newUser(String prefix) {
+        var i = SEQ.incrementAndGet();
+        return users.save(new User("kc-delrace-" + prefix + i, prefix + "-dr-" + i,
+                prefix + i + "@example.com", prefix + " " + i));
+    }
+}

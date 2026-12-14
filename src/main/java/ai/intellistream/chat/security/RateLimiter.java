@@ -24,19 +24,23 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 /**
- * In-memory sliding-window-counter rate limiter scoped per (key, action).
+ * In-memory sliding-window-counter rate limiter scoped per (key, action, window).
  *
  * <p>Uses a constant-size primitive bucket (previous + current window counters) rather than a
  * {@code Deque<Long>} of boxed timestamps: each bucket stays ~48 bytes regardless of {@code limit}
  * (avoiding hundreds of megabytes of boxed {@code Long}s for high-limit buckets like
  * {@code ws-subscribe} at 100k concurrent sessions), and prunes using each bucket's own window
- * duration.
+ * duration. Including the window in the bucket identity keeps callers that layer two windows
+ * under one action name (for example a per-minute burst cap and an hourly cap) independent
+ * instead of resetting each other's counters.
  */
 @Component
 public class RateLimiter {
 
+    private record BucketKey(String key, String action, long windowNanos) {}
+
     private static final class Bucket {
-        long windowNanos;
+        final long windowNanos;
         long windowStart;
         int prevCount;
         int currCount;
@@ -48,26 +52,17 @@ public class RateLimiter {
             this.lastSeenNanos = now;
         }
 
-        boolean tryAcquire(long now, int limit, long winNanos) {
-            return check(now, limit, winNanos, true);
+        boolean tryAcquire(long now, int limit) {
+            return check(now, limit, true);
         }
 
-        boolean isOverLimit(long now, int limit, long winNanos) {
-            return !check(now, limit, winNanos, false);
+        boolean isOverLimit(long now, int limit) {
+            return !check(now, limit, false);
         }
 
-        private boolean check(long now, int limit, long winNanos, boolean consume) {
-            if (winNanos != this.windowNanos) {
-                if (!consume) {
-                    return true;
-                }
-                this.windowNanos = winNanos;
-                this.windowStart = now;
-                this.prevCount = 0;
-                this.currCount = 0;
-            }
+        private boolean check(long now, int limit, boolean consume) {
             long elapsed = now - windowStart;
-            if (elapsed >= winNanos * 2) {
+            if (elapsed >= windowNanos * 2) {
                 if (!consume) {
                     return true;
                 }
@@ -75,22 +70,22 @@ public class RateLimiter {
                 prevCount = 0;
                 currCount = 0;
                 elapsed = 0;
-            } else if (elapsed >= winNanos) {
-                long steps = elapsed / winNanos;
+            } else if (elapsed >= windowNanos) {
+                long steps = elapsed / windowNanos;
                 if (consume) {
-                    windowStart += steps * winNanos;
+                    windowStart += steps * windowNanos;
                     prevCount = steps == 1 ? currCount : 0;
                     currCount = 0;
                     elapsed = now - windowStart;
                 } else {
                     int projectedPrev = steps == 1 ? currCount : 0;
-                    long projectedElapsed = elapsed - steps * winNanos;
-                    double weight = (double) (winNanos - projectedElapsed) / (double) winNanos;
+                    long projectedElapsed = elapsed - steps * windowNanos;
+                    double weight = (double) (windowNanos - projectedElapsed) / (double) windowNanos;
                     return projectedPrev * weight < limit;
                 }
             }
             // Weighted sliding-window estimate: currCount + prevCount * remaining fraction of prior window.
-            double weight = (double) (winNanos - elapsed) / (double) winNanos;
+            double weight = (double) (windowNanos - elapsed) / (double) windowNanos;
             double effective = currCount + prevCount * weight;
             if (consume) {
                 lastSeenNanos = now;
@@ -109,7 +104,7 @@ public class RateLimiter {
         }
     }
 
-    private final ConcurrentMap<String, Bucket> windows = new ConcurrentHashMap<>();
+    private final ConcurrentMap<BucketKey, Bucket> windows = new ConcurrentHashMap<>();
 
     @org.springframework.beans.factory.annotation.Value("${ichat.ratelimit.enabled:true}")
     private boolean enabled = true;
@@ -120,36 +115,37 @@ public class RateLimiter {
 
     public boolean tryAcquire(String key, String action, int limit, Duration window) {
         if (!enabled) return true;
-        var bucketKey = key + "|" + action;
-        var now = System.nanoTime();
         var winNanos = Math.max(1L, window.toNanos());
+        var bucketKey = new BucketKey(key, action, winNanos);
+        var now = System.nanoTime();
         var allowed = new boolean[1];
         windows.compute(bucketKey, (k, bucket) -> {
             if (bucket == null) {
                 bucket = new Bucket(winNanos, now);
             }
-            allowed[0] = bucket.tryAcquire(now, limit, winNanos);
+            allowed[0] = bucket.tryAcquire(now, limit);
             return bucket;
         });
         return allowed[0];
     }
 
     /**
-     * Read-only check for whether {@code (key, action)} has already exhausted its budget without
-     * consuming a token or allocating a bucket. Useful for blocking repeated invalid-credential
-     * floods before hitting the database while leaving valid requests unmetered by the failure bucket.
+     * Read-only check for whether {@code (key, action, window)} has already exhausted its budget
+     * without consuming a token or allocating a bucket. Useful for blocking repeated
+     * invalid-credential floods before hitting the database while leaving valid requests unmetered
+     * by the failure bucket.
      */
     public boolean isOverLimit(String key, String action, int limit, Duration window) {
         if (!enabled) return false;
-        var bucketKey = key + "|" + action;
+        var winNanos = Math.max(1L, window.toNanos());
+        var bucketKey = new BucketKey(key, action, winNanos);
         if (!windows.containsKey(bucketKey)) {
             return false;
         }
         var now = System.nanoTime();
-        var winNanos = Math.max(1L, window.toNanos());
         var over = new boolean[1];
         windows.computeIfPresent(bucketKey, (k, bucket) -> {
-            over[0] = bucket.isOverLimit(now, limit, winNanos);
+            over[0] = bucket.isOverLimit(now, limit);
             return bucket;
         });
         return over[0];
