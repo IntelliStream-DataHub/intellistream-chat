@@ -108,10 +108,13 @@ class AttachmentFileResponseTest {
     void svgAndHtmlNeverRenderInlineWhateverTheParameterSays() throws Exception {
         mvc.perform(get("/file").param("name", "x.svg").param("type", "image/svg+xml")
                         .param("disposition", "inline"))
-                .andExpect(header().string("Content-Type", "image/svg+xml"))
+                // Not its stored type either: a file that is not shown inline is not served as
+                // anything this origin's own pages could load as a subresource.
+                .andExpect(header().string("Content-Type", "application/octet-stream"))
                 .andExpect(header().string("Content-Disposition", "attachment; filename*=UTF-8''x.svg"));
         mvc.perform(get("/file").param("name", "x.html").param("type", "text/html")
                         .param("disposition", "inline"))
+                .andExpect(header().string("Content-Type", "application/octet-stream"))
                 .andExpect(header().string("Content-Disposition", "attachment; filename*=UTF-8''x.html"));
     }
 

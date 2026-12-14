@@ -149,13 +149,15 @@ class InternetExposureSecurityIT {
      * through the {@code chat_max_upload_bytes} claim, which is where a policy belongs.
      */
     @Test
-    void uploadCap_isUnlimited_whenNoClaim() {
+    void uploadCap_hasNoPerFileLimit_whenNoClaim() {
         // OIDC/JWT not present in the test principal → CurrentUser falls back to default.
         var bareCurrent = new CurrentUser(userService, users);
         var dummy = new TestingAuthenticationToken("anon", "n/a", "ROLE_USER");
         dummy.setAuthenticated(true);
 
-        assertThat(bareCurrent.uploadCapBytes(dummy)).isEqualTo(AttachmentBytes.UNLIMITED);
+        // No per-file limit — but not UNLIMITED, which would also lift the per-account quota that
+        // the comment above names as the thing bounding the total.
+        assertThat(bareCurrent.uploadCapBytes(dummy)).isEqualTo(AttachmentBytes.NO_PER_FILE_CAP);
     }
 
     /** An explicit claim is still honoured — the cap is opt-in, not gone. */

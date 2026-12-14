@@ -67,13 +67,13 @@ public interface MessageRepository extends JpaRepository<Message, Long> {
     Optional<Message> findByIdWithChannelAndAuthor(Long id);
 
     /**
-     * Load a message under a {@code FOR UPDATE} row lock for hard-deletion, so concurrent
+     * Load a live message under a {@code FOR UPDATE} row lock for hard-deletion, so concurrent
      * deletes of the same message serialize and only the first one credits its attachments' bytes
      * back to {@code user_storage}. No {@code join fetch} so the lock stays on the message row
      * rather than also locking {@code channels} or {@code users}.
      */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("select m from Message m where m.id = :id")
+    @Query("select m from Message m where m.id = :id and m.deletedAt is null")
     Optional<Message> findByIdForUpdate(@Param("id") Long id);
 
     /** Channel is join-fetched as well as the author: search results render the channel's name,

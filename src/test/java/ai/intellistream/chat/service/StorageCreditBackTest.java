@@ -125,7 +125,7 @@ class StorageCreditBackTest {
             // alice's message with a 300-byte file; bob replied with a 700-byte one.
             var message = message(100L, channel, alice);
             var reply = message(101L, channel, bob);
-            when(messageRepository.findByIdWithChannelAndAuthor(100L)).thenReturn(Optional.of(message));
+            when(messageRepository.findByIdForUpdate(100L)).thenReturn(Optional.of(message));
             when(messageRepository.findRepliesIncludingDeleted(message)).thenReturn(List.of(reply));
             when(attachmentRepository.findByMessageIdsIncludingReplies(List.of(100L)))
                     .thenReturn(List.of(
