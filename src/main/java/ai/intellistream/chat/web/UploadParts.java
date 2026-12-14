@@ -55,8 +55,11 @@ public final class UploadParts {
      * and a rule about what may render on this origin is the last thing that should drift.
      *
      * <ul>
-     *   <li><b>Type</b> — {@link AttachmentMedia#servedType}: the stored type, except that a video
-     *       is served as the video type the player was offered.</li>
+     *   <li><b>Type</b> — {@link AttachmentMedia#servedType} only when
+     *       {@link AttachmentMedia#inlineSafe} agrees (raster images and video). Everything else is
+     *       forced to {@code application/octet-stream} so an uploaded script, stylesheet, SVG, or
+     *       HTML/XML document served from this origin cannot be loaded as a same-origin subresource
+     *       despite {@code Content-Disposition: attachment} and {@code nosniff}.</li>
      *   <li><b>Disposition</b> — {@code attachment} unless the caller asked for {@code inline}
      *       <em>and</em> {@link AttachmentMedia#inlineSafe} agrees. {@code nosniff} on every
      *       response, so the browser cannot promote the bytes to something riskier.</li>
@@ -76,11 +79,13 @@ public final class UploadParts {
     public static ResponseEntity<Resource> fileResponse(Resource body, String filename, String contentType,
                                                         String dispositionParam, String etag) {
         var served = AttachmentMedia.servedType(contentType, filename);
-        var inline = "inline".equalsIgnoreCase(dispositionParam) && AttachmentMedia.inlineSafe(served);
+        var inlineSafe = AttachmentMedia.inlineSafe(served);
+        var inline = "inline".equalsIgnoreCase(dispositionParam) && inlineSafe;
         var encoded = URLEncoder.encode(filename, StandardCharsets.UTF_8).replace("+", "%20");
         var disposition = (inline ? "inline" : "attachment") + "; filename*=UTF-8''" + encoded;
+        var responseType = inlineSafe ? parseMediaType(served) : MediaType.APPLICATION_OCTET_STREAM;
         var builder = ResponseEntity.ok()
-                .contentType(parseMediaType(served))
+                .contentType(responseType)
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition)
                 .header(HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
                 .header("X-Content-Type-Options", "nosniff");

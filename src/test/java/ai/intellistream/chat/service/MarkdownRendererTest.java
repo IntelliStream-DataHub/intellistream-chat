@@ -220,4 +220,51 @@ class MarkdownRendererTest {
         var html = renderer.render("~~<img src=x onerror=alert(1)>~~");
         assertThat(html).doesNotContain("onerror");
     }
+
+    @Test
+    void arbitraryCssClassesOnPreAndCodeAreStripped() {
+        var html = renderer.render(
+                "<pre class=\"modal-backdrop file-drop-overlay\"><code class=\"sidebar is-open\">hi</code></pre>");
+        assertThat(html).contains("<pre><code>hi</code></pre>")
+                .doesNotContain("class=")
+                .doesNotContain("modal-backdrop")
+                .doesNotContain("file-drop-overlay")
+                .doesNotContain("sidebar");
+
+        var docHtml = renderer.renderDocument("<code class=\"modal-dialog\">x</code>");
+        assertThat(docHtml).contains("<code>x</code>").doesNotContain("class=");
+    }
+
+    @Test
+    void onlySafeLanguageClassesSurviveOnPreAndCode() {
+        var fenced = renderer.render("""
+                ```c++
+                int x = 1;
+                ```
+
+                ```c#
+                var y = 2;
+                ```
+
+                ```mermaid
+                graph TD; A-->B;
+                ```
+                """);
+        assertThat(fenced)
+                .contains("class=\"language-c++\"")
+                .contains("class=\"language-c#\"")
+                .contains("class=\"language-mermaid\"");
+
+        var mixed = renderer.render(
+                "<code class=\"language-java modal-backdrop language-objective-c bad!token language- language-"
+                        + "a".repeat(41) + " lang-js\">code</code>");
+        assertThat(mixed)
+                .contains("<code class=\"language-java language-objective-c\">code</code>")
+                .doesNotContain("modal-backdrop")
+                .doesNotContain("bad!token")
+                .doesNotContain("lang-js");
+
+        var invalidOnly = renderer.render("<pre class=\"language-\"><code class=\"language-" + "x".repeat(41) + "\">z</code></pre>");
+        assertThat(invalidOnly).contains("<pre><code>z</code></pre>").doesNotContain("class=");
+    }
 }

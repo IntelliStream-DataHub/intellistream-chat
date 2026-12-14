@@ -538,6 +538,17 @@ public class ChannelService {
     }
 
     /**
+     * Enforce the workspace-admin bar for {@link #destroy}. Exposed so {@code ChannelDestruction}
+     * can reject a non-admin before comparing the typed confirmation name.
+     */
+    public void requireCanDestroy() {
+        if (!isWorkspaceAdmin()) {
+            throw new AccessDeniedException(
+                    "Deleting a channel requires a workspace administrator. Archive it instead.");
+        }
+    }
+
+    /**
      * Destroy a channel and everything in it. Irreversible.
      *
      * <p><b>Workspace admins only, and archiving is what everyone else gets.</b> The choice was
@@ -565,10 +576,7 @@ public class ChannelService {
      */
     @Transactional
     public void destroy(Channel channel, User actor) {
-        if (!isWorkspaceAdmin()) {
-            throw new AccessDeniedException(
-                    "Deleting a channel requires a workspace administrator. Archive it instead.");
-        }
+        requireCanDestroy();
         // Capture the channel's message ids + attachment rows before the delete cascades them away,
         // then purge the Lucene docs, reap the files and credit the bytes back after commit —
         // otherwise all three leak forever (the index bloats, the disk fills, and everyone who ever
