@@ -201,11 +201,13 @@ public class StorageQuotaService {
     @Transactional
     public void releaseAll(Map<Long, Long> bytesByUserId) {
         if (bytesByUserId == null || bytesByUserId.isEmpty()) return;
-        bytesByUserId.forEach((userId, bytes) -> {
-            if (userId != null && bytes != null && bytes > 0) {
-                storage.addBytes(userId, -bytes);
-            }
-        });
+        // In user-id order. Each credit locks one user_storage row, and two deletes that free
+        // files of the same two people must take those rows in the same order or they can
+        // deadlock; a map's own iteration order is not the same from one transaction to the next.
+        bytesByUserId.entrySet().stream()
+                .filter(e -> e.getKey() != null && e.getValue() != null && e.getValue() > 0)
+                .sorted(Map.Entry.comparingByKey())
+                .forEach(e -> storage.addBytes(e.getKey(), -e.getValue()));
     }
 
     // ------------------------------------------------------------------ the disk itself
