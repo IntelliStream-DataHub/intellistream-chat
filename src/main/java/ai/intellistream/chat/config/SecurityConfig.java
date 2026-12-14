@@ -24,6 +24,8 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.web.server.servlet.CookieSameSiteSupplier;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -39,7 +41,18 @@ import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.authority.mapping.GrantedAuthoritiesMapper;
 import org.springframework.security.oauth2.client.oidc.web.logout.OidcClientInitiatedLogoutSuccessHandler;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2Error;
+import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
+import org.springframework.security.oauth2.core.OAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
 import org.springframework.security.oauth2.core.oidc.user.OidcUserAuthority;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtDecoders;
+import org.springframework.security.oauth2.jwt.JwtValidators;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+import org.springframework.security.oauth2.jwt.SupplierJwtDecoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.intercept.AuthorizationFilter;
 import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
@@ -59,6 +72,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -93,20 +107,22 @@ public class SecurityConfig {
     /*
      * Cookie {@code Secure} flag is auto-detected per request: both the JSESSIONID and
      * the CSRF cookie inherit {@code request.isSecure()}, which is set to {@code true}
-     * whenever the inbound request carried {@code X-Forwarded-Proto: https}. This is wired by
-     * {@code forward-headers-strategy: framework} in application.yml, which registers Spring's
-     * {@code ForwardedHeaderFilter} (NOT Tomcat's RemoteIpValve — that's the {@code native}
-     * strategy). On plain-HTTP local dev the cookies are written without Secure so they
-     * round-trip; behind a TLS-terminating proxy they're marked Secure automatically.
+     * whenever an inbound request from a trusted internal proxy carried
+     * {@code X-Forwarded-Proto: https}. This is wired by
+     * {@code server.forward-headers-strategy: native} in application.yml, which registers
+     * Tomcat's {@code RemoteIpValve}. On plain-HTTP local dev the cookies are written without
+     * Secure so they round-trip; behind a TLS-terminating proxy they're marked Secure
+     * automatically.
      *
-     * SECURITY NOTE: {@code ForwardedHeaderFilter} trusts {@code X-Forwarded-*} from ANY
-     * upstream — it has no internal-proxy allowlist (unlike {@code native} + RemoteIpValve's
-     * {@code internal-proxies}). This is safe only because the app binds to loopback
-     * ({@code server.address=127.0.0.1} by default) behind the TLS proxy, so no untrusted client
-     * can reach it directly to spoof those headers. If you ever widen the bind address, switch to
-     * {@code forward-headers-strategy: native} and set {@code server.tomcat.remoteip.internal-proxies}
-     * to your proxy's CIDR — otherwise a spoofed X-Forwarded-Host could poison {baseUrl} expansion
-     * (redirect/logout URIs) and the per-request cookie Secure decision.
+     * Why {@code native} instead of {@code framework} ({@code ForwardedHeaderFilter}):
+     * (1) {@code RemoteIpValve} only honours {@code X-Forwarded-*} from peers matching
+     * {@code server.tomcat.remoteip.internal-proxies} (loopback and private ranges by default)
+     * and ignores the RFC 7239 {@code Forwarded} header, so an untrusted client cannot spoof
+     * {@code getRemoteAddr()} or {@code {baseUrl}} expansion. (2) A servlet filter wrapper
+     * never changes the scheme on Tomcat's underlying {@code Request}, so
+     * {@code Request#configureSessionCookie} still saw {@code isSecure() == false} and sent
+     * JSESSIONID without {@code Secure} while Spring's CSRF cookie was marked {@code Secure};
+     * the valve mutates the container request before the filter chain runs, fixing both.
      *
      * Tomcat session cookie: see {@code Request#configureSessionCookie}, which ORs
      * {@code SessionCookieConfig.isSecure()} with {@code request.isSecure()}. We don't set
@@ -208,6 +224,98 @@ public class SecurityConfig {
     }
 
     /**
+     * Lazy bearer-JWT decoder for {@link #apiFilterChain}. Wraps discovery in a
+     * {@link SupplierJwtDecoder} so startup does not require Keycloak to be reachable (matching
+     * Spring Boot's default {@code issuer-uri} decoder), while adding an {@code azp}/{@code aud}
+     * check on top of issuer and timestamp validation so a token issued to an unrelated client in
+     * the same realm is refused.
+     */
+    @Bean
+    @ConditionalOnMissingBean(JwtDecoder.class)
+    @ConditionalOnProperty("spring.security.oauth2.resourceserver.jwt.issuer-uri")
+    public JwtDecoder jwtDecoder(
+            @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuerUri,
+            @Value("${ichat.security.jwt.accepted-clients:}") String acceptedClients,
+            @Value("${spring.security.oauth2.client.registration.keycloak.client-id:}") String defaultClientId) {
+        var clients = resolveAcceptedClients(acceptedClients, defaultClientId);
+        return lazyJwtDecoder(issuerUri, clients);
+    }
+
+    /** Visible for testing. */
+    static JwtDecoder lazyJwtDecoder(String issuerUri, Set<String> acceptedClients) {
+        var validator = jwtValidator(issuerUri, acceptedClients);
+        return new SupplierJwtDecoder(() -> {
+            NimbusJwtDecoder decoder = JwtDecoders.fromIssuerLocation(issuerUri);
+            decoder.setJwtValidator(validator);
+            return decoder;
+        });
+    }
+
+    /**
+     * Parses comma-separated {@code ichat.security.jwt.accepted-clients}, falling back to this
+     * app's own OIDC {@code client-id} when blank. Visible for testing.
+     */
+    static Set<String> resolveAcceptedClients(String acceptedClients, String defaultClientId) {
+        var resolved = new LinkedHashSet<String>();
+        if (acceptedClients != null && !acceptedClients.isBlank()) {
+            for (var part : acceptedClients.split(",")) {
+                var trimmed = part.trim();
+                if (!trimmed.isEmpty()) {
+                    resolved.add(trimmed);
+                }
+            }
+        }
+        if (resolved.isEmpty() && defaultClientId != null && !defaultClientId.isBlank()) {
+            resolved.add(defaultClientId.trim());
+        }
+        if (resolved.isEmpty()) {
+            throw new IllegalStateException(
+                    "No accepted JWT client ids configured: set ichat.security.jwt.accepted-clients "
+                            + "(or spring.security.oauth2.client.registration.keycloak.client-id)");
+        }
+        return Set.copyOf(resolved);
+    }
+
+    /**
+     * Full bearer-JWT validator: Spring's default issuer + timestamp checks combined with the
+     * accepted-client check on {@code azp}/{@code aud}. Visible for testing.
+     */
+    static OAuth2TokenValidator<Jwt> jwtValidator(String issuerUri, Set<String> acceptedClients) {
+        return new DelegatingOAuth2TokenValidator<>(
+                JwtValidators.createDefaultWithIssuer(issuerUri),
+                jwtClientValidator(acceptedClients));
+    }
+
+    /**
+     * Accepts a token only when its {@code azp} equals, or its {@code aud} contains, one of the
+     * configured client ids. Visible for testing.
+     */
+    static OAuth2TokenValidator<Jwt> jwtClientValidator(Set<String> acceptedClients) {
+        var allowed = acceptedClients == null ? Set.<String>of() : Set.copyOf(acceptedClients);
+        var error = new OAuth2Error(
+                OAuth2ErrorCodes.INVALID_TOKEN,
+                "Token azp/aud does not match any accepted client",
+                null);
+        return jwt -> {
+            if (allowed.isEmpty()) {
+                return OAuth2TokenValidatorResult.failure(error);
+            }
+            if (jwt.getClaim("azp") instanceof String azp && allowed.contains(azp)) {
+                return OAuth2TokenValidatorResult.success();
+            }
+            var audiences = jwt.getAudience();
+            if (audiences != null) {
+                for (var aud : audiences) {
+                    if (aud != null && allowed.contains(aud)) {
+                        return OAuth2TokenValidatorResult.success();
+                    }
+                }
+            }
+            return OAuth2TokenValidatorResult.failure(error);
+        };
+    }
+
+    /**
      * Browser pages: redirect to Keycloak login.
      */
     @Bean
@@ -260,6 +368,8 @@ public class SecurityConfig {
                 + "connect-src 'self'; "
                 // YouTube and Vimeo embeds (rendered when a user posts a video URL).
                 + "frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com; "
+                // Block plugin embeds (<object>, <embed>, <applet>); without this they fall back to default-src 'self'.
+                + "object-src 'none'; "
                 + "frame-ancestors 'none'; "
                 + "base-uri 'self'; "
                 // form-action must include the Keycloak origin: Chromium enforces this
@@ -457,12 +567,11 @@ public class SecurityConfig {
      * port. Returns {@code null} when there is nothing safe to redirect to.
      *
      * <p>Visible for testing. A {@code SavedRequest} hands back an absolute URL that Spring built
-     * from the server's own view of the request — including {@code Host}, which
-     * {@code ForwardedHeaderFilter} will happily take from {@code X-Forwarded-Host} (see the note
-     * at the top of this class: it has no trusted-proxy allowlist and is safe only because the app
-     * binds to loopback). Keeping the host would put the post-login landing inside the blast
-     * radius of that footgun for no benefit — the destination is on this origin by construction,
-     * so the redirect may as well be structurally incapable of leaving it.
+     * from the server's own view of the request — including {@code Host} / {@code X-Forwarded-Host}.
+     * Even with {@code RemoteIpValve} limiting forwarded headers to trusted proxies, keeping the
+     * host would tie post-login landing to proxy configuration for no benefit — the destination is
+     * on this origin by construction, so the redirect may as well be structurally incapable of
+     * leaving it.
      *
      * <p>A path that is missing, relative, or starts with a second slash is refused rather than
      * repaired: {@code //evil.example/x} is a protocol-relative URL, and a browser reads it as
