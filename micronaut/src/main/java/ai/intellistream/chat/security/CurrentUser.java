@@ -66,14 +66,15 @@ public class CurrentUser {
         var attrs = auth.getAttributes();
         String subject = stringAttr(attrs.get("sub"));
         if (subject == null || subject.isBlank()) {
-            subject = auth.getName();
+            // Fail closed: never key identity or verified-email linking on auth.getName(), which
+            // may hold an editable preferred_username rather than an immutable OIDC subject.
+            throw new UnauthenticatedException("Missing immutable subject claim");
         }
         String email = stringAttr(attrs.get("email"));
         // Match Spring's exact fallback chain: preferred_username -> email -> subject, then sanitize.
         String rawCandidate = firstNonBlank(stringAttr(attrs.get("preferred_username")), email, subject);
         String username = UserService.sanitizeUsername(rawCandidate, subject);
-        boolean emailVerified = Boolean.TRUE.equals(attrs.get("email_verified"))
-                || "true".equalsIgnoreCase(stringAttr(attrs.get("email_verified")));
+        boolean emailVerified = Boolean.TRUE.equals(attrs.get("email_verified"));
         String displayName = firstNonBlank(stringAttr(attrs.get("name")), username);
         boolean admin = isWorkspaceAdmin(auth);
         return new UserService.ClaimView(subject, username, email, emailVerified, displayName, admin);

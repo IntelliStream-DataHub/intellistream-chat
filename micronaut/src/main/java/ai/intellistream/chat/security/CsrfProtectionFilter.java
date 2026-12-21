@@ -23,37 +23,46 @@ import io.micronaut.http.HttpMethod;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.http.HttpResponse;
 import io.micronaut.http.HttpStatus;
+import io.micronaut.http.MediaType;
 import io.micronaut.http.MutableHttpResponse;
 import io.micronaut.http.annotation.RequestFilter;
 import io.micronaut.http.annotation.ResponseFilter;
 import io.micronaut.http.annotation.ServerFilter;
+import io.micronaut.http.body.ByteBody;
+import io.micronaut.http.body.CloseableAvailableByteBody;
+import io.micronaut.http.body.CloseableByteBody;
 import io.micronaut.http.cookie.Cookie;
 import io.micronaut.http.cookie.SameSite;
 import io.micronaut.http.filter.ServerFilterPhase;
+import io.micronaut.http.server.netty.NettyHttpRequest;
 import io.micronaut.security.authentication.Authentication;
 import io.micronaut.security.filters.SecurityFilter;
 import org.jspecify.annotations.Nullable;
 
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Double-submit cookie CSRF protection + Bearer-vs-Session isolation (matching Spring's two
  * filter chains):
  * <ul>
- *   <li>Runs after {@link SecurityFilter} so it inspects the resolved {@link Authentication},
- *       never just a raw {@code Authorization: Bearer} header.</li>
+ *   <li>Runs after {@link SecurityFilter} and {@code SuspensionEnforcementFilter} so it inspects
+ *       the resolved {@link Authentication}, never just a raw {@code Authorization: Bearer} header.</li>
  *   <li>Refuses requests carrying {@code Authorization: Bearer ...} that fell back to a cookie
- *       session (e.g. a bogus/revoked Bearer header + session cookie), preventing CSRF bypass via
- *       dummy Bearer headers.</li>
- *   <li>Exempts CSRF only when authenticated via stateless Bearer ({@link ApiKeyAuthentication} or
- *       a validated Bearer JWT with no session cookie fallback).</li>
- *   <li>Skips setting {@code XSRF-TOKEN} on cacheable static assets and {@code /actuator/health}
- *       so shared caches never see {@code Set-Cookie} alongside {@code immutable}.</li>
+ *       session (e.g. a bogus/revoked Bearer header + session cookie).</li>
+ *   <li>Exempts CSRF strictly by Java type ({@link ApiKeyAuthentication} or
+ *       {@link BearerJwtAuthentication}) paired with an {@code Authorization: Bearer} header.</li>
+ *   <li>Accepts the CSRF token from {@code X-XSRF-TOKEN} header OR (for HTML forms like
+ *       {@code POST /logout}) the {@code _csrf} form parameter via non-destructive
+ *       {@link ByteBody#split} capped at 64 KiB.</li>
+ *   <li>Skips setting {@code XSRF-TOKEN} on static assets, {@code /actuator/health},
+ *       {@code /branding/**}, and one-time secret links ({@code /s/**}).</li>
  * </ul>
  */
 @ServerFilter("/**")
@@ -61,6 +70,8 @@ public final class CsrfProtectionFilter implements Ordered {
 
     public static final String COOKIE_NAME = "XSRF-TOKEN";
     public static final String HEADER_NAME = "X-XSRF-TOKEN";
+    public static final String FORM_PARAM_NAME = "_csrf";
+    private static final long MAX_CSRF_FORM_BYTES = 65_536L;
 
     private static final Set<HttpMethod> SAFE_METHODS = Set.of(
             HttpMethod.GET, HttpMethod.HEAD, HttpMethod.OPTIONS, HttpMethod.TRACE);
@@ -69,44 +80,86 @@ public final class CsrfProtectionFilter implements Ordered {
 
     @Override
     public int getOrder() {
-        // Explicit order after SuspensionEnforcementFilter (SECURITY.after()) so suspended users
-        // deterministically receive 403 Account suspended before CSRF validation.
         return ServerFilterPhase.SECURITY.after() + 10;
     }
 
     @RequestFilter
+    public @Nullable CompletableFuture<@Nullable HttpResponse<?>> filterCsrf(HttpRequest<?> request) {
+        var pre = validateBeforeBody(request);
+        if (pre.done()) {
+            return pre.denial() == null ? null : CompletableFuture.completedFuture(pre.denial());
+        }
+        String cookieToken = pre.cookieToken();
+
+        // Non-destructive ByteBody split for HTML <form> POSTs (e.g. POST /logout) capped at 64 KiB
+        if (request instanceof NettyHttpRequest<?> nettyReq) {
+            var byteBody = nettyReq.byteBody();
+            var expected = byteBody.expectedLength();
+            if (expected.isPresent() && expected.getAsLong() > MAX_CSRF_FORM_BYTES) {
+                return CompletableFuture.completedFuture(
+                        HttpResponse.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Missing CSRF token")));
+            }
+            CloseableByteBody split = byteBody.split(ByteBody.SplitBackpressureMode.FASTEST);
+            return split.buffer().handle((available, err) -> {
+                if (err != null || available == null) {
+                    if (available != null) available.close();
+                    return checkTokens(cookieToken, null);
+                }
+                try (CloseableAvailableByteBody body = available) {
+                    if (body.length() > MAX_CSRF_FORM_BYTES) {
+                        return checkTokens(cookieToken, null);
+                    }
+                    return checkTokens(cookieToken, extractFormCsrf(body.toString(StandardCharsets.UTF_8)));
+                }
+            });
+        }
+
+        HttpResponse<?> denial = checkTokens(cookieToken, extractTokenFromBodyMap(request));
+        return denial == null ? null : CompletableFuture.completedFuture(denial);
+    }
+
+    /** Synchronous helper sharing the exact pre-body logic used by {@link #filterCsrf}. */
     public @Nullable HttpResponse<?> enforceCsrf(HttpRequest<?> request) {
+        var pre = validateBeforeBody(request);
+        if (pre.done()) {
+            return pre.denial();
+        }
+        return checkTokens(pre.cookieToken(), extractTokenFromBodyMap(request));
+    }
+
+    private record PreBodyResult(boolean done, @Nullable HttpResponse<?> denial, @Nullable String cookieToken) {}
+
+    private static PreBodyResult validateBeforeBody(HttpRequest<?> request) {
         var auth = request.getAttribute(SecurityFilter.AUTHENTICATION, Authentication.class).orElse(null);
         boolean bearerHeader = hasBearerAuthorization(request);
         boolean statelessBearerAuth = isStatelessBearerAuthentication(auth, bearerHeader);
 
-        // Mirror Spring's stateless Bearer chain: a request carrying Authorization: Bearer must
-        // NEVER silently fall back to authenticating via a session cookie.
         if (bearerHeader && auth != null && !statelessBearerAuth) {
-            return HttpResponse.status(HttpStatus.UNAUTHORIZED)
-                    .body(Map.of("error", "Invalid bearer credential"));
+            return new PreBodyResult(true, HttpResponse.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("error", "Invalid bearer credential")), null);
         }
-
-        if (SAFE_METHODS.contains(request.getMethod())) {
-            return null;
+        if (SAFE_METHODS.contains(request.getMethod()) || statelessBearerAuth) {
+            return new PreBodyResult(true, null, null);
         }
-        if (statelessBearerAuth) {
-            return null;
-        }
-
         String cookieToken = request.getCookies().findCookie(COOKIE_NAME)
                 .map(Cookie::getValue)
                 .orElse(null);
+        if (cookieToken == null || cookieToken.isBlank()) {
+            return new PreBodyResult(true,
+                    HttpResponse.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Missing CSRF token")), null);
+        }
         String headerToken = request.getHeaders().get(HEADER_NAME);
-        if (cookieToken == null || cookieToken.isBlank() || headerToken == null || headerToken.isBlank()) {
-            return HttpResponse.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Missing CSRF token"));
+        if (headerToken != null && !headerToken.isBlank()) {
+            return new PreBodyResult(true, checkTokens(cookieToken, headerToken), null);
         }
-        if (!MessageDigest.isEqual(
-                cookieToken.getBytes(StandardCharsets.UTF_8),
-                headerToken.getBytes(StandardCharsets.UTF_8))) {
-            return HttpResponse.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Invalid CSRF token"));
+        boolean isForm = request.getContentType()
+                .map(ct -> ct.matches(MediaType.APPLICATION_FORM_URLENCODED_TYPE))
+                .orElse(false);
+        if (!isForm) {
+            return new PreBodyResult(true,
+                    HttpResponse.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Missing CSRF token")), null);
         }
-        return null;
+        return new PreBodyResult(false, null, cookieToken);
     }
 
     @ResponseFilter
@@ -131,6 +184,49 @@ public final class CsrfProtectionFilter implements Ordered {
         response.cookie(cookie);
     }
 
+    private static @Nullable HttpResponse<?> checkTokens(@Nullable String cookieToken,
+                                                         @Nullable String presentedToken) {
+        if (cookieToken == null || cookieToken.isBlank() || presentedToken == null || presentedToken.isBlank()) {
+            return HttpResponse.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Missing CSRF token"));
+        }
+        if (!MessageDigest.isEqual(
+                cookieToken.getBytes(StandardCharsets.UTF_8),
+                presentedToken.getBytes(StandardCharsets.UTF_8))) {
+            return HttpResponse.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Invalid CSRF token"));
+        }
+        return null;
+    }
+
+    static @Nullable String extractFormCsrf(@Nullable String encodedForm) {
+        if (encodedForm == null || encodedForm.isEmpty()) return null;
+        try {
+            for (String pair : encodedForm.split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                String key = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8);
+                if (FORM_PARAM_NAME.equals(key)) {
+                    return URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+                }
+            }
+        } catch (IllegalArgumentException malformedPercentEncoding) {
+            return null;
+        }
+        return null;
+    }
+
+    private static @Nullable String extractTokenFromBodyMap(HttpRequest<?> request) {
+        return request.getBody(Map.class)
+                .map(map -> map.get(FORM_PARAM_NAME))
+                .map(val -> {
+                    if (val instanceof String s) return s;
+                    if (val instanceof java.util.List<?> list && !list.isEmpty() && list.getFirst() instanceof String s) {
+                        return s;
+                    }
+                    return null;
+                })
+                .orElse(null);
+    }
+
     private static boolean isStatelessBearerAuthentication(@Nullable Authentication auth,
                                                            boolean bearerHeader) {
         if (!bearerHeader || auth == null) {
@@ -145,7 +241,10 @@ public final class CsrfProtectionFilter implements Ordered {
                 || path.startsWith("/js/")
                 || path.startsWith("/css/")
                 || path.startsWith("/img/")
-                || path.startsWith("/fonts/");
+                || path.startsWith("/fonts/")
+                || path.startsWith("/branding/")
+                || path.equals("/s")
+                || path.startsWith("/s/");
     }
 
     static boolean hasBearerAuthorization(HttpRequest<?> request) {

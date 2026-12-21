@@ -57,7 +57,8 @@ class MicronautStartupIT implements TestPropertyProvider {
                 "datasources.default.url", POSTGRES.getJdbcUrl(),
                 "datasources.default.username", POSTGRES.getUsername(),
                 "datasources.default.password", POSTGRES.getPassword(),
-                "ichat.security.keycloak.issuer-uri", "http://localhost:8081/realms/ichat-realm"
+                "ichat.security.keycloak.issuer-uri", "http://localhost:8081/realms/ichat-realm",
+                "micronaut.security.oauth2.clients.keycloak.client-secret", "test-oidc-secret"
         );
     }
 

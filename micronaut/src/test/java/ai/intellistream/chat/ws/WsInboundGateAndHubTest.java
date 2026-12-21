@@ -401,10 +401,10 @@ class WsInboundGateAndHubTest {
             var client = mockClient("s-overflow", user, new ArrayList<>());
             hub.register(client);
 
-            // 1st task runs and blocks; next 64 fill the bounded queue; 66th overflows -> 1013 eviction
+            // 1st task runs and blocks; next MAX_PENDING_SUB_TASKS (512) fill the sub queue; next overflows -> 1013
             endpoint.onMessage("{\"op\":\"sub\",\"id\":\"s0\",\"dest\":\"/topic/channels/1\"}", client.session());
             assertThat(firstStarted.await(5, TimeUnit.SECONDS)).isTrue();
-            for (int i = 1; i <= WsClient.MAX_PENDING_SERIAL_TASKS; i++) {
+            for (int i = 1; i <= WsClient.MAX_PENDING_SUB_TASKS; i++) {
                 endpoint.onMessage("{\"op\":\"sub\",\"id\":\"s" + i + "\",\"dest\":\"/topic/channels/" + i + "\"}",
                         client.session());
             }
@@ -445,11 +445,12 @@ class WsInboundGateAndHubTest {
         assertThat(hub.liveSessionCount()).isZero();
 
         // Source-scan guard: direct fallback honours heartbeatStrategy: 'worker' via Blob Worker
-        // and uses missedPongs (not wall-clock timer) so hidden tabs are never falsely closed.
+        // and both transports reset missedPongs = 0 on inbound messages.
         String sharedJs = Files.readString(Path.of("src/main/resources/static/js/shared-stomp.js"));
         String workerJs = Files.readString(Path.of("src/main/resources/static/js/ws-shared-worker.js"));
-        assertThat(sharedJs).contains("heartbeatStrategy").contains("new Worker(").contains("missedPongs");
-        assertThat(workerJs).contains("missedPongs").doesNotContain("lastInboundAtMs");
+        assertThat(sharedJs).contains("heartbeatStrategy").contains("new Worker(")
+                .contains("missedPongs = 0").contains("startHeartbeat(socket)");
+        assertThat(workerJs).contains("missedPongs = 0").contains("(ws || wantActive)");
     }
 
     private static HttpRequest<?> upgradeReq(InetAddress peer, String host, String origin,

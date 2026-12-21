@@ -78,7 +78,8 @@ class WebSocketAccessIT implements TestPropertyProvider {
                 "datasources.default.url", POSTGRES.getJdbcUrl(),
                 "datasources.default.username", POSTGRES.getUsername(),
                 "datasources.default.password", POSTGRES.getPassword(),
-                "ichat.security.keycloak.issuer-uri", "http://localhost:8081/realms/ichat-realm"
+                "ichat.security.keycloak.issuer-uri", "http://localhost:8081/realms/ichat-realm",
+                "micronaut.security.oauth2.clients.keycloak.client-secret", "test-oidc-secret"
         );
     }
 
@@ -140,6 +141,11 @@ class WebSocketAccessIT implements TestPropertyProvider {
                 .buildAsync(wsUri, bobListener)
                 .get(5, TimeUnit.SECONDS);
 
+        // Alice subscribed to /topic/presence, so within the 500ms batched broadcast window she
+        // receives wsbob's online presence event (emitted as a JSON array batch)
+        String bobOnlineEv = aliceListener.pollUntil(5, s -> s.contains("\"/topic/presence\"") && s.contains("\"username\":\"wsbob\""));
+        assertThat(bobOnlineEv).isNotNull().contains("\"online\":true");
+
         // 3. Ping / pong heartbeat
         aliceWs.sendText("{\"op\":\"ping\"}", true).join();
         assertThat(aliceListener.poll(5)).isEqualTo("{\"op\":\"pong\"}");
@@ -184,9 +190,11 @@ class WebSocketAccessIT implements TestPropertyProvider {
         assertThat(aliceListener.poll(5)).contains("\"dest\":\"/user/queue/channel-alerts\"").contains("\"unread\":3");
         assertThat(bobListener.pollMillis(200)).isNull();
 
-        // 9. Live ban eviction closes Bob's socket with 1008 Policy Violation
+        // 9. Live ban eviction closes Bob's socket with 1008 Policy Violation AND broadcasts Bob OFFLINE
         assertThat(hub.closeAllForUser(bob.id(), WsHub.SUSPENDED_CLOSE)).isEqualTo(1);
         assertThat(bobListener.awaitCloseCode(5)).isEqualTo(1008);
+        assertThat(aliceListener.poll(5)).contains("\"/topic/presence\"")
+                .contains("\"username\":\"wsbob\"").contains("\"online\":false").contains("\"kind\":\"OFFLINE\"");
 
         // 10. Closing Alice cleans up all hub registries cleanly (zero leaks)
         aliceWs.sendClose(WebSocket.NORMAL_CLOSURE, "bye").get(5, TimeUnit.SECONDS);
@@ -228,6 +236,18 @@ class WebSocketAccessIT implements TestPropertyProvider {
 
         String pollMillis(long ms) throws InterruptedException {
             return messages.poll(ms, TimeUnit.MILLISECONDS);
+        }
+
+        String pollUntil(long seconds, java.util.function.Predicate<String> match) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+            while (System.nanoTime() < deadline) {
+                long remMs = Math.max(10L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+                String msg = messages.poll(remMs, TimeUnit.MILLISECONDS);
+                if (msg != null && match.test(msg)) {
+                    return msg;
+                }
+            }
+            return null;
         }
 
         int awaitCloseCode(long seconds) throws InterruptedException {

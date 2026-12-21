@@ -67,8 +67,11 @@ public class JsonWsLoadTest {
     static long[] roomIds;
     static HttpClient[] pools;
     static final List<Conn> allConns = new ArrayList<>();
+    static final java.util.concurrent.ConcurrentLinkedQueue<Conn> liveReceivers = new java.util.concurrent.ConcurrentLinkedQueue<>();
     static final AtomicInteger established = new AtomicInteger();
     static final AtomicInteger connectFailures = new AtomicInteger();
+    static final AtomicInteger unexpectedCloses = new AtomicInteger();
+    static volatile boolean closingDown = false;
     static final LongArrayRecorder setupMicros = new LongArrayRecorder(2_000_000);
     static final LongArrayRecorder deliveryMicros = new LongArrayRecorder(4_000_000);
     static final LongAdder msgsSent = new LongAdder();
@@ -104,6 +107,8 @@ public class JsonWsLoadTest {
         ScheduledExecutorService sched = Executors.newScheduledThreadPool(2);
         var sampler = new ResourceSampler(serverPid);
         sched.scheduleAtFixedRate(sampler, 0, 1, TimeUnit.SECONDS);
+        // Periodic ping keeps silent receivers under the server's 75s read-idle sweeper on long runs
+        sched.scheduleAtFixedRate(JsonWsLoadTest::pingSweep, 25, 25, TimeUnit.SECONDS);
 
         long t0 = System.nanoTime();
         connectAndSubscribeAll(roomsNeeded);
@@ -216,6 +221,7 @@ public class JsonWsLoadTest {
                         long elapsedUs = (System.nanoTime() - startNs) / 1000;
                         setupMicros.record(elapsedUs);
                         arr[idx] = c;
+                        if (!isSender) liveReceivers.add(c);
                         established.incrementAndGet();
                     } catch (Throwable t) {
                         if (connectFailures.incrementAndGet() <= 5) {
@@ -285,7 +291,18 @@ public class JsonWsLoadTest {
         }
     }
 
+    static void pingSweep() {
+        if (closingDown) return;
+        for (Conn c : liveReceivers) {
+            WebSocket ws = c.ws;
+            if (ws != null && !ws.isOutputClosed()) {
+                try { ws.sendText("{\"op\":\"ping\"}", true); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     static void closeAll() {
+        closingDown = true;
         try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
             for (Conn c : allConns) {
                 exec.submit(() -> {
@@ -342,6 +359,21 @@ public class JsonWsLoadTest {
             }
             webSocket.request(1);
             return null;
+        }
+
+        @Override
+        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+            if (!closingDown) {
+                unexpectedCloses.incrementAndGet();
+            }
+            return null;
+        }
+
+        @Override
+        public void onError(WebSocket webSocket, Throwable error) {
+            if (!closingDown) {
+                unexpectedCloses.incrementAndGet();
+            }
         }
     }
 
@@ -442,6 +474,7 @@ public class JsonWsLoadTest {
                   "connsTarget": %d,
                   "connsEstablished": %d,
                   "connectFailures": %d,
+                  "unexpectedCloses": %d,
                   "rooms": %d,
                   "roomSize": %d,
                   "connectMs": %d,
@@ -464,7 +497,7 @@ public class JsonWsLoadTest {
                   "kibPerConnPeak": %.2f
                 }
                 """,
-                conns, established.get(), connectFailures.get(), rooms, roomSize, connectMs,
+                conns, established.get(), connectFailures.get(), unexpectedCloses.get(), rooms, roomSize, connectMs,
                 setupMicros.percentile(0.50) / 1000.0, setupMicros.percentile(0.99) / 1000.0,
                 sent, expected, received, dropped, delivPerSec, p50Ms, p95Ms, p99Ms, maxMs,
                 idleRssMiB, sampler.peakRssMiB, sampler.vmHwmMiB, sampler.peakCpuPct,

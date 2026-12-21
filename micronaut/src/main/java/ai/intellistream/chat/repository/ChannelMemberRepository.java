@@ -42,5 +42,15 @@ public interface ChannelMemberRepository extends CrudRepository<ChannelMember, L
             + "WHERE cm.channel_id = :channelId")
     List<String> findMemberUsernamesByChannelId(Long channelId);
 
+    @Query("SELECT cm.user_id FROM channel_members cm WHERE cm.channel_id = :channelId")
+    List<Long> findUserIdsByChannelId(Long channelId);
+
+    @Query("SELECT cm.user_id, u.username FROM channel_members cm "
+            + "JOIN users u ON u.id = cm.user_id "
+            + "WHERE cm.channel_id = :channelId "
+            + "AND u.suspended_at IS NULL "
+            + "AND (CASE WHEN cm.notify_level = 'DEFAULT' THEN u.notify_default ELSE cm.notify_level END) <> 'NONE'")
+    List<UnmutedMemberRow> findUnmutedMembersByChannelId(Long channelId);
+
     void deleteByChannelIdAndUserId(Long channelId, Long userId);
 }

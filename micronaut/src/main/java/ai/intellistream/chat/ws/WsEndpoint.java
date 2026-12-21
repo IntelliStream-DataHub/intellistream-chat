@@ -25,6 +25,8 @@ import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.security.UnauthenticatedException;
+import ai.intellistream.chat.service.PresenceService;
+import ai.intellistream.chat.service.PresenceTracker;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.http.server.netty.NettyHttpRequest;
@@ -43,6 +45,7 @@ import io.micronaut.websocket.annotation.OnMessage;
 import io.micronaut.websocket.annotation.OnOpen;
 import io.micronaut.websocket.annotation.ServerWebSocket;
 import io.netty.channel.Channel;
+import jakarta.inject.Inject;
 import jakarta.inject.Named;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -63,8 +66,8 @@ import java.util.concurrent.ExecutorService;
  *       ({@code @ExecuteOn(TaskExecutors.BLOCKING)}; Micronaut's {@code NettyServerWebSocketHandler}
  *       buffers up to 256 early inbound frames while {@code @OnOpen} completes).</li>
  *   <li>Serializes {@code sub}, {@code unsub}, and blocking {@code send} per client on a bounded
- *       FIFO queue ({@link WsClient#MAX_PENDING_SERIAL_TASKS}) so {@code unsub} can never overtake
- *       an earlier in-flight {@code sub}.</li>
+ *       FIFO queue (512 pending {@code sub}/{@code unsub}, 64 pending blocking {@code send} counted
+ *       independently) so {@code unsub} can never overtake an earlier in-flight {@code sub}.</li>
  * </ul>
  */
 @ServerWebSocket("/ws")
@@ -82,19 +85,49 @@ public class WsEndpoint {
     private final WsInboundGate gate;
     private final JsonMapper jsonMapper;
     private final ExecutorService blockingExecutor;
+    private final @Nullable PresenceTracker presenceTracker;
+    private final @Nullable PresenceService presenceService;
+    private final @Nullable PresenceBroadcaster presenceBroadcaster;
+    private final @Nullable PresenceSweepScheduler presenceSweepScheduler;
 
+    @Inject
     public WsEndpoint(CurrentUser currentUser,
                       SuspensionRegistry suspensions,
                       WsHub hub,
                       WsInboundGate gate,
                       JsonMapper jsonMapper,
-                      @Named(TaskExecutors.BLOCKING) ExecutorService blockingExecutor) {
+                      @Named(TaskExecutors.BLOCKING) ExecutorService blockingExecutor,
+                      @Nullable PresenceTracker presenceTracker,
+                      @Nullable PresenceService presenceService,
+                      @Nullable PresenceBroadcaster presenceBroadcaster,
+                      @Nullable PresenceSweepScheduler presenceSweepScheduler) {
         this.currentUser = currentUser;
         this.suspensions = suspensions;
         this.hub = hub;
         this.gate = gate;
         this.jsonMapper = jsonMapper;
         this.blockingExecutor = blockingExecutor;
+        this.presenceTracker = presenceTracker;
+        this.presenceService = presenceService;
+        this.presenceBroadcaster = presenceBroadcaster;
+        this.presenceSweepScheduler = presenceSweepScheduler;
+        if (presenceBroadcaster != null) {
+            hub.setOfflineListener(client -> {
+                if (presenceSweepScheduler != null) {
+                    presenceSweepScheduler.clearAnnounced(client.username());
+                }
+                presenceBroadcaster.publish(client.username());
+            });
+        }
+    }
+
+    public WsEndpoint(CurrentUser currentUser,
+                      SuspensionRegistry suspensions,
+                      WsHub hub,
+                      WsInboundGate gate,
+                      JsonMapper jsonMapper,
+                      ExecutorService blockingExecutor) {
+        this(currentUser, suspensions, hub, gate, jsonMapper, blockingExecutor, null, null, null, null);
     }
 
     @OnOpen
@@ -127,12 +160,23 @@ public class WsEndpoint {
             return;
         }
         Instant lastInputAt = parseIdleInstant(request.getParameters().get("idleMs"));
+        Instant now = Instant.now();
+        boolean wasIdle = presenceTracker != null && presenceService != null
+                && presenceTracker.isIdle(user.username(), presenceService.awayThreshold(), now);
         WsClient client = new WsClient(session, nettyChannel, user, lastInputAt);
-        hub.register(client);
+        boolean cameOnline = hub.register(client);
         // Guard against a concurrent close that fired onClose before register() completed.
         if (!session.isOpen() || (nettyChannel != null && !nettyChannel.isActive())) {
             hub.unregister(client);
             return;
+        }
+        boolean nowActive = presenceTracker == null || presenceService == null
+                || !presenceTracker.isIdle(user.username(), presenceService.awayThreshold(), now);
+        if ((cameOnline || (wasIdle && nowActive)) && presenceBroadcaster != null) {
+            if (presenceSweepScheduler != null) {
+                presenceSweepScheduler.clearAnnounced(user.username());
+            }
+            presenceBroadcaster.publish(user.username());
         }
         log.debug("WS session {} opened for user={} on thread={} (virtual={})",
                 session.getId(), user.username(), Thread.currentThread().getName(), Thread.currentThread().isVirtual());
@@ -164,16 +208,33 @@ public class WsEndpoint {
                 }
             }
             case "unsub" -> {
-                if (!client.runInlineOrEnqueueSerial(blockingExecutor, () -> gate.handleUnsubscribe(client, frame))) {
+                if ((frame.dest() != null && frame.dest().length() > WsInboundGate.MAX_SUBSCRIPTION_STRING_LEN)
+                        || (frame.id() != null && frame.id().length() > WsInboundGate.MAX_SUBSCRIPTION_STRING_LEN)) {
+                    hub.sendTextOrEvict(client, WsHub.buildErrorFrame("forbidden", "Invalid unsubscribe target"));
+                    return;
+                }
+                WsFrame slim = new WsFrame("unsub", frame.id(), frame.dest(), null, null, null);
+                if (!client.runInlineOrEnqueueSerial(blockingExecutor, () -> gate.handleUnsubscribe(client, slim),
+                        WsClient.MAX_PENDING_SUB_TASKS)) {
                     hub.evictSlowConsumer(client);
                 }
             }
             case "sub" -> {
+                // Validate string lengths and drop any unused body BEFORE enqueueing so 512 queued
+                // subscribe frames can never pin megabytes of payload memory on one socket.
+                if (frame.dest() == null || frame.dest().isBlank()
+                        || frame.dest().length() > WsInboundGate.MAX_SUBSCRIPTION_STRING_LEN
+                        || (frame.id() != null && frame.id().length() > WsInboundGate.MAX_SUBSCRIPTION_STRING_LEN)) {
+                    hub.sendTextOrEvict(client, WsHub.buildErrorFrame("forbidden", "Invalid subscription target"));
+                    return;
+                }
+                WsFrame slim = new WsFrame("sub", frame.id(), frame.dest(), frame.ack(), null, null);
                 boolean queued;
-                if (gate.requiresBlockingForSubscribe(frame.dest())) {
-                    queued = client.enqueueSerial(blockingExecutor, () -> dispatchSubscribe(client, frame));
+                if (gate.requiresBlockingForSubscribe(slim.dest())) {
+                    queued = client.enqueueSerialSub(blockingExecutor, () -> dispatchSubscribe(client, slim));
                 } else {
-                    queued = client.runInlineOrEnqueueSerial(blockingExecutor, () -> dispatchSubscribe(client, frame));
+                    queued = client.runInlineOrEnqueueSerial(blockingExecutor, () -> dispatchSubscribe(client, slim),
+                            WsClient.MAX_PENDING_SUB_TASKS);
                 }
                 if (!queued) {
                     hub.evictSlowConsumer(client);
@@ -191,7 +252,7 @@ public class WsEndpoint {
                     return;
                 }
                 if (handler.isBlocking()) {
-                    if (!client.enqueueSerial(blockingExecutor, () -> dispatchSend(client, handler, frame))) {
+                    if (!client.enqueueSerialSend(blockingExecutor, () -> dispatchSend(client, handler, frame))) {
                         hub.evictSlowConsumer(client);
                     }
                 } else {

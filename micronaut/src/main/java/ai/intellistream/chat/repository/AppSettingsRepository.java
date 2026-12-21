@@ -17,10 +17,16 @@
 package ai.intellistream.chat.repository;
 
 import ai.intellistream.chat.domain.AppSettings;
+import io.micronaut.data.annotation.Query;
 import io.micronaut.data.jdbc.annotation.JdbcRepository;
 import io.micronaut.data.model.query.builder.sql.Dialect;
 import io.micronaut.data.repository.CrudRepository;
 
+import java.util.Optional;
+
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface AppSettingsRepository extends CrudRepository<AppSettings, Short> {
+
+    @Query("SELECT * FROM app_settings WHERE id = :id FOR UPDATE")
+    Optional<AppSettings> findByIdForUpdate(Short id);
 }

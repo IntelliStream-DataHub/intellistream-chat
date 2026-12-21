@@ -1,5 +1,8 @@
 # Benchmark environment only (MICRONAUT_ENVIRONMENTS=bench). Never activate in production.
 micronaut:
+  security:
+    oauth2:
+      enabled: false
   server:
     host: ${SERVER_ADDRESS:127.0.0.1}
     port: ${SERVER_PORT:8090}

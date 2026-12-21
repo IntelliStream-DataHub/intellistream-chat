@@ -40,14 +40,16 @@ import java.util.concurrent.TimeUnit;
  * Compact per-connection state held by {@link WsHub}. Stores the Netty {@link Channel} directly
  * for zero-copy {@code retainedDuplicate()} room fan-out, tracks active subscriptions up to
  * {@link #MAX_ACTIVE_SUBSCRIPTIONS}, embeds a primitive sliding-window subscribe rate limiter,
- * and provides a lazily-allocated bounded FIFO serial queue ({@link #MAX_PENDING_SERIAL_TASKS})
- * so {@code sub}/{@code unsub}/blocking {@code send} frames never overtake each other.
+ * and provides a lazily-allocated bounded FIFO serial queue (up to {@link #MAX_PENDING_SUB_TASKS}
+ * pending {@code sub}/{@code unsub} frames and {@link #MAX_PENDING_SEND_TASKS} pending blocking
+ * {@code send} frames counted independently) so frames never overtake each other.
  */
 public final class WsClient {
 
     public static final int MAX_ACTIVE_SUBSCRIPTIONS = 512;
     public static final int SUBSCRIBE_LIMIT_PER_MIN = 2000;
-    public static final int MAX_PENDING_SERIAL_TASKS = 64;
+    public static final int MAX_PENDING_SEND_TASKS = 64;
+    public static final int MAX_PENDING_SUB_TASKS = MAX_ACTIVE_SUBSCRIPTIONS;
     private static final long SUBSCRIBE_WINDOW_NANOS = Duration.ofMinutes(1).toNanos();
 
     private final String sessionId;
@@ -71,8 +73,12 @@ public final class WsClient {
     private final Map<String, Integer> refCountByInternalDest = new HashMap<>(8);
 
     // Bounded FIFO serial execution queue (guarded by `serialLock`, allocated lazily)
+    private record QueuedTask(Runnable runnable, boolean isSend) {}
+
     private final Object serialLock = new Object();
-    private @Nullable ArrayDeque<Runnable> pendingSerial;
+    private @Nullable ArrayDeque<QueuedTask> pendingSerial;
+    private int pendingSendCount;
+    private int pendingSubCount;
     private boolean drainingSerial;
     private boolean serialClosed;
 
@@ -153,6 +159,18 @@ public final class WsClient {
      * {@code executor} (virtual threads). Returns {@code false} if closed or queue is full.
      */
     public boolean enqueueSerial(ExecutorService executor, Runnable task) {
+        return enqueueSerial(executor, task, MAX_PENDING_SUB_TASKS, false);
+    }
+
+    public boolean enqueueSerialSend(ExecutorService executor, Runnable task) {
+        return enqueueSerial(executor, task, MAX_PENDING_SEND_TASKS, true);
+    }
+
+    public boolean enqueueSerialSub(ExecutorService executor, Runnable task) {
+        return enqueueSerial(executor, task, MAX_PENDING_SUB_TASKS, false);
+    }
+
+    private boolean enqueueSerial(ExecutorService executor, Runnable task, int maxPending, boolean isSend) {
         boolean startDrain = false;
         synchronized (serialLock) {
             if (serialClosed) {
@@ -161,10 +179,16 @@ public final class WsClient {
             if (pendingSerial == null) {
                 pendingSerial = new ArrayDeque<>(4);
             }
-            if (pendingSerial.size() >= MAX_PENDING_SERIAL_TASKS) {
+            int currentBucket = isSend ? pendingSendCount : pendingSubCount;
+            if (currentBucket >= maxPending) {
                 return false;
             }
-            pendingSerial.addLast(task);
+            pendingSerial.addLast(new QueuedTask(task, isSend));
+            if (isSend) {
+                pendingSendCount++;
+            } else {
+                pendingSubCount++;
+            }
             if (!drainingSerial) {
                 drainingSerial = true;
                 startDrain = true;
@@ -176,6 +200,8 @@ public final class WsClient {
             } catch (Throwable rejected) {
                 synchronized (serialLock) {
                     drainingSerial = false;
+                    pendingSendCount = 0;
+                    pendingSubCount = 0;
                     if (pendingSerial != null) {
                         pendingSerial.clear();
                     }
@@ -192,21 +218,25 @@ public final class WsClient {
      * so it can never overtake an earlier in-flight {@code sub} or {@code send}.
      */
     public boolean runInlineOrEnqueueSerial(ExecutorService executor, Runnable task) {
+        return runInlineOrEnqueueSerial(executor, task, MAX_PENDING_SUB_TASKS);
+    }
+
+    public boolean runInlineOrEnqueueSerial(ExecutorService executor, Runnable task, int maxPending) {
         synchronized (serialLock) {
             if (serialClosed) {
                 return false;
             }
             if (!drainingSerial && (pendingSerial == null || pendingSerial.isEmpty())) {
-                // Reserve the serial slot while running inline so a concurrent task queues behind us.
                 drainingSerial = true;
             } else {
                 if (pendingSerial == null) {
                     pendingSerial = new ArrayDeque<>(4);
                 }
-                if (pendingSerial.size() >= MAX_PENDING_SERIAL_TASKS) {
+                if (pendingSubCount >= maxPending) {
                     return false;
                 }
-                pendingSerial.addLast(task);
+                pendingSerial.addLast(new QueuedTask(task, false));
+                pendingSubCount++;
                 return true;
             }
         }
@@ -226,6 +256,8 @@ public final class WsClient {
                 } catch (Throwable rejected) {
                     synchronized (serialLock) {
                         drainingSerial = false;
+                        pendingSendCount = 0;
+                        pendingSubCount = 0;
                         if (pendingSerial != null) {
                             pendingSerial.clear();
                         }
@@ -239,16 +271,21 @@ public final class WsClient {
 
     private void drainSerialLoop() {
         while (true) {
-            Runnable next;
+            QueuedTask next;
             synchronized (serialLock) {
                 if (serialClosed || pendingSerial == null || pendingSerial.isEmpty()) {
                     drainingSerial = false;
                     return;
                 }
                 next = pendingSerial.pollFirst();
+                if (next.isSend()) {
+                    pendingSendCount = Math.max(0, pendingSendCount - 1);
+                } else {
+                    pendingSubCount = Math.max(0, pendingSubCount - 1);
+                }
             }
             try {
-                next.run();
+                next.runnable().run();
             } catch (Throwable ignored) {
                 // Individual tasks handle and report their own errors to the client.
             }
@@ -345,6 +382,8 @@ public final class WsClient {
     synchronized Set<String> markClosedAndDrainDestinations() {
         synchronized (serialLock) {
             serialClosed = true;
+            pendingSendCount = 0;
+            pendingSubCount = 0;
             if (pendingSerial != null) {
                 pendingSerial.clear();
             }

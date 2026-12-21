@@ -17,6 +17,7 @@
 package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.moderation.AccountSuspendedException;
+import ai.intellistream.chat.moderation.SuspensionEnforcementFilter;
 import ai.intellistream.chat.security.AccessDeniedException;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
@@ -53,8 +54,8 @@ public class ApiExceptionHandler {
     }
 
     @Error(global = true, exception = AccountSuspendedException.class)
-    public HttpResponse<ErrorBody> suspended(HttpRequest<?> req, AccountSuspendedException ex) {
-        return HttpResponse.status(HttpStatus.FORBIDDEN).body(new ErrorBody("Account suspended"));
+    public HttpResponse<String> suspended(HttpRequest<?> req, AccountSuspendedException ex) {
+        return SuspensionEnforcementFilter.denyResponse(req.getPath());
     }
 
     @Error(global = true, exception = RateLimitExceededException.class)

@@ -16,20 +16,47 @@
 
 package ai.intellistream.chat.integration;
 
+import ai.intellistream.chat.domain.Channel;
+import ai.intellistream.chat.domain.ChannelMember;
+import ai.intellistream.chat.domain.ChannelRole;
+import ai.intellistream.chat.domain.ChannelType;
+import ai.intellistream.chat.domain.Message;
+import ai.intellistream.chat.domain.NotificationLevel;
+import ai.intellistream.chat.domain.PresenceKind;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.SuspensionRegistry;
+import ai.intellistream.chat.repository.ChannelMemberRepository;
+import ai.intellistream.chat.repository.ChannelRepository;
+import ai.intellistream.chat.repository.MessageMentionRepository;
+import ai.intellistream.chat.repository.MessageRepository;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.ApiKeyAuthenticationFetcher;
+import ai.intellistream.chat.security.BearerJwtAuthenticationFactory;
 import ai.intellistream.chat.security.CsrfProtectionFilter;
+import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.KeycloakOpenIdAuthenticationMapper;
+import ai.intellistream.chat.security.KeycloakRolesFinder;
+import ai.intellistream.chat.security.UnauthenticatedException;
 import ai.intellistream.chat.service.ApiKeyService;
+import ai.intellistream.chat.service.AppSettingsService;
+import ai.intellistream.chat.service.MentionService;
+import ai.intellistream.chat.service.PresenceService;
 import ai.intellistream.chat.service.UserService;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.http.HttpStatus;
+import io.micronaut.http.MediaType;
 import io.micronaut.http.client.HttpClient;
 import io.micronaut.http.client.annotation.Client;
 import io.micronaut.http.client.exceptions.HttpClientResponseException;
 import io.micronaut.http.cookie.Cookie;
+import io.micronaut.json.JsonMapper;
+import io.micronaut.security.authentication.Authentication;
+import io.micronaut.security.oauth2.endpoint.token.response.OpenIdAuthenticationMapper;
+import io.micronaut.security.oauth2.endpoint.token.response.OpenIdClaims;
+import io.micronaut.security.oauth2.endpoint.token.response.OpenIdTokenResponse;
+import io.micronaut.security.token.jwt.validator.JwtAuthenticationFactory;
+import io.micronaut.transaction.SynchronousTransactionManager;
 import io.micronaut.test.extensions.junit5.annotation.MicronautTest;
 import io.micronaut.test.support.TestPropertyProvider;
 import jakarta.inject.Inject;
@@ -68,15 +95,28 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                 "datasources.default.url", POSTGRES.getJdbcUrl(),
                 "datasources.default.username", POSTGRES.getUsername(),
                 "datasources.default.password", POSTGRES.getPassword(),
-                "ichat.security.keycloak.issuer-uri", "http://localhost:8081/realms/ichat-realm"
+                "ichat.security.keycloak.issuer-uri", "http://localhost:8081/realms/ichat-realm",
+                "micronaut.security.oauth2.clients.keycloak.client-secret", "test-oidc-secret"
         );
     }
 
+    @Inject io.micronaut.runtime.server.EmbeddedServer server;
     @Inject @Client("/") HttpClient client;
     @Inject UserRepository users;
     @Inject UserService userService;
     @Inject ApiKeyService apiKeys;
     @Inject SuspensionRegistry suspensions;
+    @Inject JwtAuthenticationFactory jwtAuthenticationFactory;
+    @Inject OpenIdAuthenticationMapper openIdAuthenticationMapper;
+    @Inject AppSettingsService appSettings;
+    @Inject PresenceService presenceService;
+    @Inject MentionService mentionService;
+    @Inject ChannelRepository channels;
+    @Inject ChannelMemberRepository channelMembers;
+    @Inject MessageRepository messages;
+    @Inject MessageMentionRepository messageMentions;
+    @Inject SynchronousTransactionManager<java.sql.Connection> txManager;
+    @Inject JsonMapper jsonMapper;
 
     @AfterEach
     void tearDown() {
@@ -84,7 +124,60 @@ class SecurityBoundaryIT implements TestPropertyProvider {
     }
 
     @Test
-    void apiKeysAuthenticateWithoutAdminPrivilegesEnforceSuspensionCsrfAndTwoTierRateLimits() {
+    void apiKeysAuthenticateWithoutAdminPrivilegesEnforceSuspensionCsrfAndTwoTierRateLimits() throws Exception {
+        // Verify @Replaces(DefaultJwtAuthenticationFactory) and @Replaces(DefaultOpenIdAuthenticationMapper) are active
+        assertThat(jwtAuthenticationFactory).isInstanceOf(BearerJwtAuthenticationFactory.class);
+        assertThat(openIdAuthenticationMapper).isInstanceOf(KeycloakOpenIdAuthenticationMapper.class);
+
+        // Verify KeycloakOpenIdAuthenticationMapper maps realm_access.roles -> ROLE_ADMIN and preserves `sub`
+        OpenIdClaims mockClaims = org.mockito.Mockito.mock(OpenIdClaims.class);
+        org.mockito.Mockito.when(mockClaims.getSubject()).thenReturn("oidc-sub-admin-1");
+        org.mockito.Mockito.when(mockClaims.getClaims()).thenReturn(Map.of(
+                "sub", "oidc-sub-admin-1",
+                "preferred_username", "oidcadm",
+                "email", "oidcadm@example.test",
+                "email_verified", true,
+                "realm_access", Map.of("roles", List.of("ichat-admin"))));
+        var oidcFuture = new java.util.concurrent.CompletableFuture<io.micronaut.security.authentication.AuthenticationResponse>();
+        openIdAuthenticationMapper.createAuthenticationResponse(
+                "keycloak", new OpenIdTokenResponse(), mockClaims, null)
+                .subscribe(new org.reactivestreams.Subscriber<>() {
+                    @Override public void onSubscribe(org.reactivestreams.Subscription s) { s.request(1); }
+                    @Override public void onNext(io.micronaut.security.authentication.AuthenticationResponse r) { oidcFuture.complete(r); }
+                    @Override public void onError(Throwable t) { oidcFuture.completeExceptionally(t); }
+                    @Override public void onComplete() {}
+                });
+        var oidcResp = oidcFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        assertThat(oidcResp).isNotNull();
+        assertThat(oidcResp.isAuthenticated()).isTrue();
+        var mappedAuth = oidcResp.getAuthentication().orElseThrow();
+        assertThat(mappedAuth.getRoles()).contains(KeycloakRolesFinder.ROLE_ADMIN);
+        assertThat(mappedAuth.getAttributes().get("sub")).isEqualTo("oidc-sub-admin-1");
+        assertThat(CurrentUser.isWorkspaceAdmin(mappedAuth)).isTrue();
+
+        // CurrentUser.claimsOf fails closed when immutable `sub` claim is missing
+        assertThatThrownBy(() -> CurrentUser.claimsOf(Authentication.build("alice", List.of("ROLE_USER"))))
+                .isInstanceOf(UnauthenticatedException.class);
+
+        // Login redirect points to Micronaut OAuth2 Keycloak login endpoint without hitting Keycloak
+        var noRedirectClient = java.net.http.HttpClient.newBuilder()
+                .followRedirects(java.net.http.HttpClient.Redirect.NEVER).build();
+        var loginResp = noRedirectClient.send(
+                java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + server.getPort() + "/login")).GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.discarding());
+        assertThat(loginResp.statusCode()).isEqualTo(303);
+        assertThat(loginResp.headers().firstValue("Location")).contains("/oauth2/authorization/keycloak");
+
+        // Following /oauth2/authorization/keycloak redirects to Keycloak's authorization URL (zero startup discovery)
+        var oauthResp = noRedirectClient.send(
+                java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + server.getPort() + "/oauth2/authorization/keycloak")).GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.discarding());
+        assertThat(oauthResp.statusCode()).isIn(302, 303);
+        assertThat(oauthResp.headers().firstValue("Location").orElse(""))
+                .startsWith("http://localhost:8081/realms/ichat-realm/protocol/openid-connect/auth");
+
         // Anonymous /api/session succeeds and issues SameSite=Strict XSRF-TOKEN cookie
         var sessResp = client.toBlocking().exchange(HttpRequest.GET("/api/session"), String.class);
         assertThat(sessResp.code()).isEqualTo(HttpStatus.OK.getCode());
@@ -141,6 +234,54 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                         .header(CsrfProtectionFilter.HEADER_NAME, "valid-csrf-token"),
                 String.class);
         assertThat(csrfOk.code()).isEqualTo(HttpStatus.OK.getCode());
+
+        // HTML form POST carrying _csrf form parameter matching XSRF-TOKEN cookie also passes (e.g. POST /logout)
+        var formCsrfOk = client.toBlocking().exchange(
+                HttpRequest.POST("/api/test-csrf/form", Map.of("_csrf", "form-csrf-tok"))
+                        .contentType(MediaType.APPLICATION_FORM_URLENCODED_TYPE)
+                        .cookie(Cookie.of(CsrfProtectionFilter.COOKIE_NAME, "form-csrf-tok")),
+                String.class);
+        assertThat(formCsrfOk.code()).isEqualTo(HttpStatus.OK.getCode());
+
+        // Missing, mismatched, malformed percent-encoded, and >64 KiB form CSRF POSTs all return 403
+        for (String badFormBody : List.of("other=1", "_csrf=wrong-tok", "_csrf=%ZZbad",
+                "_csrf=form-csrf-tok&pad=" + "x".repeat(70_000))) {
+            assertThatThrownBy(() -> client.toBlocking().exchange(
+                    HttpRequest.POST("/api/test-csrf/form", badFormBody)
+                            .contentType(MediaType.APPLICATION_FORM_URLENCODED_TYPE)
+                            .cookie(Cookie.of(CsrfProtectionFilter.COOKIE_NAME, "form-csrf-tok")),
+                    String.class))
+                    .isInstanceOf(HttpClientResponseException.class)
+                    .satisfies(ex -> assertThat(((HttpClientResponseException) ex).getStatus().getCode()).isEqualTo(403));
+        }
+
+        // Real startup fails fast via OidcClientSecretCheck when OIDC is enabled and client-secret is blank
+        assertThatThrownBy(() -> {
+            try (var ctx = io.micronaut.context.ApplicationContext.run(Map.of(
+                    "datasources.default.url", POSTGRES.getJdbcUrl(),
+                    "datasources.default.username", POSTGRES.getUsername(),
+                    "datasources.default.password", POSTGRES.getPassword(),
+                    "ichat.security.keycloak.issuer-uri", "http://localhost:8081/realms/ichat-realm",
+                    "micronaut.security.oauth2.enabled", "true",
+                    "micronaut.security.oauth2.clients.keycloak.client-secret", "   "))) {
+                ctx.getBean(ai.intellistream.chat.security.OidcClientSecretCheck.class);
+            }
+        }).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("KEYCLOAK_CLIENT_SECRET");
+
+        // POST /logout with authenticated principal redirects (303) to Keycloak end-session endpoint
+        var logoutResp = noRedirectClient.send(
+                java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + server.getPort() + "/logout"))
+                        .header("Authorization", "Bearer " + created.rawToken())
+                        .POST(java.net.http.HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                java.net.http.HttpResponse.BodyHandlers.discarding());
+        assertThat(logoutResp.statusCode()).isEqualTo(303);
+        assertThat(logoutResp.headers().firstValue("Location").orElse(""))
+                .startsWith("http://localhost:8081/realms/ichat-realm/protocol/openid-connect/logout")
+                .contains("client_id=ichat-client")
+                .contains("post_logout_redirect_uri=");
 
         // Exhausting 30 bogus attempts on ONE prefix from a NAT IP returns 429 on attempt 31...
         String badKey = "ichat_BADPREFIX1" + "a".repeat(33);
@@ -200,13 +341,81 @@ class SecurityBoundaryIT implements TestPropertyProvider {
         suspensions.seedFromDatabase();
         assertThat(suspensions.isSuspended(admin.id())).isFalse();
 
-        // Suspending via in-memory registry also immediately blocks their active API key with 403
+        // Suspending via in-memory registry also immediately blocks their active API key with 403,
+        // sets Cache-Control: no-store, returns structured {code:"account_suspended"}, and still
+        // allows /actuator/health (ALWAYS_ALLOWED list).
         suspensions.suspend(admin);
         assertThatThrownBy(() -> client.toBlocking().exchange(
                 HttpRequest.GET("/api/me").bearerAuth(created.rawToken()), String.class))
                 .isInstanceOf(HttpClientResponseException.class)
-                .satisfies(ex -> assertThat(((HttpClientResponseException) ex).getStatus().getCode()).isEqualTo(403));
+                .satisfies(ex -> {
+                    var resp = ((HttpClientResponseException) ex).getResponse();
+                    assertThat(resp.code()).isEqualTo(403);
+                    assertThat(resp.header(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+                    assertThat(resp.getBody(String.class).orElse("")).contains("\"code\":\"account_suspended\"");
+                });
+        var healthWhileSuspended = client.toBlocking().exchange(
+                HttpRequest.GET("/actuator/health").bearerAuth(created.rawToken()), String.class);
+        assertThat(healthWhileSuspended.code()).isEqualTo(200);
+
+        // Non-API browser route returns HTML 403 with Cache-Control: no-store
+        assertThatThrownBy(() -> client.toBlocking().exchange(
+                HttpRequest.GET("/test-page").bearerAuth(created.rawToken()), String.class))
+                .isInstanceOf(HttpClientResponseException.class)
+                .satisfies(ex -> {
+                    var resp = ((HttpClientResponseException) ex).getResponse();
+                    assertThat(resp.code()).isEqualTo(403);
+                    assertThat(resp.header(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+                    assertThat(resp.getContentType().map(MediaType::toString).orElse("")).contains("text/html");
+                    assertThat(resp.getBody(String.class).orElse("")).contains("<h1>Account suspended</h1>");
+                });
         suspensions.unsuspend(admin);
+
+        // AppSettingsService + PresenceService wire contract + manual override while offline
+        var updatedTitle = appSettings.updateTitle("IntelliStream MN5");
+        assertThat(appSettings.current().title()).isEqualTo("IntelliStream MN5");
+        assertThat(updatedTitle.title()).isEqualTo("IntelliStream MN5");
+
+        var statusDto = presenceService.setStatus(admin, "🚀", "Shipping MN5", null);
+        assertThat(statusDto.statusEmoji()).isEqualTo("🚀");
+        assertThat(statusDto.statusText()).isEqualTo("Shipping MN5");
+        String statusJson = jsonMapper.writeValueAsString(statusDto);
+        assertThat(statusJson).contains("\"statusEmoji\":\"🚀\"").contains("\"statusText\":\"Shipping MN5\"");
+
+        // Manual override (DND / OFFLINE) wins even when disconnected, online == (kind == ACTIVE),
+        // and no `manual` field is exposed on the wire so manual OFFLINE is indistinguishable from real offline.
+        var dndDto = presenceService.setKind(admin, PresenceKind.DND);
+        assertThat(dndDto.kind()).isEqualTo(PresenceKind.DND);
+        assertThat(dndDto.online()).isFalse();
+        assertThat(jsonMapper.writeValueAsString(dndDto)).doesNotContain("\"manual\"");
+
+        // MentionService: private channel never leaks mentions to outsiders AND @channel excludes
+        // both explicit channel NONE mutes AND untouched DEFAULT memberships whose account default is NONE
+        var memberUser = users.save(User.createNew("sub-m-member", "mmember", "mmember@example.test", true, "Member", false));
+        var mutedUser = users.save(User.createNew("sub-m-muted", "mmuted", "mmuted@example.test", true, "Muted", false));
+        var defaultMutedBase = User.createNew("sub-m-defmuted", "mdefmuted", "mdefmuted@example.test", true, "DefMuted", false);
+        var defaultMutedUser = users.save(new User(null, defaultMutedBase.subject(), defaultMutedBase.username(),
+                defaultMutedBase.email(), defaultMutedBase.emailVerified(), defaultMutedBase.displayName(),
+                defaultMutedBase.createdAt(), defaultMutedBase.theme(), defaultMutedBase.tutorialDismissed(),
+                defaultMutedBase.zoneId(), defaultMutedBase.oidcZoneId(), defaultMutedBase.detectedZoneId(),
+                defaultMutedBase.hourCycle(), defaultMutedBase.dateStyle(), defaultMutedBase.zonePromptDismissed(),
+                NotificationLevel.NONE, defaultMutedBase.notifyDmDefault(), defaultMutedBase.emailNotifyEnabled(),
+                defaultMutedBase.emailNotifyDelayMinutes(), defaultMutedBase.emailNotifyRepeatMinutes(),
+                null, null, null, null, false, null, null, null));
+        var outsiderUser = users.save(User.createNew("sub-m-out", "moutsider", "moutsider@example.test", true, "Outsider", false));
+        var privChannel = channels.save(Channel.createNew("priv-mentions", "priv-mentions", null, ChannelType.PRIVATE, admin.id()));
+        channelMembers.save(ChannelMember.createNew(privChannel.id(), admin.id(), ChannelRole.ADMIN));
+        channelMembers.save(ChannelMember.createNew(privChannel.id(), memberUser.id(), ChannelRole.MEMBER));
+        channelMembers.save(ChannelMember.createNew(privChannel.id(), defaultMutedUser.id(), ChannelRole.MEMBER));
+        channelMembers.save(new ChannelMember(null, privChannel.id(), mutedUser.id(), ChannelRole.MEMBER,
+                java.time.Instant.now(), NotificationLevel.NONE, false, null, null, null, null, null));
+        var msg = messages.save(Message.createNew(privChannel.id(), admin.id(),
+                "Hey @mmember @moutsider @channel", null));
+        java.util.Set<Long> mentionedIds = txManager.executeWrite(st ->
+                mentionService.recordChannelMentions(msg.id(), privChannel, admin.id(), msg.bodyMarkdown()));
+        assertThat(mentionedIds).containsExactly(memberUser.id());
+        assertThat(messageMentions.findByMessageId(msg.id()).stream().map(m -> m.userId()).toList())
+                .containsExactly(memberUser.id());
 
         // Revoking the key immediately yields 401
         apiKeys.revoke(admin.id(), created.key().id());

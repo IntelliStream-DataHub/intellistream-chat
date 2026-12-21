@@ -64,6 +64,9 @@ public interface UserRepository extends CrudRepository<User, Long> {
     @Query("UPDATE users SET last_active_at = :at WHERE id = :id")
     void touchLastActive(Long id, Instant at);
 
+    @Query("SELECT * FROM users WHERE lower(username) IN (:lowerUsernames)")
+    List<User> findByLowerUsernameIn(Collection<String> lowerUsernames);
+
     @Query("UPDATE users SET suspended_at = :suspendedAt, suspension_note = :note, suspended_by = :suspendedBy "
             + "WHERE id = :id")
     void updateSuspension(Long id, @Nullable Instant suspendedAt, @Nullable String note, @Nullable Long suspendedBy);

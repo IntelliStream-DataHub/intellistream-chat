@@ -61,6 +61,7 @@ public class JdbcWsRoomAuthorizer implements WsRoomAuthorizer {
 
     @Override
     public void requireChannelRead(long channelId, User user) {
+        long versionBeforeRead = accessCache.currentVersion();
         var channel = accessCache.channel(channelId, id -> txManager.executeRead(status ->
                 channels.findById(id).orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + id))));
         if (channel.type() == ChannelType.PUBLIC) {
@@ -72,7 +73,6 @@ public class JdbcWsRoomAuthorizer implements WsRoomAuthorizer {
         if (accessCache.hasWriteAccess(channelId, user.id())) {
             return;
         }
-        long versionBeforeRead = accessCache.currentVersion();
         boolean isMember = txManager.executeRead(status ->
                 channelMembers.existsByChannelIdAndUserId(channelId, user.id()));
         if (!isMember) {

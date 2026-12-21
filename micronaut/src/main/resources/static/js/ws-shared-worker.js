@@ -261,7 +261,7 @@ function removePort(port) {
   portMeta.delete(port);
   try { port.close(); } catch (_) { /* ignore */ }
 
-  if (ports.size === 0 && ws && !disconnectTimer) {
+  if (ports.size === 0 && (ws || wantActive) && !disconnectTimer) {
     disconnectTimer = setTimeout(() => {
       disconnectTimer = null;
       if (ports.size === 0) {

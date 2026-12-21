@@ -34,6 +34,20 @@ micronaut:
         http-method: GET
         access:
           - isAnonymous()
+      - pattern: /login
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /login/oauth2/**
+        access:
+          - isAnonymous()
+      - pattern: /logout
+        http-method: POST
+        access:
+          - isAnonymous()
+      - pattern: /oauth2/**
+        access:
+          - isAnonymous()
       - pattern: /js/**
         http-method: GET
         access:
@@ -55,6 +69,39 @@ micronaut:
         enabled: false
       logout:
         enabled: false
+    oauth2:
+      enabled: ${ICHAT_OIDC_ENABLED:true}
+      login-uri: /oauth2/authorization{/provider}
+      callback-uri: /login/oauth2/code{/provider}
+      openid:
+        end-session:
+          redirect-uri: /
+      clients:
+        keycloak:
+          client-id: ${ichat.security.keycloak.client-id}
+          client-secret: ${KEYCLOAK_CLIENT_SECRET:}
+          scopes:
+            - openid
+            - profile
+            - email
+          openid:
+            fetch-configuration: false
+            issuer: ${ichat.security.keycloak.issuer-uri}
+            issuer-identifier: ${ichat.security.keycloak.issuer-uri}
+            jwks-uri: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/certs
+            authorization:
+              url: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/auth
+            token:
+              url: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/token
+            end-session:
+              enabled: true
+              url: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/logout
+    token:
+      jwt:
+        signatures:
+          jwks:
+            keycloak:
+              url: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/certs
   views:
     thymeleaf:
       enabled: true

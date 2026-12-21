@@ -16,11 +16,13 @@
 
 package ai.intellistream.chat.ws;
 
+import ai.intellistream.chat.service.PresenceTracker;
 import io.micronaut.json.JsonMapper;
 import io.micronaut.scheduling.annotation.Scheduled;
 import io.micronaut.websocket.CloseReason;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -35,6 +37,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 
 /**
  * High-throughput, O(1) Netty WebSocket session and subscription hub replacing Spring's STOMP
@@ -56,6 +59,8 @@ public class WsHub {
     static final long READ_IDLE_TIMEOUT_NANOS = Duration.ofSeconds(75).toNanos();
 
     private final JsonMapper jsonMapper;
+    private final @Nullable PresenceTracker presenceTracker;
+    private volatile @Nullable Consumer<WsClient> offlineListener;
 
     private final ConcurrentHashMap<String, WsClient> clientsBySessionId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Set<WsClient>> clientsByUserId = new ConcurrentHashMap<>();
@@ -64,42 +69,83 @@ public class WsHub {
     private final LongAdder droppedSlowConsumerFrames = new LongAdder();
     private final LongAdder slowConsumerEvictions = new LongAdder();
 
-    public WsHub(JsonMapper jsonMapper) {
+    @Inject
+    public WsHub(JsonMapper jsonMapper, PresenceTracker presenceTracker) {
         this.jsonMapper = jsonMapper;
+        this.presenceTracker = presenceTracker;
+    }
+
+    public WsHub(JsonMapper jsonMapper) {
+        this(jsonMapper, null);
+    }
+
+    /** Registers a callback invoked once whenever any removal path transitions a user offline. */
+    public void setOfflineListener(@Nullable Consumer<WsClient> listener) {
+        this.offlineListener = listener;
     }
 
     public long revocationVersion() {
         return revocationVersion.get();
     }
 
-    public void register(WsClient client) {
-        clientsBySessionId.put(client.sessionId(), client);
-        if (client.userId() >= 0) {
-            clientsByUserId.compute(client.userId(), (uid, set) -> {
-                if (set == null) {
-                    set = ConcurrentHashMap.newKeySet(2);
-                }
-                set.add(client);
-                return set;
-            });
+    /**
+     * Registers a live client and updates {@link PresenceTracker} atomically under {@code client}
+     * so a concurrent close/unregister can never leave a ghost online entry in {@link PresenceTracker}.
+     */
+    public boolean register(WsClient client) {
+        synchronized (client) {
+            if (client.isClosed()) {
+                return false;
+            }
+            clientsBySessionId.put(client.sessionId(), client);
+            if (client.userId() >= 0) {
+                clientsByUserId.compute(client.userId(), (uid, set) -> {
+                    if (set == null) {
+                        set = ConcurrentHashMap.newKeySet(2);
+                    }
+                    set.add(client);
+                    return set;
+                });
+            }
+            return presenceTracker != null
+                    && presenceTracker.connect(client.username(), client.sessionId(), client.lastInputAt());
         }
     }
 
-    public void unregister(@Nullable WsClient client) {
-        if (client == null) return;
-        clientsBySessionId.remove(client.sessionId(), client);
-        if (client.userId() >= 0) {
-            clientsByUserId.computeIfPresent(client.userId(), (uid, set) -> {
-                set.remove(client);
-                return set.isEmpty() ? null : set;
-            });
-        }
+    /**
+     * Unregisters a live client, idempotently removes its session from {@link PresenceTracker}, and
+     * notifies {@link #offlineListener} whenever this removal transitioned the user offline (covers
+     * client closes, server evictions, read-idle sweeps, and bans uniformly from one place).
+     */
+    public boolean unregister(@Nullable WsClient client) {
+        if (client == null) return false;
+        boolean wentOffline;
         synchronized (client) {
+            clientsBySessionId.remove(client.sessionId(), client);
+            if (client.userId() >= 0) {
+                clientsByUserId.computeIfPresent(client.userId(), (uid, set) -> {
+                    set.remove(client);
+                    return set.isEmpty() ? null : set;
+                });
+            }
             Set<String> drained = client.markClosedAndDrainDestinations();
             for (String dest : drained) {
                 removeSubscriber(dest, client);
             }
+            wentOffline = presenceTracker != null
+                    && presenceTracker.disconnect(client.username(), client.sessionId());
         }
+        if (wentOffline) {
+            var listener = offlineListener;
+            if (listener != null) {
+                try {
+                    listener.accept(client);
+                } catch (Throwable t) {
+                    log.debug("Offline listener error for user {}: {}", client.username(), t.getMessage());
+                }
+            }
+        }
+        return wentOffline;
     }
 
     public @Nullable WsClient findBySessionId(String sessionId) {
@@ -211,7 +257,7 @@ public class WsHub {
         int closed = 0;
         for (WsClient client : List.copyOf(userClients)) {
             unregister(client);
-            client.close(closeReason);
+            client.closeAndForceDrop(closeReason);
             closed++;
         }
         return closed;
@@ -358,7 +404,8 @@ public class WsHub {
     }
 
     static boolean isEphemeralDestination(String wireDest) {
-        return wireDest != null && wireDest.endsWith("/typing");
+        return wireDest != null
+                && (wireDest.endsWith("/typing") || "/topic/presence".equals(wireDest));
     }
 
     private String serializePayload(Object payload) {

@@ -16,7 +16,10 @@
 
 package ai.intellistream.chat.integration;
 
+import io.micronaut.http.MediaType;
+import io.micronaut.http.annotation.Body;
 import io.micronaut.http.annotation.Controller;
+import io.micronaut.http.annotation.Get;
 import io.micronaut.http.annotation.Post;
 import io.micronaut.security.annotation.Secured;
 import io.micronaut.security.authentication.Authentication;
@@ -24,20 +27,34 @@ import io.micronaut.security.rules.SecurityRule;
 import io.micronaut.serde.annotation.Serdeable;
 import org.jspecify.annotations.Nullable;
 
-/** Test-only POST endpoint used by {@link SecurityBoundaryIT} to exercise CSRF and Bearer isolation. */
-@Controller("/api/test-csrf")
+import java.util.Map;
+
+/** Test-only endpoints used by {@link SecurityBoundaryIT} to exercise CSRF, Bearer isolation, and HTML suspension pages. */
+@Controller
 class TestCsrfProbeController {
 
-    @Post("/open")
+    @Post("/api/test-csrf/open")
     @Secured(SecurityRule.IS_ANONYMOUS)
     public ProbeResult open(@Nullable Authentication auth) {
         return new ProbeResult(true, auth == null ? "anon" : auth.getName());
     }
 
-    @Post("/authed")
+    @Post(value = "/api/test-csrf/form", consumes = MediaType.APPLICATION_FORM_URLENCODED)
+    @Secured(SecurityRule.IS_ANONYMOUS)
+    public ProbeResult form(@Body Map<String, String> body, @Nullable Authentication auth) {
+        return new ProbeResult(true, auth == null ? "anon" : auth.getName());
+    }
+
+    @Post("/api/test-csrf/authed")
     @Secured(SecurityRule.IS_AUTHENTICATED)
     public ProbeResult authed(Authentication auth) {
         return new ProbeResult(true, auth.getName());
+    }
+
+    @Get(value = "/test-page", produces = MediaType.TEXT_HTML)
+    @Secured(SecurityRule.IS_AUTHENTICATED)
+    public String testPage() {
+        return "<html><body>ok</body></html>";
     }
 
     @Serdeable
