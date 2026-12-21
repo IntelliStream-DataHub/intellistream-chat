@@ -4,6 +4,7 @@ micronaut:
   server:
     host: ${SERVER_ADDRESS:127.0.0.1}
     port: ${SERVER_PORT:8080}
+    idle-timeout: 75s
     netty:
       max-initial-line-length: 8192
       max-header-size: 16384

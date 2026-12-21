@@ -43,6 +43,9 @@ micronaut {
 
 // Reuse root Flyway SQL migrations, static files, built Closure Compiler bundles, and Thymeleaf
 // templates during incremental migration so there is a single source of truth.
+// NOTE(Phase 5/8): root :buildAssets currently bundles root's STOMP shared-stomp.js into
+// chat/conversation.bundle.min.js; before Micronaut serves Thymeleaf pages in bundled mode,
+// Phase 5/8 switches the bundle inputs to Micronaut's native JSON-over-WebSocket shared-stomp.js.
 tasks.named<ProcessResources>("processResources") {
     dependsOn(":buildAssets")
     from("../src/main/resources/db/migration") {
@@ -73,6 +76,7 @@ dependencies {
     implementation("io.micronaut:micronaut-http-server-netty")
     implementation("io.micronaut:micronaut-http-client")
     implementation("io.micronaut:micronaut-websocket")
+    compileOnly("io.projectreactor:reactor-core")
     implementation("io.micronaut:micronaut-management")
     implementation("io.micronaut.serde:micronaut-serde-jackson")
     implementation("io.micronaut.validation:micronaut-validation")
@@ -134,5 +138,5 @@ tasks.withType<JavaCompile>().configureEach {
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
     maxHeapSize = "1g"
-    jvmArgs("--enable-native-access=ALL-UNNAMED")
+    jvmArgs("--enable-native-access=ALL-UNNAMED", "-Djdk.httpclient.allowRestrictedHeaders=origin")
 }

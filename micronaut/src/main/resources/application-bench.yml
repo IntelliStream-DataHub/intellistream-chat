@@ -1,0 +1,15 @@
+# Benchmark environment only (MICRONAUT_ENVIRONMENTS=bench). Never activate in production.
+micronaut:
+  server:
+    host: ${SERVER_ADDRESS:127.0.0.1}
+    port: ${SERVER_PORT:8090}
+    netty:
+      child-options:
+        so-keepalive: true
+        tcp-nodelay: true
+
+ichat:
+  ratelimit:
+    enabled: false
+  write-behind:
+    enabled: false
