@@ -42,6 +42,7 @@ public class UserService {
 
     private static final Logger log = LoggerFactory.getLogger(UserService.class);
     private static final Pattern SAFE_USERNAME = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
+    public static final int MAX_INVITE_CANDIDATES = 50;
 
     public record ClaimView(
             String subject,
@@ -197,5 +198,86 @@ public class UserService {
                 .filter(u -> !Objects.equals(u.subject(), subject)
                         && (held == null || !Objects.equals(u.id(), held.id())))
                 .isPresent();
+    }
+
+    @ReadOnly
+    public User requireById(Long id) {
+        return users.findById(id)
+                .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("User not found: " + id));
+    }
+
+    @ReadOnly
+    public User requireByUsername(String username) {
+        if (username == null || username.isBlank()) {
+            throw new IllegalArgumentException("Username is required");
+        }
+        return users.findByUsernameIgnoreCase(username.trim())
+                .orElseThrow(() -> new IllegalArgumentException("Unknown user: " + username.trim()));
+    }
+
+    @ReadOnly
+    public java.util.List<User> findAllByUsernamesIgnoreCase(java.util.Collection<String> lowerUsernames) {
+        if (lowerUsernames == null || lowerUsernames.isEmpty()) {
+            return java.util.List.of();
+        }
+        return users.findByLowerUsernameIn(lowerUsernames);
+    }
+
+    @ReadOnly
+    public java.util.Map<Long, User> findByIdMap(java.util.Collection<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return java.util.Map.of();
+        }
+        var out = new java.util.HashMap<Long, User>(ids.size());
+        for (User u : users.findByIdIn(ids)) {
+            if (u.id() != null) {
+                out.put(u.id(), u);
+            }
+        }
+        return out;
+    }
+
+    @ReadOnly
+    public java.util.List<User> searchInviteCandidates(Long channelId,
+                                                       @Nullable String username,
+                                                       @Nullable String emailDomain,
+                                                       boolean recent,
+                                                       int limit) {
+        int capped = Math.min(Math.max(limit, 1), MAX_INVITE_CANDIDATES);
+        String userPat = containsPattern(username);
+        String domPat = emailDomainPattern(emailDomain);
+        return recent
+                ? users.searchInviteCandidatesRecent(channelId, userPat, domPat, capped)
+                : users.searchInviteCandidatesAlpha(channelId, userPat, domPat, capped);
+    }
+
+    @ReadOnly
+    public java.util.List<User> searchDirectory(@Nullable String username,
+                                                @Nullable String emailDomain,
+                                                boolean recent,
+                                                int limit) {
+        int capped = Math.min(Math.max(limit, 1), MAX_INVITE_CANDIDATES);
+        String userPat = containsPattern(username);
+        String domPat = emailDomainPattern(emailDomain);
+        return recent
+                ? users.searchDirectoryRecent(userPat, domPat, capped)
+                : users.searchDirectoryAlpha(userPat, domPat, capped);
+    }
+
+    public static @Nullable String containsPattern(@Nullable String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        return "%" + escapeLike(raw.trim().toLowerCase(java.util.Locale.ROOT)) + "%";
+    }
+
+    public static @Nullable String emailDomainPattern(@Nullable String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String clean = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if (clean.startsWith("@")) clean = clean.substring(1);
+        if (clean.isEmpty()) return null;
+        return "%@" + escapeLike(clean) + "%";
+    }
+
+    public static String escapeLike(String s) {
+        return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 }

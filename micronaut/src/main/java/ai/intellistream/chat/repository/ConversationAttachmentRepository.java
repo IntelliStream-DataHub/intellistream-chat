@@ -46,4 +46,6 @@ public interface ConversationAttachmentRepository extends CrudRepository<Convers
     @Query("UPDATE conversation_attachments SET deleted_at = :at, deleted_by = :by, deleted_by_username = :byUsername "
             + "WHERE id = :id AND deleted_at IS NULL")
     long tombstone(Long id, Instant at, Long by, String byUsername);
+
+    void deleteByConversationMessageIdIn(Collection<Long> messageIds);
 }

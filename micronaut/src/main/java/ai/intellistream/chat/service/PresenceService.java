@@ -119,9 +119,10 @@ public class PresenceService {
             var existing = repo.findByUserIdForUpdate(user.id()).orElseThrow();
             var updated = new UserPresence(existing.userId(), emptyToNull(trimmedEmoji), emptyToNull(trimmedText),
                     clearAt, existing.manualKind(), now);
-            return repo.update(updated);
+            var res = repo.update(updated);
+            TxCallbacks.afterCommit(status, () -> invalidateCacheAfterWrite(user.id()));
+            return res;
         });
-        invalidateCacheAfterWrite(user.id());
         return toDto(user.username(), saved, tracker.isOnline(user.username()), Instant.now());
     }
 
@@ -130,13 +131,15 @@ public class PresenceService {
         UserPresence saved = txManager.executeWrite(status -> {
             var existing = repo.findByUserIdForUpdate(user.id()).orElse(null);
             if (existing == null) {
+                TxCallbacks.afterCommit(status, () -> invalidateCacheAfterWrite(user.id()));
                 return null;
             }
             var updated = new UserPresence(existing.userId(), null, null, null,
                     existing.manualKind(), Instant.now());
-            return repo.update(updated);
+            var res = repo.update(updated);
+            TxCallbacks.afterCommit(status, () -> invalidateCacheAfterWrite(user.id()));
+            return res;
         });
-        invalidateCacheAfterWrite(user.id());
         return toDto(user.username(), saved, tracker.isOnline(user.username()), Instant.now());
     }
 
@@ -149,10 +152,15 @@ public class PresenceService {
             var existing = repo.findByUserIdForUpdate(user.id()).orElseThrow();
             var updated = new UserPresence(existing.userId(), existing.statusEmoji(), existing.statusText(),
                     existing.statusClearAt(), stored, now);
-            return repo.update(updated);
+            var res = repo.update(updated);
+            TxCallbacks.afterCommit(status, () -> invalidateCacheAfterWrite(user.id()));
+            return res;
         });
-        invalidateCacheAfterWrite(user.id());
         return toDto(user.username(), saved, tracker.isOnline(user.username()), Instant.now());
+    }
+
+    public PresenceDto clearKind(User user) {
+        return setKind(user, PresenceKind.ACTIVE);
     }
 
     public PresenceDto presenceFor(User user) {

@@ -1,6 +1,12 @@
 micronaut:
   application:
     name: intellistream-chat
+  serde:
+    serialization:
+      # Micronaut Serde 3 source-generated serializers inline encoder.encodeLong() for boxed Long
+      # fields and bypass custom Serializer<Long> beans; fall back to introspection-backed
+      # ObjectSerializer so LongIdSerializer consistently encodes boxed Long IDs as JSON strings.
+      disable-generated-serializer: true
   server:
     host: ${SERVER_ADDRESS:127.0.0.1}
     port: ${SERVER_PORT:8080}
@@ -64,6 +70,9 @@ micronaut:
         http-method: GET
         access:
           - isAnonymous()
+    redirect:
+      login-success: /channels
+      login-failure: /?login=failed
     endpoints:
       login:
         enabled: false

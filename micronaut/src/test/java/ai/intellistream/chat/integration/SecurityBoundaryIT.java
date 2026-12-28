@@ -138,9 +138,11 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                 "email", "oidcadm@example.test",
                 "email_verified", true,
                 "realm_access", Map.of("roles", List.of("ichat-admin"))));
+        var tokenResponse = new OpenIdTokenResponse();
+        tokenResponse.setIdToken("mock-id-token-xyz");
         var oidcFuture = new java.util.concurrent.CompletableFuture<io.micronaut.security.authentication.AuthenticationResponse>();
         openIdAuthenticationMapper.createAuthenticationResponse(
-                "keycloak", new OpenIdTokenResponse(), mockClaims, null)
+                "keycloak", tokenResponse, mockClaims, null)
                 .subscribe(new org.reactivestreams.Subscriber<>() {
                     @Override public void onSubscribe(org.reactivestreams.Subscription s) { s.request(1); }
                     @Override public void onNext(io.micronaut.security.authentication.AuthenticationResponse r) { oidcFuture.complete(r); }
@@ -153,6 +155,7 @@ class SecurityBoundaryIT implements TestPropertyProvider {
         var mappedAuth = oidcResp.getAuthentication().orElseThrow();
         assertThat(mappedAuth.getRoles()).contains(KeycloakRolesFinder.ROLE_ADMIN);
         assertThat(mappedAuth.getAttributes().get("sub")).isEqualTo("oidc-sub-admin-1");
+        assertThat(mappedAuth.getAttributes().get("openIdToken")).isEqualTo("mock-id-token-xyz");
         assertThat(CurrentUser.isWorkspaceAdmin(mappedAuth)).isTrue();
 
         // CurrentUser.claimsOf fails closed when immutable `sub` claim is missing
@@ -268,6 +271,82 @@ class SecurityBoundaryIT implements TestPropertyProvider {
             }
         }).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("KEYCLOAK_CLIENT_SECRET");
+
+        // Chunked / unknown-length form POST (Transfer-Encoding: chunked) is rejected with 403 before buffering
+        var chunkedFormResp = noRedirectClient.send(
+                java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + server.getPort() + "/api/test-csrf/form"))
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .header("Cookie", CsrfProtectionFilter.COOKIE_NAME + "=form-csrf-tok")
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofInputStream(
+                                () -> new java.io.ByteArrayInputStream("_csrf=form-csrf-tok".getBytes(java.nio.charset.StandardCharsets.UTF_8))))
+                        .build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertThat(chunkedFormResp.statusCode()).isEqualTo(403);
+
+        // Browser session login + CSRF-protected POST /logout clears session and sends id_token_hint
+        var sessionLoginResp = noRedirectClient.send(
+                java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + server.getPort()
+                                + "/api/test-csrf/session-login?sub=sub-browser-logout&username=browserlogout&admin=true&idToken=mock-id-tok-99"))
+                        .GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertThat(sessionLoginResp.statusCode()).isEqualTo(200);
+        String sessionCookie = sessionLoginResp.headers().allValues("Set-Cookie").stream()
+                .filter(c -> c.startsWith("SESSION="))
+                .map(c -> c.substring(0, c.indexOf(';')))
+                .findFirst().orElseThrow();
+        String xsrfCookieVal = sessionLoginResp.headers().allValues("Set-Cookie").stream()
+                .filter(c -> c.startsWith("XSRF-TOKEN="))
+                .map(c -> c.substring("XSRF-TOKEN=".length(), c.indexOf(';')))
+                .findFirst().orElseThrow();
+        String cookieHeader = sessionCookie + "; XSRF-TOKEN=" + xsrfCookieVal;
+
+        // Browser session works on /api/me before logout
+        var preLogoutMe = noRedirectClient.send(
+                java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + server.getPort() + "/api/me"))
+                        .header("Cookie", cookieHeader)
+                        .GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertThat(preLogoutMe.statusCode()).isEqualTo(200);
+        assertThat(preLogoutMe.body()).contains("\"workspaceAdmin\":true");
+
+        // Browser POST /logout WITHOUT _csrf returns 403
+        var logoutNoCsrf = noRedirectClient.send(
+                java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + server.getPort() + "/logout"))
+                        .header("Cookie", cookieHeader)
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofString(""))
+                        .build(),
+                java.net.http.HttpResponse.BodyHandlers.discarding());
+        assertThat(logoutNoCsrf.statusCode()).isEqualTo(403);
+
+        // Browser POST /logout WITH matching _csrf form param redirects 303 with id_token_hint AND clears session
+        var browserLogoutResp = noRedirectClient.send(
+                java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + server.getPort() + "/logout"))
+                        .header("Cookie", cookieHeader)
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofString("_csrf=" + xsrfCookieVal))
+                        .build(),
+                java.net.http.HttpResponse.BodyHandlers.discarding());
+        assertThat(browserLogoutResp.statusCode()).isEqualTo(303);
+        assertThat(browserLogoutResp.headers().firstValue("Location").orElse(""))
+                .startsWith("http://localhost:8081/realms/ichat-realm/protocol/openid-connect/logout")
+                .contains("client_id=ichat-client")
+                .contains("id_token_hint=mock-id-tok-99")
+                .contains("post_logout_redirect_uri=");
+
+        // Reusing the same SESSION cookie after logout is rejected with 401
+        var postLogoutMe = noRedirectClient.send(
+                java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://127.0.0.1:" + server.getPort() + "/api/me"))
+                        .header("Cookie", cookieHeader)
+                        .GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.discarding());
+        assertThat(postLogoutMe.statusCode()).isEqualTo(401);
 
         // POST /logout with authenticated principal redirects (303) to Keycloak end-session endpoint
         var logoutResp = noRedirectClient.send(

@@ -116,19 +116,19 @@ public class AppSettingsService {
 
     private AppSettings mutate(java.util.function.UnaryOperator<AppSettings> fn) {
         writeVersion.incrementAndGet();
-        AppSettings saved = txManager.executeWrite(status -> {
+        return txManager.executeWrite(status -> {
             AppSettings current = repo.findByIdForUpdate(AppSettings.SINGLETON_ID)
                     .orElseThrow(() -> new IllegalStateException("app_settings singleton row missing"));
             AppSettings next = fn.apply(current);
-            return repo.update(next);
+            AppSettings saved = repo.update(next);
+            TxCallbacks.afterCommit(status, () -> {
+                synchronized (cacheWriteLock) {
+                    writeVersion.incrementAndGet();
+                    cached = null;
+                }
+            });
+            return saved;
         });
-        synchronized (cacheWriteLock) {
-            writeVersion.incrementAndGet();
-            // Invalidate rather than blindly writing `saved` so out-of-order post-commit arrivals
-            // between two concurrent writers can never pin the older committed row in cache.
-            cached = null;
-        }
-        return saved;
     }
 
     private AppSettings loadRow() {

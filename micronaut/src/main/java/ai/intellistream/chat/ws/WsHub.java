@@ -64,6 +64,7 @@ public class WsHub {
 
     private final ConcurrentHashMap<String, WsClient> clientsBySessionId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Set<WsClient>> clientsByUserId = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> userIdByUsername = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Set<WsClient>> subscribersByDest = new ConcurrentHashMap<>();
     private final AtomicLong revocationVersion = new AtomicLong();
     private final LongAdder droppedSlowConsumerFrames = new LongAdder();
@@ -106,6 +107,9 @@ public class WsHub {
                     set.add(client);
                     return set;
                 });
+                if (client.username() != null && !client.username().isBlank()) {
+                    userIdByUsername.put(client.username(), client.userId());
+                }
             }
             return presenceTracker != null
                     && presenceTracker.connect(client.username(), client.sessionId(), client.lastInputAt());
@@ -125,7 +129,13 @@ public class WsHub {
             if (client.userId() >= 0) {
                 clientsByUserId.computeIfPresent(client.userId(), (uid, set) -> {
                     set.remove(client);
-                    return set.isEmpty() ? null : set;
+                    if (set.isEmpty()) {
+                        if (client.username() != null) {
+                            userIdByUsername.remove(client.username(), uid);
+                        }
+                        return null;
+                    }
+                    return set;
                 });
             }
             Set<String> drained = client.markClosedAndDrainDestinations();
@@ -230,6 +240,18 @@ public class WsHub {
             return 0;
         }
         return fanOut(subs, userQueueDest, rawBodyJson);
+    }
+
+    public int sendToUsername(String username, String userQueueDest, Object payload) {
+        if (username == null) return 0;
+        Long userId = userIdByUsername.get(username);
+        return userId == null ? 0 : sendToUser(userId, userQueueDest, payload);
+    }
+
+    public int sendRawJsonToUsername(String username, String userQueueDest, String rawBodyJson) {
+        if (username == null) return 0;
+        Long userId = userIdByUsername.get(username);
+        return userId == null ? 0 : sendRawJsonToUser(userId, userQueueDest, rawBodyJson);
     }
 
     public int revokeChannelSubscription(long channelId, long userId) {

@@ -22,12 +22,22 @@ import io.micronaut.data.jdbc.annotation.JdbcRepository;
 import io.micronaut.data.model.query.builder.sql.Dialect;
 import io.micronaut.data.repository.CrudRepository;
 
+import java.time.Instant;
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface ConversationRepository extends CrudRepository<Conversation, Long> {
 
     Optional<Conversation> findByDmKey(String dmKey);
+
+    List<Conversation> findByIdIn(Collection<Long> ids);
+
+    @Query("INSERT INTO conversations (type, title, dm_key, created_by, created_at) "
+            + "VALUES ('DIRECT', NULL, :dmKey, :createdBy, :createdAt) "
+            + "ON CONFLICT (dm_key) DO NOTHING")
+    void insertDirectIgnore(String dmKey, Long createdBy, Instant createdAt);
 
     @Query("SELECT * FROM conversations WHERE id = :id FOR UPDATE")
     Optional<Conversation> findByIdForUpdate(Long id);

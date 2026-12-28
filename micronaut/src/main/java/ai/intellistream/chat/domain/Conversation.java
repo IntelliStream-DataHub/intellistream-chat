@@ -38,4 +38,12 @@ public record Conversation(
                                          @Nullable String dmKey, Long createdBy) {
         return new Conversation(null, type, title, dmKey, createdBy, Instant.now());
     }
+
+    public boolean isSelfDirect() {
+        if (type != ConversationType.DIRECT || dmKey == null) {
+            return false;
+        }
+        int colon = dmKey.indexOf(':');
+        return colon > 0 && dmKey.substring(0, colon).equals(dmKey.substring(colon + 1));
+    }
 }

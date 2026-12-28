@@ -18,11 +18,17 @@ package ai.intellistream.chat.service;
 
 import ai.intellistream.chat.domain.Channel;
 import ai.intellistream.chat.domain.ChannelType;
+import ai.intellistream.chat.domain.Conversation;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.ChannelMemberRepository;
+import ai.intellistream.chat.repository.ConversationMemberRepository;
+import ai.intellistream.chat.repository.MessageMentionRepository;
 import ai.intellistream.chat.repository.UserRepository;
+import ai.intellistream.chat.web.dto.MentionCandidateDto;
+import ai.intellistream.chat.web.dto.MentionInboxItemDto;
 import io.micronaut.data.jdbc.runtime.JdbcOperations;
 import io.micronaut.transaction.SynchronousTransactionManager;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.commonmark.ext.autolink.AutolinkExtension;
 import org.commonmark.ext.gfm.tables.TablesExtension;
@@ -35,6 +41,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -44,8 +51,8 @@ import java.util.regex.Pattern;
 
 /**
  * Extracts {@code @username} and broadcast ({@code @channel}, {@code @here}, {@code @everyone})
- * mentions outside code blocks/spans, resolves matching accounts in batch, and performs chunked
- * SQL {@code ON CONFLICT DO NOTHING} mention fan-out.
+ * mentions outside code blocks/spans, resolves matching accounts in batch, performs chunked
+ * SQL {@code ON CONFLICT DO NOTHING} mention fan-out, and backs the mention inbox & typeahead.
  */
 @Singleton
 public class MentionService {
@@ -73,26 +80,43 @@ public class MentionService {
             "everyone", Broadcast.EVERYONE);
 
     private static final int FAN_OUT_CHUNK = 500;
+    private static final int MAX_INBOX_LIMIT = 100;
+    private static final int MAX_CANDIDATE_LIMIT = 20;
     private static final Parser PARSER = Parser.builder()
             .extensions(List.of(TablesExtension.create(), AutolinkExtension.create()))
             .build();
 
     private final UserRepository users;
     private final ChannelMemberRepository channelMembers;
+    private final @Nullable ConversationMemberRepository conversationMembers;
+    private final @Nullable MessageMentionRepository messageMentions;
     private final PresenceTracker presence;
     private final JdbcOperations jdbc;
     private final SynchronousTransactionManager<Connection> txManager;
+
+    @Inject
+    public MentionService(UserRepository users,
+                          ChannelMemberRepository channelMembers,
+                          ConversationMemberRepository conversationMembers,
+                          MessageMentionRepository messageMentions,
+                          PresenceTracker presence,
+                          JdbcOperations jdbc,
+                          SynchronousTransactionManager<Connection> txManager) {
+        this.users = users;
+        this.channelMembers = channelMembers;
+        this.conversationMembers = conversationMembers;
+        this.messageMentions = messageMentions;
+        this.presence = presence;
+        this.jdbc = jdbc;
+        this.txManager = txManager;
+    }
 
     public MentionService(UserRepository users,
                           ChannelMemberRepository channelMembers,
                           PresenceTracker presence,
                           JdbcOperations jdbc,
                           SynchronousTransactionManager<Connection> txManager) {
-        this.users = users;
-        this.channelMembers = channelMembers;
-        this.presence = presence;
-        this.jdbc = jdbc;
-        this.txManager = txManager;
+        this(users, channelMembers, null, null, presence, jdbc, txManager);
     }
 
     public static @Nullable Broadcast broadcastFor(@Nullable String handle) {
@@ -146,33 +170,163 @@ public class MentionService {
     }
 
     /**
-     * Persists {@code message_mentions} rows for both personal {@code @user} mentions and
-     * {@code @channel}/{@code @here}/{@code @everyone} broadcasts in chunked SQL statements.
+     * Synchronizes {@code message_mentions} rows for a channel message (deleting existing rows when
+     * {@code isNewMessage} is false) inside a write transaction and returns the mentioned usernames.
      *
-     * <p>Security & mute invariants (matching Spring's {@code MentionService}, N2):
+     * <p>Security & mute invariants:
      * <ul>
      *   <li>For non-{@link ChannelType#PUBLIC} channels, personal mentions are restricted strictly
      *       to current channel members so mentioning an outsider never leaks the private channel
-     *       name or message snippet into their mention inbox.</li>
+     *       name or message snippet into their mention inbox (N2).</li>
+     *   <li>Self-mentions (author) and suspended accounts are intentionally excluded so neither
+     *       generates spurious inbox badges or alerts.</li>
      *   <li>Broadcast mentions ({@code @channel}/{@code @here}/{@code @everyone}) exclude members
      *       whose effective channel notification level is {@code NONE}.</li>
      * </ul>
-     *
-     * @return all mentioned user ids for which rows were inserted (including offline members for
-     *         {@code @channel}/{@code @everyone}; callers alerting live sockets filter by online state).
+     */
+    public List<String> syncMentions(long messageId, Channel channel, long authorId,
+                                     @Nullable String body, boolean isNewMessage) {
+        if (channel == null || channel.id() == null) return List.of();
+        return txManager.executeWrite(status -> {
+            if (!isNewMessage && messageMentions != null) {
+                messageMentions.deleteByMessageId(messageId);
+            }
+            var targets = computeChannelMentionTargets(channel, authorId, body);
+            if (targets.isEmpty()) {
+                return List.of();
+            }
+            insertMentionsChunked(messageId, new ArrayList<>(targets.keySet()));
+            return List.copyOf(targets.values());
+        });
+    }
+
+    /**
+     * Persists {@code message_mentions} rows for a channel message inside a write transaction and
+     * returns the mentioned user ids.
      */
     public Set<Long> recordChannelMentions(long messageId, Channel channel, long authorId, @Nullable String body) {
         if (channel == null || channel.id() == null) return Set.of();
+        return txManager.executeWrite(status -> {
+            var targets = computeChannelMentionTargets(channel, authorId, body);
+            if (targets.isEmpty()) {
+                return Set.of();
+            }
+            insertMentionsChunked(messageId, new ArrayList<>(targets.keySet()));
+            return Set.copyOf(targets.keySet());
+        });
+    }
+
+    public List<MentionInboxItemDto> unreadInbox(User viewer, int limit) {
+        if (messageMentions == null || viewer.id() == null) return List.of();
+        int capped = Math.min(Math.max(limit, 1), MAX_INBOX_LIMIT);
+        return txManager.executeRead(status -> messageMentions.findUnreadInbox(viewer.id(), capped).stream()
+                .map(r -> MentionInboxItemDto.of(r.messageId(), r.channelId(), r.channelSlug(), r.channelName(),
+                        r.authorUsername(), r.authorDisplayName(), r.bodyMarkdown(), r.createdAt()))
+                .toList());
+    }
+
+    public long unreadInboxCount(User viewer) {
+        if (messageMentions == null || viewer.id() == null) return 0L;
+        return txManager.executeRead(status -> messageMentions.countUnreadInbox(viewer.id()));
+    }
+
+    public List<String> usernamesForMessage(long messageId) {
+        if (messageMentions == null) return List.of();
+        return txManager.executeRead(status -> messageMentions.findUsernamesByMessageId(messageId));
+    }
+
+    /**
+     * Scoped @-mention autocomplete candidates for a channel. Broadcast handles appear first when
+     * their prefix matches, followed by channel members, and (for PUBLIC channels only) padded with
+     * non-members up to {@code limit}.
+     */
+    public List<MentionCandidateDto> candidatesInChannel(Channel channel, @Nullable String q, int limit) {
+        int capped = Math.min(Math.max(limit, 1), MAX_CANDIDATE_LIMIT);
+        String needle = q == null ? "" : q.trim().toLowerCase(Locale.ROOT);
+        String pattern = UserService.containsPattern(needle);
+        return txManager.executeRead(status -> {
+            var out = new ArrayList<MentionCandidateDto>(capped);
+            var unmuted = channelMembers.findUnmutedMembersByChannelId(channel.id());
+            int allCount = unmuted.size();
+            int onlineCount = 0;
+            var onlineNames = presence.onlineUsernamesView();
+            if (!onlineNames.isEmpty()) {
+                for (var m : unmuted) {
+                    if (m.username() != null && onlineNames.contains(m.username())) {
+                        onlineCount++;
+                    }
+                }
+            }
+            for (Broadcast b : broadcasts()) {
+                if (out.size() >= capped) break;
+                if (needle.isEmpty() || b.handle().startsWith(needle)) {
+                    int cnt = b.audience() == Broadcast.HERE ? onlineCount : allCount;
+                    out.add(MentionCandidateDto.broadcast(b.handle(), cnt));
+                }
+            }
+            int remaining = capped - out.size();
+            if (remaining <= 0) return out;
+            var members = users.searchChannelMembersForMention(channel.id(), pattern, remaining);
+            for (User u : members) {
+                out.add(MentionCandidateDto.user(u.username(), u.displayName(), true, u.hasAvatar(), u.avatarVersion()));
+            }
+            remaining = capped - out.size();
+            if (remaining > 0 && channel.type() == ChannelType.PUBLIC) {
+                var others = users.searchNonChannelMembersForMention(channel.id(), pattern, remaining);
+                for (User u : others) {
+                    out.add(MentionCandidateDto.user(u.username(), u.displayName(), false, u.hasAvatar(), u.avatarVersion()));
+                }
+            }
+            return out;
+        });
+    }
+
+    /** Scoped @-mention autocomplete candidates for a DM or group conversation. */
+    public List<MentionCandidateDto> candidatesInConversation(Conversation conversation, @Nullable String q, int limit) {
+        int capped = Math.min(Math.max(limit, 1), MAX_CANDIDATE_LIMIT);
+        String needle = q == null ? "" : q.trim().toLowerCase(Locale.ROOT);
+        String pattern = UserService.containsPattern(needle);
+        return txManager.executeRead(status -> {
+            var out = new ArrayList<MentionCandidateDto>(capped);
+            if (conversationMembers != null) {
+                var memberNames = conversationMembers.findMemberUsernamesByConversationId(conversation.id());
+                int allCount = memberNames.size();
+                int onlineCount = 0;
+                var onlineNames = presence.onlineUsernamesView();
+                if (!onlineNames.isEmpty()) {
+                    for (String name : memberNames) {
+                        if (name != null && onlineNames.contains(name)) onlineCount++;
+                    }
+                }
+                for (Broadcast b : broadcasts()) {
+                    if (out.size() >= capped) break;
+                    if (needle.isEmpty() || b.handle().startsWith(needle)) {
+                        int cnt = b.audience() == Broadcast.HERE ? onlineCount : allCount;
+                        out.add(MentionCandidateDto.broadcast(b.handle(), cnt));
+                    }
+                }
+            }
+            int remaining = capped - out.size();
+            if (remaining <= 0) return out;
+            var members = users.searchConversationMembersForMention(conversation.id(), pattern, remaining);
+            for (User u : members) {
+                out.add(MentionCandidateDto.user(u.username(), u.displayName(), true, u.hasAvatar(), u.avatarVersion()));
+            }
+            return out;
+        });
+    }
+
+    private Map<Long, String> computeChannelMentionTargets(Channel channel, long authorId, @Nullable String body) {
         long channelId = channel.id();
         Set<String> handles = extractHandles(body);
-        if (handles.isEmpty()) return Set.of();
+        if (handles.isEmpty()) return Map.of();
 
         Set<Long> memberIdSet = null;
         if (channel.type() != ChannelType.PUBLIC) {
             memberIdSet = new HashSet<>(channelMembers.findUserIdsByChannelId(channelId));
         }
 
-        Set<Long> targetUserIds = new LinkedHashSet<>();
+        var targets = new LinkedHashMap<Long, String>();
         List<String> personalLower = new ArrayList<>();
         for (String h : handles) {
             if (broadcastFor(h) == null) {
@@ -183,7 +337,7 @@ public class MentionService {
             for (User u : users.findByLowerUsernameIn(personalLower)) {
                 if (u.id() == null || u.id() == authorId || u.isSuspended()) continue;
                 if (memberIdSet != null && !memberIdSet.contains(u.id())) continue;
-                targetUserIds.add(u.id());
+                targets.put(u.id(), u.username());
             }
         }
 
@@ -196,24 +350,19 @@ public class MentionService {
                     for (var member : unmutedMembers) {
                         if (member.userId() != null && member.userId() != authorId
                                 && member.username() != null && onlineNames.contains(member.username())) {
-                            targetUserIds.add(member.userId());
+                            targets.put(member.userId(), member.username());
                         }
                     }
                 }
             } else {
                 for (var member : unmutedMembers) {
-                    if (member.userId() != null && member.userId() != authorId) {
-                        targetUserIds.add(member.userId());
+                    if (member.userId() != null && member.userId() != authorId && member.username() != null) {
+                        targets.put(member.userId(), member.username());
                     }
                 }
             }
         }
-
-        if (targetUserIds.isEmpty()) {
-            return Set.of();
-        }
-        insertMentionsChunked(messageId, new ArrayList<>(targetUserIds));
-        return targetUserIds;
+        return targets;
     }
 
     private void insertMentionsChunked(long messageId, List<Long> userIds) {

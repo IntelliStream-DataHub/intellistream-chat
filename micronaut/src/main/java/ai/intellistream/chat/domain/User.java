@@ -79,4 +79,32 @@ public record User(
     public boolean hasAvatar() {
         return avatarStorageKey != null && !avatarStorageKey.isBlank();
     }
+
+    public long avatarVersion() {
+        return avatarUpdatedAt == null ? 0L : avatarUpdatedAt.toEpochMilli();
+    }
+
+    public java.time.ZoneId effectiveZone(java.time.ZoneId fallback) {
+        for (String candidate : new String[]{zoneId, oidcZoneId, detectedZoneId}) {
+            if (candidate != null && !candidate.isBlank()) {
+                try {
+                    return java.time.ZoneId.of(candidate.trim());
+                } catch (java.time.DateTimeException ignored) {
+                    // Try next fallback
+                }
+            }
+        }
+        return fallback != null ? fallback : java.time.ZoneId.systemDefault();
+    }
+
+    public static java.time.ZoneId zoneOrSystemDefault(@Nullable String raw) {
+        if (raw == null || raw.isBlank()) {
+            return java.time.ZoneId.systemDefault();
+        }
+        try {
+            return java.time.ZoneId.of(raw.trim());
+        } catch (java.time.DateTimeException ignored) {
+            return java.time.ZoneId.systemDefault();
+        }
+    }
 }

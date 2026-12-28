@@ -34,4 +34,17 @@ public interface ChannelReadRepository extends CrudRepository<ChannelRead, Long>
             + "VALUES (:channelId, :userId, :at) "
             + "ON CONFLICT (channel_id, user_id) DO UPDATE SET last_read_at = GREATEST(channel_reads.last_read_at, EXCLUDED.last_read_at)")
     void upsertLastRead(Long channelId, Long userId, Instant at);
+
+    @Query("INSERT INTO channel_reads (channel_id, user_id, last_read_at) "
+            + "SELECT DISTINCT msg.channel_id, CAST(:userId AS bigint), CAST(:now AS timestamptz) "
+            + "FROM message_mentions mn "
+            + "JOIN messages msg ON msg.id = mn.message_id "
+            + "LEFT JOIN channel_reads cr ON cr.channel_id = msg.channel_id AND cr.user_id = :userId "
+            + "WHERE mn.user_id = :userId "
+            + "AND msg.deleted_at IS NULL "
+            + "AND (cr.last_read_at IS NULL OR msg.created_at > cr.last_read_at) "
+            + "AND (EXISTS (SELECT 1 FROM channels ch WHERE ch.id = msg.channel_id AND ch.type = 'PUBLIC') "
+            + "  OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = msg.channel_id AND cm.user_id = :userId)) "
+            + "ON CONFLICT (channel_id, user_id) DO UPDATE SET last_read_at = GREATEST(channel_reads.last_read_at, EXCLUDED.last_read_at)")
+    int markAllChannelsWithUnreadMentionsRead(Long userId, Instant now);
 }

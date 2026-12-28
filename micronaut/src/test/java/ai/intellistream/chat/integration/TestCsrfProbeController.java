@@ -21,17 +21,42 @@ import io.micronaut.http.annotation.Body;
 import io.micronaut.http.annotation.Controller;
 import io.micronaut.http.annotation.Get;
 import io.micronaut.http.annotation.Post;
+import io.micronaut.http.annotation.QueryValue;
 import io.micronaut.security.annotation.Secured;
 import io.micronaut.security.authentication.Authentication;
+import io.micronaut.security.filters.SecurityFilter;
 import io.micronaut.security.rules.SecurityRule;
 import io.micronaut.serde.annotation.Serdeable;
+import io.micronaut.session.Session;
 import org.jspecify.annotations.Nullable;
 
+import java.util.List;
 import java.util.Map;
 
-/** Test-only endpoints used by {@link SecurityBoundaryIT} to exercise CSRF, Bearer isolation, and HTML suspension pages. */
+/** Test-only endpoints used by integration tests to exercise CSRF, browser sessions, and HTML suspension pages. */
 @Controller
 class TestCsrfProbeController {
+
+    @Get("/api/test-csrf/session-login")
+    @Secured(SecurityRule.IS_ANONYMOUS)
+    public ProbeResult sessionLogin(Session session,
+                                    @QueryValue(defaultValue = "oidc-sub-browser") String sub,
+                                    @QueryValue(defaultValue = "browseruser") String username,
+                                    @QueryValue(defaultValue = "false") boolean admin,
+                                    @Nullable @QueryValue String idToken) {
+        var roles = admin ? List.of("ROLE_USER", "ROLE_ADMIN") : List.of("ROLE_USER");
+        var attrs = new java.util.HashMap<String, Object>();
+        attrs.put("sub", sub);
+        attrs.put("preferred_username", username);
+        attrs.put("email", username + "@example.test");
+        attrs.put("email_verified", Boolean.TRUE);
+        attrs.put("name", username);
+        if (idToken != null && !idToken.isBlank()) {
+            attrs.put("openIdToken", idToken);
+        }
+        session.put(SecurityFilter.AUTHENTICATION, Authentication.build(username, roles, attrs));
+        return new ProbeResult(true, username);
+    }
 
     @Post("/api/test-csrf/open")
     @Secured(SecurityRule.IS_ANONYMOUS)

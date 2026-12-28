@@ -40,4 +40,9 @@ public record ConversationMember(
         return new ConversationMember(null, conversationId, userId, Instant.now(),
                 null, NotificationLevel.DEFAULT, null, null);
     }
+
+    public NotificationLevel effectiveNotifyLevel(NotificationLevel accountDmDefault) {
+        NotificationLevel raw = notifyLevel == null ? NotificationLevel.DEFAULT : notifyLevel;
+        return raw.resolvedAgainst(accountDmDefault);
+    }
 }

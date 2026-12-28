@@ -44,4 +44,23 @@ public record ChannelMember(
         return new ChannelMember(null, channelId, userId, role, Instant.now(),
                 NotificationLevel.DEFAULT, false, null, null, null, null, null);
     }
+
+    public NotificationLevel effectiveNotifyLevel(NotificationLevel accountDefault) {
+        NotificationLevel raw = notifyLevel == null ? NotificationLevel.DEFAULT : notifyLevel;
+        return raw.resolvedAgainst(accountDefault);
+    }
+
+    public boolean effectiveEmailNotifyEnabled(boolean accountDefaultEnabled) {
+        return emailNotifyEnabled != null ? emailNotifyEnabled : accountDefaultEnabled;
+    }
+
+    public int effectiveEmailNotifyDelayMinutes(@Nullable Integer accountDefaultDelay, int serverDefault) {
+        if (emailNotifyDelayMinutes != null) return emailNotifyDelayMinutes;
+        return accountDefaultDelay != null ? accountDefaultDelay : serverDefault;
+    }
+
+    public int effectiveEmailNotifyRepeatMinutes(@Nullable Integer accountDefaultRepeat, int serverDefault) {
+        if (emailNotifyRepeatMinutes != null) return emailNotifyRepeatMinutes;
+        return accountDefaultRepeat != null ? accountDefaultRepeat : serverDefault;
+    }
 }

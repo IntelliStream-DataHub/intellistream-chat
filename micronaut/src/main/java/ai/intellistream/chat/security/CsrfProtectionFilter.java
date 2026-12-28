@@ -91,11 +91,20 @@ public final class CsrfProtectionFilter implements Ordered {
         }
         String cookieToken = pre.cookieToken();
 
-        // Non-destructive ByteBody split for HTML <form> POSTs (e.g. POST /logout) capped at 64 KiB
+        // Non-destructive ByteBody split for HTML <form> POSTs (e.g. POST /logout) capped at 64 KiB.
+        // Reject missing/unknown Content-Length (e.g. Transfer-Encoding: chunked) up front so an
+        // unauthenticated caller cannot force split.buffer() to buffer beyond MAX_CSRF_FORM_BYTES.
         if (request instanceof NettyHttpRequest<?> nettyReq) {
+            long contentLength = request.getContentLength();
+            boolean hasTransferEncoding = request.getHeaders().get(HttpHeaders.TRANSFER_ENCODING) != null;
             var byteBody = nettyReq.byteBody();
             var expected = byteBody.expectedLength();
-            if (expected.isPresent() && expected.getAsLong() > MAX_CSRF_FORM_BYTES) {
+            if (hasTransferEncoding
+                    || contentLength < 0
+                    || contentLength > MAX_CSRF_FORM_BYTES
+                    || expected.isEmpty()
+                    || expected.getAsLong() < 0
+                    || expected.getAsLong() > MAX_CSRF_FORM_BYTES) {
                 return CompletableFuture.completedFuture(
                         HttpResponse.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Missing CSRF token")));
             }

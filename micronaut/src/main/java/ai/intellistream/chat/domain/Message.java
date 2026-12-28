@@ -44,6 +44,11 @@ public record Message(
                 null, null, null, parentId, null, null);
     }
 
+    public static Message preAssigned(Long id, Long channelId, Long authorId, String bodyMarkdown, Instant createdAt) {
+        return new Message(id, channelId, authorId, bodyMarkdown, createdAt,
+                null, null, null, null, null, null);
+    }
+
     public boolean isThreadReply() {
         return parentId != null;
     }

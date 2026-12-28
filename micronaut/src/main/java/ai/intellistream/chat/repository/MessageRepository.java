@@ -21,6 +21,7 @@ import io.micronaut.data.annotation.Query;
 import io.micronaut.data.jdbc.annotation.JdbcRepository;
 import io.micronaut.data.model.query.builder.sql.Dialect;
 import io.micronaut.data.repository.CrudRepository;
+import org.jspecify.annotations.Nullable;
 
 import java.time.Instant;
 import java.util.Collection;
@@ -35,6 +36,9 @@ public interface MessageRepository extends CrudRepository<Message, Long> {
 
     @Query("SELECT * FROM messages WHERE id = :id AND deleted_at IS NULL FOR UPDATE")
     Optional<Message> findByIdForUpdate(Long id);
+
+    @Query("SELECT * FROM messages WHERE id IN (:ids) AND deleted_at IS NULL")
+    List<Message> findLiveByIdIn(Collection<Long> ids);
 
     /**
      * Locks every message row in a channel (including soft-deleted rows) in ascending id order
@@ -55,17 +59,64 @@ public interface MessageRepository extends CrudRepository<Message, Long> {
     List<Message> findRecentTopLevel(Long channelId, int limit);
 
     @Query("SELECT * FROM messages WHERE channel_id = :channelId AND parent_id IS NULL AND deleted_at IS NULL "
+            + "AND created_at < :before ORDER BY created_at DESC, id DESC LIMIT :limit")
+    List<Message> findTopLevelBeforeTimestamp(Long channelId, Instant before, int limit);
+
+    @Query("SELECT * FROM messages WHERE channel_id = :channelId AND parent_id IS NULL AND deleted_at IS NULL "
+            + "AND created_at > :after ORDER BY created_at ASC, id ASC LIMIT :limit")
+    List<Message> findTopLevelAfterTimestamp(Long channelId, Instant after, int limit);
+
+    @Query("SELECT * FROM messages WHERE channel_id = :channelId AND parent_id IS NULL AND deleted_at IS NULL "
             + "AND (created_at < :beforeCreatedAt OR (created_at = :beforeCreatedAt AND id < :beforeId)) "
             + "ORDER BY created_at DESC, id DESC LIMIT :limit")
     List<Message> findTopLevelBefore(Long channelId, Instant beforeCreatedAt, Long beforeId, int limit);
+
+    @Query("SELECT * FROM messages WHERE channel_id = :channelId AND parent_id IS NULL AND deleted_at IS NULL "
+            + "AND (created_at > :afterCreatedAt OR (created_at = :afterCreatedAt AND id > :afterId)) "
+            + "ORDER BY created_at ASC, id ASC LIMIT :limit")
+    List<Message> findTopLevelAfter(Long channelId, Instant afterCreatedAt, Long afterId, int limit);
 
     @Query("SELECT * FROM messages WHERE parent_id = :parentId AND deleted_at IS NULL "
             + "ORDER BY created_at ASC, id ASC")
     List<Message> findLiveReplies(Long parentId);
 
+    @Query("SELECT COUNT(*) FROM messages WHERE parent_id = :parentId AND deleted_at IS NULL")
+    long countLiveReplies(Long parentId);
+
+    @Query("SELECT parent_id AS id, COUNT(*) AS cnt FROM messages "
+            + "WHERE parent_id IN (:parentIds) AND deleted_at IS NULL GROUP BY parent_id")
+    List<IdCountRow> countRepliesByParentIds(Collection<Long> parentIds);
+
+    @Query("SELECT DISTINCT u.id AS user_id, u.username "
+            + "FROM messages m JOIN users u ON u.id = m.author_id "
+            + "WHERE (m.id = :parentId OR m.parent_id = :parentId) AND m.deleted_at IS NULL")
+    List<UnmutedMemberRow> findThreadParticipants(Long parentId);
+
     @Query("SELECT * FROM messages WHERE channel_id = :channelId AND pinned_at IS NOT NULL AND deleted_at IS NULL "
             + "ORDER BY pinned_at DESC, id DESC")
     List<Message> findLivePinned(Long channelId);
+
+    @Query("SELECT COUNT(*) FROM messages WHERE channel_id = :channelId AND pinned_at IS NOT NULL AND deleted_at IS NULL")
+    long countLivePinned(Long channelId);
+
+    @Query("UPDATE messages SET body_markdown = :body, edited_at = :editedAt WHERE id = :id AND deleted_at IS NULL")
+    long updateBody(Long id, String body, Instant editedAt);
+
+    @Query("UPDATE messages SET pinned_at = :pinnedAt, pinned_by = :pinnedBy WHERE id = :id AND deleted_at IS NULL")
+    long updatePin(Long id, @Nullable Instant pinnedAt, @Nullable Long pinnedBy);
+
+    @Query("SELECT filename FROM attachments WHERE message_id = :messageId AND deleted_at IS NULL ORDER BY id ASC")
+    List<String> findIndexFilenames(Long messageId);
+
+    @Query("SELECT msg.channel_id AS id, COUNT(*) AS cnt "
+            + "FROM messages msg "
+            + "LEFT JOIN channel_reads cr ON cr.channel_id = msg.channel_id AND cr.user_id = :userId "
+            + "WHERE msg.channel_id IN (:channelIds) "
+            + "AND msg.deleted_at IS NULL "
+            + "AND msg.author_id <> :userId "
+            + "AND msg.created_at > COALESCE(cr.last_read_at, '-infinity'::timestamptz) "
+            + "GROUP BY msg.channel_id")
+    List<IdCountRow> countUnreadPerChannel(Long userId, Collection<Long> channelIds);
 
     @Query("UPDATE messages SET deleted_at = :at, deleted_by = :by WHERE id = :id AND deleted_at IS NULL")
     long softDelete(Long id, Instant at, Long by);

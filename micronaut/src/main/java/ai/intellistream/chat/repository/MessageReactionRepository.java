@@ -17,10 +17,12 @@
 package ai.intellistream.chat.repository;
 
 import ai.intellistream.chat.domain.MessageReaction;
+import io.micronaut.data.annotation.Query;
 import io.micronaut.data.jdbc.annotation.JdbcRepository;
 import io.micronaut.data.model.query.builder.sql.Dialect;
 import io.micronaut.data.repository.CrudRepository;
 
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 
@@ -31,5 +33,22 @@ public interface MessageReactionRepository extends CrudRepository<MessageReactio
 
     List<MessageReaction> findByMessageIdInOrderByCreatedAtAsc(Collection<Long> messageIds);
 
+    @Query("INSERT INTO message_reactions (message_id, user_id, emoji, created_at) "
+            + "VALUES (:messageId, :userId, :emoji, :createdAt) "
+            + "ON CONFLICT (message_id, user_id, emoji) DO NOTHING")
+    void insertReactionIgnore(Long messageId, Long userId, String emoji, Instant createdAt);
+
+    @Query("SELECT r.message_id, r.user_id, u.username, r.emoji "
+            + "FROM message_reactions r JOIN users u ON u.id = r.user_id "
+            + "WHERE r.message_id = :messageId ORDER BY r.created_at ASC, r.id ASC")
+    List<ReactionUserRow> findWithUserByMessageId(Long messageId);
+
+    @Query("SELECT r.message_id, r.user_id, u.username, r.emoji "
+            + "FROM message_reactions r JOIN users u ON u.id = r.user_id "
+            + "WHERE r.message_id IN (:messageIds) ORDER BY r.created_at ASC, r.id ASC")
+    List<ReactionUserRow> findWithUserByMessageIdIn(Collection<Long> messageIds);
+
     long deleteByMessageIdAndUserIdAndEmoji(Long messageId, Long userId, String emoji);
+
+    void deleteByMessageIdIn(Collection<Long> messageIds);
 }

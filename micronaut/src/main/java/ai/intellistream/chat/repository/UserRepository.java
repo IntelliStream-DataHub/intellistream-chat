@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.repository;
 
+import ai.intellistream.chat.domain.NotificationLevel;
 import ai.intellistream.chat.domain.User;
 import io.micronaut.data.annotation.Query;
 import io.micronaut.data.jdbc.annotation.JdbcRepository;
@@ -70,4 +71,80 @@ public interface UserRepository extends CrudRepository<User, Long> {
     @Query("UPDATE users SET suspended_at = :suspendedAt, suspension_note = :note, suspended_by = :suspendedBy "
             + "WHERE id = :id")
     void updateSuspension(Long id, @Nullable Instant suspendedAt, @Nullable String note, @Nullable Long suspendedBy);
+
+    @Query("UPDATE users SET notify_default = :level WHERE id = :id")
+    long updateNotifyDefault(Long id, NotificationLevel level);
+
+    @Query("UPDATE users SET notify_dm_default = :level WHERE id = :id")
+    long updateNotifyDmDefault(Long id, NotificationLevel level);
+
+    @Query("UPDATE users SET email_notify_enabled = :enabled, "
+            + "email_notify_delay_minutes = :delayMinutes, email_notify_repeat_minutes = :repeatMinutes "
+            + "WHERE id = :id")
+    long updateEmailNotifyDefault(Long id, boolean enabled,
+                                  @Nullable Integer delayMinutes, @Nullable Integer repeatMinutes);
+
+    @Query("SELECT u.* FROM users u "
+            + "WHERE u.suspended_at IS NULL "
+            + "AND (CAST(:usernamePattern AS text) IS NULL OR lower(u.username) LIKE :usernamePattern ESCAPE '\\' "
+            + "     OR lower(COALESCE(u.display_name, '')) LIKE :usernamePattern ESCAPE '\\') "
+            + "AND (CAST(:domainPattern AS text) IS NULL OR lower(COALESCE(u.email, '')) LIKE :domainPattern ESCAPE '\\') "
+            + "AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = :channelId AND cm.user_id = u.id) "
+            + "ORDER BY u.created_at DESC, u.id DESC "
+            + "LIMIT :limit")
+    List<User> searchInviteCandidatesRecent(Long channelId, @Nullable String usernamePattern,
+                                            @Nullable String domainPattern, int limit);
+
+    @Query("SELECT u.* FROM users u "
+            + "WHERE u.suspended_at IS NULL "
+            + "AND (CAST(:usernamePattern AS text) IS NULL OR lower(u.username) LIKE :usernamePattern ESCAPE '\\' "
+            + "     OR lower(COALESCE(u.display_name, '')) LIKE :usernamePattern ESCAPE '\\') "
+            + "AND (CAST(:domainPattern AS text) IS NULL OR lower(COALESCE(u.email, '')) LIKE :domainPattern ESCAPE '\\') "
+            + "AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = :channelId AND cm.user_id = u.id) "
+            + "ORDER BY lower(u.username) ASC, u.id ASC "
+            + "LIMIT :limit")
+    List<User> searchInviteCandidatesAlpha(Long channelId, @Nullable String usernamePattern,
+                                           @Nullable String domainPattern, int limit);
+
+    @Query("SELECT u.* FROM users u "
+            + "WHERE u.suspended_at IS NULL "
+            + "AND (CAST(:usernamePattern AS text) IS NULL OR lower(u.username) LIKE :usernamePattern ESCAPE '\\' "
+            + "     OR lower(COALESCE(u.display_name, '')) LIKE :usernamePattern ESCAPE '\\') "
+            + "AND (CAST(:domainPattern AS text) IS NULL OR lower(COALESCE(u.email, '')) LIKE :domainPattern ESCAPE '\\') "
+            + "ORDER BY u.created_at DESC, u.id DESC "
+            + "LIMIT :limit")
+    List<User> searchDirectoryRecent(@Nullable String usernamePattern, @Nullable String domainPattern, int limit);
+
+    @Query("SELECT u.* FROM users u "
+            + "WHERE u.suspended_at IS NULL "
+            + "AND (CAST(:usernamePattern AS text) IS NULL OR lower(u.username) LIKE :usernamePattern ESCAPE '\\' "
+            + "     OR lower(COALESCE(u.display_name, '')) LIKE :usernamePattern ESCAPE '\\') "
+            + "AND (CAST(:domainPattern AS text) IS NULL OR lower(COALESCE(u.email, '')) LIKE :domainPattern ESCAPE '\\') "
+            + "ORDER BY lower(u.username) ASC, u.id ASC "
+            + "LIMIT :limit")
+    List<User> searchDirectoryAlpha(@Nullable String usernamePattern, @Nullable String domainPattern, int limit);
+
+    @Query("SELECT u.* FROM users u "
+            + "JOIN channel_members cm ON cm.user_id = u.id "
+            + "WHERE cm.channel_id = :channelId AND u.suspended_at IS NULL "
+            + "AND (CAST(:pattern AS text) IS NULL OR lower(u.username) LIKE :pattern ESCAPE '\\' "
+            + "     OR lower(COALESCE(u.display_name, '')) LIKE :pattern ESCAPE '\\') "
+            + "ORDER BY lower(u.username) ASC, u.id ASC LIMIT :limit")
+    List<User> searchChannelMembersForMention(Long channelId, @Nullable String pattern, int limit);
+
+    @Query("SELECT u.* FROM users u "
+            + "WHERE u.suspended_at IS NULL "
+            + "AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = :channelId AND cm.user_id = u.id) "
+            + "AND (CAST(:pattern AS text) IS NULL OR lower(u.username) LIKE :pattern ESCAPE '\\' "
+            + "     OR lower(COALESCE(u.display_name, '')) LIKE :pattern ESCAPE '\\') "
+            + "ORDER BY lower(u.username) ASC, u.id ASC LIMIT :limit")
+    List<User> searchNonChannelMembersForMention(Long channelId, @Nullable String pattern, int limit);
+
+    @Query("SELECT u.* FROM users u "
+            + "JOIN conversation_members cm ON cm.user_id = u.id "
+            + "WHERE cm.conversation_id = :conversationId AND u.suspended_at IS NULL "
+            + "AND (CAST(:pattern AS text) IS NULL OR lower(u.username) LIKE :pattern ESCAPE '\\' "
+            + "     OR lower(COALESCE(u.display_name, '')) LIKE :pattern ESCAPE '\\') "
+            + "ORDER BY lower(u.username) ASC, u.id ASC LIMIT :limit")
+    List<User> searchConversationMembersForMention(Long conversationId, @Nullable String pattern, int limit);
 }

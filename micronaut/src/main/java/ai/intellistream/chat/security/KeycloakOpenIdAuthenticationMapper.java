@@ -70,6 +70,9 @@ public class KeycloakOpenIdAuthenticationMapper extends DefaultOpenIdAuthenticat
         if (openIdClaims != null && openIdClaims.getSubject() != null && !openIdClaims.getSubject().isBlank()) {
             attrs.put("sub", openIdClaims.getSubject());
         }
+        if (tokenResponse != null && tokenResponse.getIdToken() != null && !tokenResponse.getIdToken().isBlank()) {
+            attrs.put("openIdToken", tokenResponse.getIdToken());
+        }
         return attrs;
     }
 

@@ -30,15 +30,24 @@ import java.util.Optional;
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface ConversationMessageRepository extends CrudRepository<ConversationMessage, Long> {
 
+    List<ConversationMessage> findByIdIn(Collection<Long> ids);
+
     @Query("SELECT * FROM conversation_messages WHERE id = :id FOR UPDATE")
     Optional<ConversationMessage> findByIdForUpdate(Long id);
 
     @Query("SELECT id FROM conversation_messages WHERE parent_id = :parentId ORDER BY id FOR UPDATE")
     List<Long> lockReplyIdsByParentId(Long parentId);
 
+    @Query("SELECT id FROM conversation_messages WHERE parent_id = :parentId ORDER BY id ASC")
+    List<Long> findReplyIds(Long parentId);
+
     @Query("SELECT * FROM conversation_messages WHERE conversation_id = :conversationId AND parent_id IS NULL "
             + "ORDER BY created_at DESC, id DESC LIMIT :limit")
     List<ConversationMessage> findRecentTopLevel(Long conversationId, int limit);
+
+    @Query("SELECT * FROM conversation_messages WHERE conversation_id = :conversationId AND parent_id IS NULL "
+            + "AND created_at > :after ORDER BY created_at ASC, id ASC LIMIT :limit")
+    List<ConversationMessage> findTopLevelAfterTimestamp(Long conversationId, Instant after, int limit);
 
     @Query("SELECT * FROM conversation_messages WHERE conversation_id = :conversationId AND parent_id IS NULL "
             + "AND (created_at < :beforeCreatedAt OR (created_at = :beforeCreatedAt AND id < :beforeId)) "
@@ -47,6 +56,24 @@ public interface ConversationMessageRepository extends CrudRepository<Conversati
 
     @Query("SELECT * FROM conversation_messages WHERE parent_id = :parentId ORDER BY created_at ASC, id ASC")
     List<ConversationMessage> findReplies(Long parentId);
+
+    @Query("SELECT COUNT(*) FROM conversation_messages WHERE parent_id = :parentId")
+    long countByParentId(Long parentId);
+
+    @Query("SELECT parent_id AS id, COUNT(*) AS cnt FROM conversation_messages "
+            + "WHERE parent_id IN (:parentIds) GROUP BY parent_id")
+    List<IdCountRow> countRepliesByParentIds(Collection<Long> parentIds);
+
+    @Query("SELECT DISTINCT u.id AS user_id, u.username "
+            + "FROM conversation_messages m JOIN users u ON u.id = m.author_id "
+            + "WHERE m.id = :parentId OR m.parent_id = :parentId")
+    List<UnmutedMemberRow> findThreadParticipants(Long parentId);
+
+    @Query("UPDATE conversation_messages SET body_markdown = :body, edited_at = :editedAt WHERE id = :id")
+    long updateBody(Long id, String body, Instant editedAt);
+
+    @Query("SELECT filename FROM conversation_attachments WHERE conversation_message_id = :messageId AND deleted_at IS NULL ORDER BY id ASC")
+    List<String> findIndexFilenames(Long messageId);
 
     void deleteByIdIn(Collection<Long> ids);
 }
