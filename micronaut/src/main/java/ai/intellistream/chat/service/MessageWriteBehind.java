@@ -211,22 +211,21 @@ public class MessageWriteBehind {
     void stop() {
         prefetchExecutor.shutdownNow();
         if (!running.compareAndSet(true, false)) {
-            for (var broadcaster : broadcasters) {
-                broadcaster.shutdown();
-            }
+            shutdownBroadcasters();
             return;
         }
-        for (var thread : flushers) {
-            join(thread);
-        }
+        // Let flushers finish any in-flight DB batch and exit naturally once running=false
+        // (within flushIntervalMillis) instead of interrupting them mid-getConnection/commit.
+        // Use a single shared deadline across all flushers so a DB outage doesn't multiply timeouts.
+        joinAllGracefully(flushers, TimeUnit.SECONDS.toNanos(30));
         for (int shard = 0; shard < queues.length; shard++) {
             flushRemaining(shard);
         }
-        join(indexer);
-        drainIndexQueue();
-        for (var broadcaster : broadcasters) {
-            broadcaster.shutdown();
+        if (indexer != null) {
+            joinAllGracefully(new Thread[]{indexer}, TimeUnit.SECONDS.toNanos(10));
         }
+        drainIndexQueue();
+        shutdownBroadcasters();
         log.info("Message write-behind stopped: enqueued={} written={} batches={} rejected={} failedRows={}",
                 enqueued.sum(), written.sum(), batches.sum(), rejected.sum(), failedRows.sum());
     }
@@ -289,13 +288,56 @@ public class MessageWriteBehind {
         return thread;
     }
 
-    private static void join(@Nullable Thread thread) {
-        if (thread == null) return;
-        thread.interrupt();
+    private static void joinAllGracefully(Thread[] threads, long graceNanos) {
+        if (threads == null || threads.length == 0) return;
+        long graceDeadline = System.nanoTime() + graceNanos;
         try {
-            thread.join(TimeUnit.SECONDS.toMillis(30));
+            for (var thread : threads) {
+                if (thread == null || !thread.isAlive()) continue;
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(graceDeadline - System.nanoTime());
+                if (remainingMs > 0) {
+                    thread.join(remainingMs);
+                }
+            }
+            boolean anyAlive = false;
+            for (var thread : threads) {
+                if (thread != null && thread.isAlive()) {
+                    log.warn("Thread {} did not exit within graceful shutdown window; interrupting", thread.getName());
+                    thread.interrupt();
+                    anyAlive = true;
+                }
+            }
+            if (anyAlive) {
+                long interruptDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                for (var thread : threads) {
+                    if (thread == null || !thread.isAlive()) continue;
+                    long remainingMs = TimeUnit.NANOSECONDS.toMillis(interruptDeadline - System.nanoTime());
+                    if (remainingMs > 0) {
+                        thread.join(remainingMs);
+                    }
+                }
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private void shutdownBroadcasters() {
+        for (var broadcaster : broadcasters) {
+            broadcaster.shutdown();
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        for (var broadcaster : broadcasters) {
+            long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+            try {
+                if (!broadcaster.awaitTermination(remainingMs, TimeUnit.MILLISECONDS)) {
+                    broadcaster.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                broadcaster.shutdownNow();
+                break;
+            }
         }
     }
 
@@ -392,10 +434,24 @@ public class MessageWriteBehind {
     }
 
     private void executeSingleInsert(PendingMessage row) throws SQLException {
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(INSERT_SQL)) {
-            bindInsert(ps, row);
-            ps.executeUpdate();
+        try (Connection conn = dataSource.getConnection()) {
+            boolean autoCommit = conn.getAutoCommit();
+            try (PreparedStatement ps = conn.prepareStatement(INSERT_SQL)) {
+                bindInsert(ps, row);
+                ps.executeUpdate();
+                if (!autoCommit) {
+                    conn.commit();
+                }
+            } catch (SQLException | RuntimeException ex) {
+                if (!autoCommit) {
+                    try {
+                        conn.rollback();
+                    } catch (SQLException suppressed) {
+                        ex.addSuppressed(suppressed);
+                    }
+                }
+                throw ex;
+            }
         }
     }
 

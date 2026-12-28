@@ -25,6 +25,7 @@ import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.service.AttachmentHook;
 import ai.intellistream.chat.service.ChannelExtrasHook;
 import ai.intellistream.chat.service.ConversationReactionService;
@@ -218,6 +219,9 @@ public class ConversationRestController {
         all.add(parent);
         all.addAll(replies);
         var hydrated = renderAll(conv.id(), all, me, (long) replies.size());
+        if (hydrated.isEmpty() || !parent.id().equals(hydrated.getFirst().id())) {
+            throw new ResourceNotFoundException("Message not found: " + messageId);
+        }
         return new ConversationThreadDto(hydrated.getFirst(), hydrated.subList(1, hydrated.size()));
     }
 

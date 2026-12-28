@@ -21,6 +21,7 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.service.AttachmentHook;
 import ai.intellistream.chat.service.ChannelExtrasHook;
 import ai.intellistream.chat.service.ChannelService;
@@ -190,22 +191,39 @@ public class MessageRestController {
         var authorIds = new HashSet<Long>();
         for (var m : all) authorIds.add(m.authorId());
         var usersById = userService.findByIdMap(authorIds);
+        var parentAuthor = usersById.get(parent.authorId());
+        if (parentAuthor == null) {
+            throw new ResourceNotFoundException("Message not found: " + id);
+        }
         var attachmentMap = attachmentHook.findForChannelMessages(msgIds);
         var reactionMap = reactionService.groupingsFor(msgIds, me);
         var knownMentions = markdown.resolveMentionUsernames(all.stream().map(Message::bodyMarkdown).toList());
 
-        var dtos = all.stream()
-                .filter(m -> usersById.containsKey(m.authorId()))
-                .map(m -> MessageDto.from(
-                        m,
-                        usersById.get(m.authorId()),
-                        markdown.render(m.bodyMarkdown(), knownMentions),
-                        attachmentMap.getOrDefault(m.id(), List.of()),
-                        reactionMap.getOrDefault(m.id(), List.of()),
-                        m.id().equals(parent.id()) ? replies.size() : 0L,
-                        List.of(), null, null))
-                .toList();
+        var dtos = new ArrayList<MessageDto>(1 + replies.size());
+        dtos.add(MessageDto.from(
+                parent,
+                parentAuthor,
+                markdown.render(parent.bodyMarkdown(), knownMentions),
+                attachmentMap.getOrDefault(parent.id(), List.of()),
+                reactionMap.getOrDefault(parent.id(), List.of()),
+                replies.size(),
+                List.of(), null, null));
+        for (var reply : replies) {
+            var replyAuthor = usersById.get(reply.authorId());
+            if (replyAuthor == null) continue;
+            dtos.add(MessageDto.from(
+                    reply,
+                    replyAuthor,
+                    markdown.render(reply.bodyMarkdown(), knownMentions),
+                    attachmentMap.getOrDefault(reply.id(), List.of()),
+                    reactionMap.getOrDefault(reply.id(), List.of()),
+                    0L,
+                    List.of(), null, null));
+        }
         var decorated = extras.decorateChannelMessages(dtos);
+        if (decorated.isEmpty() || !parent.id().equals(decorated.getFirst().id())) {
+            throw new ResourceNotFoundException("Message not found: " + id);
+        }
         return new ThreadDto(decorated.getFirst(), decorated.subList(1, decorated.size()));
     }
 

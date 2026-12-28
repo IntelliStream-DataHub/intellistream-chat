@@ -152,7 +152,7 @@ public class ChatWsAppHandler implements WsAppHandler {
         if (text.indexOf('@') < 0) {
             String trimmed = text.trim();
             String bodyHtml = markdown.render(trimmed, Set.of());
-            messageService.postBuffered(channel, user, text, msg -> {
+            var posted = messageService.postBuffered(channel, user, text, msg -> {
                 var dto = MessageDto.from(msg, user, bodyHtml, List.of(), List.of(), 0L, List.of(), null, null);
                 return () -> {
                     wsHub.broadcast("/topic/channels/" + channelId, MessageEvent.created(dto, finalClientId));
@@ -160,6 +160,8 @@ public class ChatWsAppHandler implements WsAppHandler {
                     extras.unfurlChannelMessage(dto);
                 };
             });
+            posted.whenFailed(() -> sendNotice(client, text, finalClientId, "error",
+                    "Message could not be saved. Please try again."));
             return;
         }
 
@@ -175,6 +177,8 @@ public class ChatWsAppHandler implements WsAppHandler {
             channelAlerts.alertMessage(dto);
             extras.unfurlChannelMessage(dto);
         });
+        posted.whenFailed(() -> sendNotice(client, text, finalClientId, "error",
+                "Message could not be saved. Please try again."));
     }
 
     private void handleTyping(WsClient client, long channelId) {

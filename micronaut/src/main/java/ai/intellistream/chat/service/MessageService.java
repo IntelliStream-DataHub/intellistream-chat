@@ -57,6 +57,10 @@ public class MessageService {
         public void whenDurable(Runnable action) {
             durability.whenDurable(action);
         }
+
+        public void whenFailed(Runnable action) {
+            durability.whenFailed(action);
+        }
     }
 
     public record DeletedMessage(Long id, Long channelId, @Nullable Long parentId) {}

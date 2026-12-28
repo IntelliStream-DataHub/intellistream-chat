@@ -31,6 +31,7 @@ public final class Durability {
 
     private State state = State.PENDING;
     private Runnable action;
+    private Runnable failureAction;
 
     public static Durability alreadyCommitted() {
         var handle = new Durability();
@@ -51,7 +52,24 @@ public final class Durability {
             }
         }
         if (runNow) {
-            run(action);
+            run(action, "Post-commit action (message broadcast) failed");
+        }
+    }
+
+    public void whenFailed(Runnable action) {
+        boolean runNow;
+        synchronized (this) {
+            switch (state) {
+                case PENDING -> {
+                    this.failureAction = action;
+                    runNow = false;
+                }
+                case FAILED -> runNow = true;
+                default -> runNow = false;
+            }
+        }
+        if (runNow) {
+            run(action, "Post-failure action (message error notice) failed");
         }
     }
 
@@ -62,25 +80,32 @@ public final class Durability {
             state = State.COMMITTED;
             pending = action;
             action = null;
+            failureAction = null;
         }
         if (pending != null) {
-            run(pending);
+            run(pending, "Post-commit action (message broadcast) failed");
         }
     }
 
     public void failed() {
+        Runnable pendingFailure;
         synchronized (this) {
             if (state != State.PENDING) return;
             state = State.FAILED;
             action = null;
+            pendingFailure = failureAction;
+            failureAction = null;
+        }
+        if (pendingFailure != null) {
+            run(pendingFailure, "Post-failure action (message error notice) failed");
         }
     }
 
-    private static void run(Runnable action) {
+    private static void run(Runnable action, String message) {
         try {
             action.run();
         } catch (RuntimeException e) {
-            log.warn("Post-commit action (message broadcast) failed", e);
+            log.warn(message, e);
         }
     }
 }
