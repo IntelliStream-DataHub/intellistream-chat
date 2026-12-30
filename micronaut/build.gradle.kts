@@ -1,9 +1,11 @@
+import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
 import java.security.MessageDigest
 
 plugins {
     java
     id("io.micronaut.application") version "5.1.0"
     id("io.micronaut.aot") version "5.1.0"
+    id("com.gradleup.shadow") version "9.6.1"
 }
 
 group = "ai.intellistream"
@@ -217,6 +219,12 @@ dependencies {
 
 application {
     mainClass = "ai.intellistream.chat.ChatApplication"
+}
+
+tasks.named<ShadowJar>("shadowJar") {
+    archiveBaseName.set("intellistream-chat-micronaut")
+    archiveClassifier.set("all")
+    mergeServiceFiles()
 }
 
 tasks.withType<JavaCompile>().configureEach {

@@ -6,20 +6,47 @@
 #   ./gradlew bootJar
 #   ./scripts/package-release.sh v0.3
 #
+#   ./gradlew :micronaut:shadowJar
+#   ./scripts/package-release.sh --micronaut v2.0.0
+#
 # The jar is the only thing needed to run the app. The bundles are already inside it, and they are
 # copied out here for anyone serving them from a CDN or a proxy. Output lands in build/release/.
 set -euo pipefail
 
-tag=${1:?usage: scripts/package-release.sh <tag>}
+mode="spring"
+if [ "${1:-}" = "--micronaut" ]; then
+  mode="micronaut"
+  shift
+fi
+
+tag=${1:?usage: scripts/package-release.sh [--micronaut] <tag>}
 root=$(cd "$(dirname "$0")/.." && pwd)
 out="$root/build/release"
 name="intellistream-chat-$tag"
 stage="$out/$name"
 
-jars=$(ls "$root"/build/libs/*.jar | grep -v -- '-plain\.jar' || true)
-if [ "$(printf '%s\n' "$jars" | grep -c .)" -ne 1 ]; then
-  echo "expected exactly one runnable jar in build/libs/, found:" >&2
-  printf '%s\n' "$jars" >&2
+if [ "$mode" = "micronaut" ]; then
+  jars=$(ls "$root"/micronaut/build/libs/*-all.jar 2>/dev/null || true)
+  if [ "$(printf '%s\n' "$jars" | grep -c .)" -ne 1 ]; then
+    echo "expected exactly one shadow jar in micronaut/build/libs/*-all.jar, found:" >&2
+    printf '%s\n' "$jars" >&2
+    exit 1
+  fi
+else
+  jars=$(ls "$root"/build/libs/*.jar 2>/dev/null | grep -v -- '-plain\.jar' || true)
+  if [ "$(printf '%s\n' "$jars" | grep -c .)" -ne 1 ]; then
+    echo "expected exactly one runnable jar in build/libs/, found:" >&2
+    printf '%s\n' "$jars" >&2
+    exit 1
+  fi
+fi
+
+if [ ! -d "$root/build/generated/assets/static" ]; then
+  echo "expected built assets in build/generated/assets/static; run ./gradlew buildAssets (or ./gradlew :micronaut:shadowJar) first" >&2
+  exit 1
+fi
+if [ "$mode" = "micronaut" ] && [ ! -d "$root/micronaut/build/generated/micronaut-assets/static" ]; then
+  echo "expected Micronaut native-WS assets in micronaut/build/generated/micronaut-assets/static; run ./gradlew :micronaut:shadowJar first" >&2
   exit 1
 fi
 
@@ -29,7 +56,13 @@ mkdir -p "$stage/assets"
 cp "$jars" "$out/$name.jar"
 cp "$jars" "$stage/$name.jar"
 cp -r "$root/build/generated/assets/static/." "$stage/assets/"
+if [ "$mode" = "micronaut" ]; then
+  cp -r "$root/micronaut/build/generated/micronaut-assets/static/." "$stage/assets/"
+fi
 cp "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$root/QUICKSTART-MANUAL.md" "$stage/"
+if [ "$mode" = "micronaut" ] && [ -f "$root/UPGRADING-MICRONAUT.md" ]; then
+  cp "$root/UPGRADING-MICRONAUT.md" "$stage/"
+fi
 
 cat > "$stage/README.txt" <<EOF
 IntelliStream Chat $tag

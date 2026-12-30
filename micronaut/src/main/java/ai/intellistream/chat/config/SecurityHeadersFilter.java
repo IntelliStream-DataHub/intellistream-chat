@@ -92,9 +92,44 @@ public final class SecurityHeadersFilter {
             headers.add(HttpHeaders.PRAGMA, "no-cache");
             headers.add(HttpHeaders.EXPIRES, "0");
         }
-        if (isEffectivelyHttps(request) && !headers.contains("Strict-Transport-Security")) {
-            headers.add("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+        if (isEffectivelyHttps(request)) {
+            if (!headers.contains("Strict-Transport-Security")) {
+                headers.add("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+            }
+            // Ensure cookies emitted by framework internals (e.g. OAuth2 state/nonce/PKCE cookies
+            // that inspect only request.isSecure()) also carry Secure behind a trusted TLS proxy.
+            if (!request.isSecure()) {
+                var setCookies = headers.getAll(HttpHeaders.SET_COOKIE);
+                if (!setCookies.isEmpty()) {
+                    boolean modified = false;
+                    var hardened = new java.util.ArrayList<String>(setCookies.size());
+                    for (String cookie : setCookies) {
+                        if (!hasSecureAttribute(cookie)) {
+                            hardened.add(cookie + "; Secure");
+                            modified = true;
+                        } else {
+                            hardened.add(cookie);
+                        }
+                    }
+                    if (modified) {
+                        headers.remove(HttpHeaders.SET_COOKIE);
+                        for (String cookie : hardened) {
+                            headers.add(HttpHeaders.SET_COOKIE, cookie);
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private static boolean hasSecureAttribute(String setCookieHeader) {
+        String[] parts = setCookieHeader.split(";");
+        for (int i = 1; i < parts.length; i++) {
+            if ("secure".equalsIgnoreCase(parts[i].trim())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -106,7 +141,13 @@ public final class SecurityHeadersFilter {
             return true;
         }
         String proto = request.getHeaders().get("X-Forwarded-Proto");
-        if (proto == null || !"https".equalsIgnoreCase(proto.trim())) {
+        if (proto == null || proto.isBlank()) {
+            return false;
+        }
+        // Multi-hop proxy chains send comma-separated schemes (client-facing hop first).
+        int comma = proto.indexOf(',');
+        String firstHop = (comma >= 0 ? proto.substring(0, comma) : proto).trim();
+        if (!"https".equalsIgnoreCase(firstHop)) {
             return false;
         }
         return isTrustedProxyAddress(request.getRemoteAddress());

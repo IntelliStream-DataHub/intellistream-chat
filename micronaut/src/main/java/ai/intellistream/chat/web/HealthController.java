@@ -16,6 +16,8 @@
 
 package ai.intellistream.chat.web;
 
+import ai.intellistream.chat.config.ReadReplicaRoutingDataSource;
+import io.micronaut.data.connection.jdbc.advice.DelegatingDataSource;
 import io.micronaut.data.jdbc.runtime.JdbcOperations;
 import io.micronaut.http.HttpResponse;
 import io.micronaut.http.HttpStatus;
@@ -30,16 +32,19 @@ import io.micronaut.transaction.SynchronousTransactionManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.sql.DataSource;
 import java.sql.Connection;
 
 /**
  * Operational health probe at {@code /actuator/health} (matching existing systemd/proxy configs)
  * verifying database connectivity without exposing internal details.
  *
- * <p>Deliberately uses programmatic {@link SynchronousTransactionManager#executeRead} inside the
- * {@code try/catch} rather than {@code @ReadOnly} on the controller method: an interceptor-managed
- * transaction acquires the connection before the method body runs, which would let a DB outage
- * escape as HTTP 500 with a Hikari/PgJDBC message instead of {@code 503 {"status":"DOWN"}}.
+ * <p>Deliberately uses programmatic transaction boundaries inside {@code try/catch} rather than
+ * AOP annotations on the controller method so a DB outage returns {@code 503 {"status":"DOWN"}}
+ * instead of HTTP 500 with a Hikari/PgJDBC message. Always probes the primary via
+ * {@link SynchronousTransactionManager#executeWrite}, and when optional read-replica routing is
+ * active, probes the replica via {@link SynchronousTransactionManager#executeRead} as well so a
+ * primary outage cannot be masked by a reachable standby.
  */
 @Controller
 @Secured(SecurityRule.IS_ANONYMOUS)
@@ -49,30 +54,44 @@ public class HealthController {
 
     private final SynchronousTransactionManager<Connection> txManager;
     private final JdbcOperations jdbc;
+    private final boolean replicaRoutingActive;
 
     public HealthController(SynchronousTransactionManager<Connection> txManager,
-                            JdbcOperations jdbc) {
+                            JdbcOperations jdbc,
+                            DataSource dataSource) {
         this.txManager = txManager;
         this.jdbc = jdbc;
+        this.replicaRoutingActive =
+                DelegatingDataSource.unwrapDataSource(dataSource) instanceof ReadReplicaRoutingDataSource;
     }
 
     @Get("/actuator/health")
     @ExecuteOn(TaskExecutors.BLOCKING)
     public HttpResponse<HealthResponse> health() {
         try {
-            Boolean ok = txManager.executeRead(status ->
-                    jdbc.prepareStatement("SELECT 1", ps -> {
-                        try (var rs = ps.executeQuery()) {
-                            return rs.next();
-                        }
-                    }));
-            if (Boolean.TRUE.equals(ok)) {
-                return HttpResponse.ok(new HealthResponse("UP"));
+            Boolean primaryOk = txManager.executeWrite(status -> probeSelectOne());
+            if (!Boolean.TRUE.equals(primaryOk)) {
+                return HttpResponse.status(HttpStatus.SERVICE_UNAVAILABLE).body(new HealthResponse("DOWN"));
             }
+            if (replicaRoutingActive) {
+                Boolean replicaOk = txManager.executeRead(status -> probeSelectOne());
+                if (!Boolean.TRUE.equals(replicaOk)) {
+                    return HttpResponse.status(HttpStatus.SERVICE_UNAVAILABLE).body(new HealthResponse("DOWN"));
+                }
+            }
+            return HttpResponse.ok(new HealthResponse("UP"));
         } catch (Exception ex) {
             log.warn("Database health probe failed: {}: {}", ex.getClass().getSimpleName(), ex.getMessage());
         }
         return HttpResponse.status(HttpStatus.SERVICE_UNAVAILABLE).body(new HealthResponse("DOWN"));
+    }
+
+    private Boolean probeSelectOne() {
+        return jdbc.prepareStatement("SELECT 1", ps -> {
+            try (var rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        });
     }
 
     @Serdeable

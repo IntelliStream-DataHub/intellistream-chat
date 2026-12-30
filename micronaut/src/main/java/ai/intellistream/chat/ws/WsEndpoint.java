@@ -16,7 +16,7 @@
 
 package ai.intellistream.chat.ws;
 
-import ai.intellistream.chat.config.SecurityHeadersFilter;
+import ai.intellistream.chat.config.TrustedProxyHttpHostResolver;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.AccountSuspendedException;
 import ai.intellistream.chat.moderation.SuspensionRegistry;
@@ -329,34 +329,25 @@ public class WsEndpoint {
                 || (!"http".equalsIgnoreCase(originScheme) && !"https".equalsIgnoreCase(originScheme))) {
             return false;
         }
-        boolean expectedHttps = SecurityHeadersFilter.isEffectivelyHttps(request);
-        if (expectedHttps && !"https".equalsIgnoreCase(originScheme)) {
-            return false;
-        }
-        String rawHostHeader = null;
-        if (SecurityHeadersFilter.isTrustedProxyAddress(request.getRemoteAddress())) {
-            rawHostHeader = request.getHeaders().get("X-Forwarded-Host");
-            if (rawHostHeader != null && rawHostHeader.contains(",")) {
-                rawHostHeader = rawHostHeader.substring(0, rawHostHeader.indexOf(',')).trim();
-            }
-        }
-        if (rawHostHeader == null || rawHostHeader.isBlank()) {
-            rawHostHeader = request.getHeaders().get(HttpHeaders.HOST);
-        }
-        if (rawHostHeader == null || rawHostHeader.isBlank()) {
+        var expectedOriginOpt = TrustedProxyHttpHostResolver.resolveRequestOrigin(request, null);
+        if (expectedOriginOpt.isEmpty()) {
             return false;
         }
         URI expectedUri;
         try {
-            expectedUri = URI.create((expectedHttps ? "https://" : "http://") + rawHostHeader.trim());
+            expectedUri = URI.create(expectedOriginOpt.get());
         } catch (IllegalArgumentException ex) {
+            return false;
+        }
+        String expectedScheme = expectedUri.getScheme();
+        if ("https".equalsIgnoreCase(expectedScheme) && !"https".equalsIgnoreCase(originScheme)) {
             return false;
         }
         if (expectedUri.getHost() == null || !originHost.equalsIgnoreCase(expectedUri.getHost())) {
             return false;
         }
         int originPort = effectivePort(originScheme, originUri.getPort());
-        int expectedPort = effectivePort(expectedHttps ? "https" : "http", expectedUri.getPort());
+        int expectedPort = effectivePort(expectedScheme, expectedUri.getPort());
         return originPort == expectedPort;
     }
 

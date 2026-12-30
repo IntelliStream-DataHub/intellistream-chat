@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat;
 
+import ai.intellistream.chat.config.VaultBootstrap;
 import io.micronaut.runtime.Micronaut;
 
 public final class ChatApplication {
@@ -23,9 +24,10 @@ public final class ChatApplication {
     private ChatApplication() {}
 
     public static void main(String[] args) {
-        Micronaut.build(args)
+        var builder = Micronaut.build(args)
                 .mainClass(ChatApplication.class)
-                .defaultEnvironments("prod")
-                .start();
+                .defaultEnvironments("prod");
+        VaultBootstrap.loadPropertySource(args).ifPresent(builder::propertySources);
+        builder.start();
     }
 }

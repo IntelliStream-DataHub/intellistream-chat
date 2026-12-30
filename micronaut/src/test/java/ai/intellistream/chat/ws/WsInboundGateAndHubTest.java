@@ -224,6 +224,23 @@ class WsInboundGateAndHubTest {
         // Public peer cannot spoof X-Forwarded-Host to make evil.example match
         assertThat(WsEndpoint.isOriginAllowed(
                 upgradeReq(publicPeer, "chat.example.test", "https://evil.example.test", "evil.example.test", "https"))).isFalse();
+
+        // nginx on non-default port ($host without :port + X-Forwarded-Port: 8443)
+        assertThat(WsEndpoint.isOriginAllowed(
+                upgradeReq(loopback, "chat.example.test", "https://chat.example.test:8443",
+                        "chat.example.test", "https", "8443"))).isTrue();
+        assertThat(WsEndpoint.isOriginAllowed(
+                upgradeReq(loopback, "chat.example.test", "https://chat.example.test",
+                        "chat.example.test", "https", "8443"))).isFalse();
+
+        // ALB / SNI proxy (Host: chat.example.test:8080 + X-Forwarded-Proto: https + X-Forwarded-Port: 443)
+        assertThat(WsEndpoint.isOriginAllowed(
+                upgradeReq(loopback, "chat.example.test:8080", "https://chat.example.test",
+                        null, "https", "443"))).isTrue();
+
+        // Missing Host and X-Forwarded-Host fails closed when Origin is present
+        assertThat(WsEndpoint.isOriginAllowed(
+                upgradeReq(loopback, null, "https://chat.example.test", null, "https", "443"))).isFalse();
     }
 
     @Test
@@ -455,6 +472,12 @@ class WsInboundGateAndHubTest {
 
     private static HttpRequest<?> upgradeReq(InetAddress peer, String host, String origin,
                                              String xForwardedHost, String xForwardedProto) {
+        return upgradeReq(peer, host, origin, xForwardedHost, xForwardedProto, null);
+    }
+
+    private static HttpRequest<?> upgradeReq(InetAddress peer, String host, String origin,
+                                             String xForwardedHost, String xForwardedProto,
+                                             String xForwardedPort) {
         var req = new SimpleHttpRequest<>(HttpMethod.GET, "/ws", null) {
             @Override
             public InetSocketAddress getRemoteAddress() {
@@ -465,6 +488,7 @@ class WsInboundGateAndHubTest {
         if (origin != null) req.header(HttpHeaders.ORIGIN, origin);
         if (xForwardedHost != null) req.header("X-Forwarded-Host", xForwardedHost);
         if (xForwardedProto != null) req.header("X-Forwarded-Proto", xForwardedProto);
+        if (xForwardedPort != null) req.header("X-Forwarded-Port", xForwardedPort);
         return req;
     }
 }

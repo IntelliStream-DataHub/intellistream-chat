@@ -65,7 +65,9 @@ public class SuspensionRegistry {
         synchronized (this) {
             startGeneration = mutationGeneration;
         }
-        int loaded = txManager.executeRead(status -> jdbc.prepareStatement(
+        // Read from primary (executeWrite) so startup neither depends on an optional read replica
+        // being reachable nor misses a freshly-issued ban due to replication lag.
+        int loaded = txManager.executeWrite(status -> jdbc.prepareStatement(
                 "SELECT id, subject FROM users WHERE suspended_at IS NOT NULL",
                 ps -> {
                     Set<Long> freshIds = new HashSet<>();

@@ -15,6 +15,11 @@ micronaut:
     idle-timeout: 75s
     max-request-size: ${ICHAT_MAX_REQUEST_SIZE:10737418240}
     max-request-buffer-size: 10MB
+    host-resolution:
+      protocol-header: X-Forwarded-Proto
+      host-header: X-Forwarded-Host
+      port-header: X-Forwarded-Port
+      port-in-host: true
     netty:
       max-initial-line-length: 8192
       max-header-size: 16384
@@ -33,6 +38,7 @@ micronaut:
         mapping: /**
         paths: classpath:static
   session:
+    max-inactive-interval: 8h
     http:
       cookie-same-site: Strict
       cookie-http-only: true
@@ -160,11 +166,12 @@ micronaut:
 
 datasources:
   default:
-    url: ${ICHAT_DB_URL}
-    username: ${ICHAT_DB_USERNAME}
-    password: ${ICHAT_DB_PASSWORD}
+    url: ${ICHAT_DB_URL:`jdbc:postgresql://localhost:5432/intellistream_chat`}
+    username: ${ICHAT_DB_USERNAME:ichat_role}
+    password: ${ICHAT_DB_PASSWORD:ichat_role}
     driver-class-name: org.postgresql.Driver
     dialect: POSTGRES
+    pool-name: ${ICHAT_DB_POOL_NAME:ichat-writer}
     maximum-pool-size: ${ICHAT_DB_POOL_SIZE:20}
     minimum-idle: 5
     data-source-properties:
@@ -184,10 +191,26 @@ endpoints:
 ichat:
   assets:
     unbundled: ${ICHAT_ASSETS_UNBUNDLED:false}
+  datasource:
+    replica:
+      enabled: ${ICHAT_DB_REPLICA_ENABLED:false}
+      url: ${ICHAT_DB_REPLICA_URL:}
+      username: ${ICHAT_DB_REPLICA_USERNAME:}
+      password: ${ICHAT_DB_REPLICA_PASSWORD:}
+  vault:
+    enabled: ${ICHAT_VAULT_ENABLED:false}
+    uri: ${ICHAT_VAULT_URI:}
+    path: ${ICHAT_VAULT_PATH:intellistream-chat}
+    token: ${ICHAT_VAULT_TOKEN:}
+    role-id: ${ICHAT_VAULT_ROLE_ID:}
+    role-id-file: ${ICHAT_VAULT_ROLE_ID_FILE:}
+    secret-id: ${ICHAT_VAULT_SECRET_ID:}
+    secret-id-file: ${ICHAT_VAULT_SECRET_ID_FILE:}
+    approle-path: ${ICHAT_VAULT_APPROLE_PATH:approle}
   security:
     keycloak:
       client-id: ${KEYCLOAK_CLIENT_ID:ichat-client}
-      issuer-uri: ${KEYCLOAK_ISSUER_URI}
+      issuer-uri: ${KEYCLOAK_ISSUER_URI:`http://localhost:8081/realms/ichat-realm`}
     jwt:
       accepted-clients: ${ICHAT_JWT_ACCEPTED_CLIENTS:${ichat.security.keycloak.client-id}}
   api-keys:
@@ -233,7 +256,10 @@ ichat:
     max-plaintext-bytes: ${ICHAT_SECRETS_MAX_PLAINTEXT_BYTES:16384}
     max-waiting-per-user: ${ICHAT_SECRETS_MAX_WAITING_PER_USER:50}
     display-seconds: ${ICHAT_SECRETS_DISPLAY_SECONDS:300}
+    lifetimes: ${ICHAT_SECRETS_LIFETIMES:1h,1d,7d}
+    default-lifetime: ${ICHAT_SECRETS_DEFAULT_LIFETIME:1d}
     retention: ${ICHAT_SECRETS_RETENTION:30d}
+    sweep-ms: ${ICHAT_SECRETS_SWEEP_MS:300000}
   calls:
     enabled: ${ICHAT_CALLS_ENABLED:true}
     turn-urls: ${ICHAT_TURN_URLS:}
@@ -263,6 +289,9 @@ ichat:
     scheduler-enabled: ${ICHAT_MAIL_SCHEDULER_ENABLED:true}
     batch-size: ${ICHAT_MAIL_BATCH_SIZE:100}
     max-lookback-hours: ${ICHAT_MAIL_MAX_LOOKBACK_HOURS:48}
+    connect-timeout-ms: ${ICHAT_MAIL_CONNECT_TIMEOUT_MS:10000}
+    read-timeout-ms: ${ICHAT_MAIL_READ_TIMEOUT_MS:10000}
+    write-timeout-ms: ${ICHAT_MAIL_WRITE_TIMEOUT_MS:10000}
   mcp:
     enabled: ${ICHAT_MCP_ENABLED:true}
   api-docs:
