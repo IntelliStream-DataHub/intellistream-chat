@@ -43,5 +43,7 @@ public interface MessageIndexHook {
 
     default void deleteConversationMessages(Collection<Long> messageIds) {}
 
+    default void reindexAuthorMessages(long authorId) {}
+
     MessageIndexHook NOOP = new MessageIndexHook() {};
 }

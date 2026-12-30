@@ -52,4 +52,20 @@ public final class TxCallbacks {
             guarded.run();
         }
     }
+
+    public static void afterRollback(@Nullable TransactionStatus<?> status, Runnable action) {
+        if (status == null) return;
+        status.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(Status completionStatus) {
+                if (completionStatus == Status.ROLLED_BACK) {
+                    try {
+                        action.run();
+                    } catch (RuntimeException ex) {
+                        log.warn("Post-rollback cleanup failed: {}", ex.getMessage(), ex);
+                    }
+                }
+            }
+        });
+    }
 }

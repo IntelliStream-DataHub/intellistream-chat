@@ -71,6 +71,55 @@ public interface AttachmentRepository extends CrudRepository<Attachment, Long> {
 
     List<Attachment> findByMessageIdAndDeletedAtIsNullOrderByCreatedAtAsc(Long messageId);
 
+    @Query("SELECT * FROM attachments WHERE message_id = :messageId ORDER BY created_at ASC, id ASC")
+    List<Attachment> findByMessageIdOrderByCreatedAtAsc(Long messageId);
+
+    @Query("SELECT * FROM attachments WHERE message_id IN (:messageIds) ORDER BY created_at ASC, id ASC")
+    List<Attachment> findByMessageIdInOrderByCreatedAtAsc(Collection<Long> messageIds);
+
+    @Query("SELECT a.id, a.filename, a.content_type, a.size_bytes, a.created_at, "
+            + "m.id AS message_id, m.parent_id, "
+            + "u.username AS uploader_username, u.display_name AS uploader_display_name, "
+            + "u.avatar_storage_key AS uploader_avatar_key, u.avatar_updated_at AS uploader_avatar_updated_at "
+            + "FROM attachments a "
+            + "JOIN messages m ON m.id = a.message_id "
+            + "JOIN users u ON u.id = m.author_id "
+            + "WHERE m.channel_id = :channelId "
+            + "AND a.deleted_at IS NULL AND m.deleted_at IS NULL "
+            + "AND lower(a.filename) LIKE :pattern ESCAPE '!' "
+            + "ORDER BY a.created_at DESC, a.id DESC "
+            + "LIMIT :limit OFFSET :offset")
+    List<ChannelFileRow> findLiveInChannel(Long channelId, String pattern, int limit, long offset);
+
+    @Query("SELECT COUNT(*) FROM attachments a JOIN messages m ON m.id = a.message_id "
+            + "WHERE m.channel_id = :channelId AND a.deleted_at IS NULL AND m.deleted_at IS NULL "
+            + "AND lower(a.filename) LIKE :pattern ESCAPE '!'")
+    long countLiveInChannel(Long channelId, String pattern);
+
+    @Query("SELECT a.id, a.filename, a.content_type, a.size_bytes, a.created_at, "
+            + "m.id AS message_id, m.parent_id, m.deleted_at AS message_deleted_at, "
+            + "c.id AS channel_id, c.name AS channel_name "
+            + "FROM attachments a "
+            + "JOIN messages m ON m.id = a.message_id "
+            + "JOIN channels c ON c.id = m.channel_id "
+            + "WHERE m.author_id = :ownerId AND a.deleted_at IS NULL "
+            + "AND lower(a.filename) LIKE :pattern ESCAPE '!' "
+            + "ORDER BY a.created_at DESC, a.id DESC "
+            + "LIMIT :limit")
+    List<UserChannelFileRow> findUploadedBy(Long ownerId, String pattern, int limit);
+
+    @Query("SELECT COUNT(*) FROM attachments a JOIN messages m ON m.id = a.message_id "
+            + "WHERE m.author_id = :ownerId AND a.deleted_at IS NULL "
+            + "AND lower(a.filename) LIKE :pattern ESCAPE '!'")
+    long countUploadedBy(Long ownerId, String pattern);
+
+    @Query("SELECT COALESCE(SUM(a.size_bytes), 0) FROM attachments a JOIN messages m ON m.id = a.message_id "
+            + "WHERE m.author_id = :ownerId AND a.deleted_at IS NULL")
+    long sumBytesUploadedBy(Long ownerId);
+
+    @Query("SELECT storage_key FROM attachments WHERE deleted_at IS NULL")
+    List<String> findAllLiveStorageKeys();
+
     @Query("UPDATE attachments SET deleted_at = :at, deleted_by = :by, deleted_by_username = :byUsername "
             + "WHERE id = :id AND deleted_at IS NULL")
     long tombstone(Long id, Instant at, Long by, String byUsername);

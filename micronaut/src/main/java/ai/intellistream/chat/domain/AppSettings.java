@@ -36,4 +36,12 @@ public record AppSettings(
         @MappedProperty("updated_at") Instant updatedAt
 ) {
     public static final short SINGLETON_ID = 1;
+
+    public boolean hasCustomLogo() {
+        return logoPath != null && !logoPath.isBlank();
+    }
+
+    public long logoVersion() {
+        return logoUpdatedAt == null ? 0L : logoUpdatedAt.toEpochMilli();
+    }
 }

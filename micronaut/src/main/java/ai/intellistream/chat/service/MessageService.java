@@ -400,6 +400,16 @@ public class MessageService {
         });
     }
 
+    public void reindexAfterAttachmentChange(Message message, String authorUsername,
+                                             io.micronaut.transaction.@Nullable TransactionStatus<?> status) {
+        var filenames = messageRepository.findIndexFilenames(message.id());
+        long msgId = message.id();
+        long chId = message.channelId();
+        String bodyMd = message.bodyMarkdown();
+        TxCallbacks.afterCommit(status, () ->
+                messageIndex.indexChannelMessage(msgId, chId, authorUsername, bodyMd, filenames));
+    }
+
     private static void validate(@Nullable String body) {
         if (body == null || body.isBlank()) {
             throw new IllegalArgumentException("Message body cannot be empty");

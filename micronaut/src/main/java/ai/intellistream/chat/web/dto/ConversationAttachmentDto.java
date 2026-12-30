@@ -16,6 +16,9 @@
 
 package ai.intellistream.chat.web.dto;
 
+import ai.intellistream.chat.attachments.AttachmentMedia;
+import ai.intellistream.chat.attachments.PreviewableAttachments;
+import ai.intellistream.chat.domain.ConversationAttachment;
 import io.micronaut.serde.annotation.Serdeable;
 import org.jspecify.annotations.Nullable;
 
@@ -34,4 +37,21 @@ public record ConversationAttachmentDto(
         @Nullable Instant deletedAt,
         @Nullable String deletedBy,
         @Nullable String videoType
-) {}
+) {
+    public static ConversationAttachmentDto from(long conversationId, ConversationAttachment a) {
+        boolean gone = a.isDeleted();
+        var kind = gone ? null : PreviewableAttachments.kindOf(a.filename(), a.contentType());
+        return new ConversationAttachmentDto(
+                a.id(),
+                a.filename(),
+                a.contentType(),
+                a.sizeBytes(),
+                gone ? null : "/api/conversations/" + conversationId + "/attachments/" + a.id() + "/download",
+                kind == null ? null : "/api/conversations/" + conversationId + "/attachments/" + a.id() + "/" + kind.slug(),
+                kind == null ? null : kind.slug(),
+                a.createdAt(),
+                a.deletedAt(),
+                gone ? a.deletedByUsername() : null,
+                gone ? null : AttachmentMedia.videoType(a.contentType(), a.filename()));
+    }
+}

@@ -83,4 +83,11 @@ public interface ChannelRepository extends CrudRepository<Channel, Long> {
 
     @Query("DELETE FROM channels WHERE id = :id")
     long deleteChannelById(Long id);
+
+    @Query("SELECT id FROM channels WHERE type = :type")
+    List<Long> findIdsByType(ChannelType type);
+
+    @Query("SELECT * FROM channels WHERE lower(slug) = lower(:name) OR lower(name) = lower(:name) "
+            + "ORDER BY id ASC LIMIT 1")
+    Optional<Channel> findFirstBySlugOrNameIgnoreCase(String name);
 }

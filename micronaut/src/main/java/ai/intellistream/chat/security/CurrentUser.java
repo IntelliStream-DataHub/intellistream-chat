@@ -16,12 +16,19 @@
 
 package ai.intellistream.chat.security;
 
+import ai.intellistream.chat.attachments.AttachmentBytes;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.AccountSuspendedException;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.service.UserService;
 import io.micronaut.security.authentication.Authentication;
 import jakarta.inject.Singleton;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.ZoneId;
+import java.util.Optional;
 
 /**
  * Single bridge between Micronaut Security {@link Authentication} (OIDC session, Bearer JWT, or
@@ -29,6 +36,9 @@ import jakarta.inject.Singleton;
  */
 @Singleton
 public class CurrentUser {
+
+    private static final Logger log = LoggerFactory.getLogger(CurrentUser.class);
+    private static final String ZONEINFO_CLAIM = "zoneinfo";
 
     private final UserService userService;
     private final UserRepository users;
@@ -38,7 +48,11 @@ public class CurrentUser {
         this.users = users;
     }
 
-    public User resolve(Authentication auth) {
+    public Optional<User> signedIn(@Nullable Authentication auth) {
+        return auth == null ? Optional.empty() : Optional.of(resolve(auth));
+    }
+
+    public User resolve(@Nullable Authentication auth) {
         if (auth == null) {
             throw new UnauthenticatedException("Authentication required");
         }
@@ -53,7 +67,58 @@ public class CurrentUser {
         if (user.isSuspended()) {
             throw new AccountSuspendedException(user.username());
         }
+        return syncZoneFromClaims(auth, user);
+    }
+
+    private User syncZoneFromClaims(Authentication auth, User user) {
+        if (auth instanceof ApiKeyAuthentication || user.id() == null) return user;
+        try {
+            String raw = stringAttr(auth.getAttributes().get(ZONEINFO_CLAIM));
+            if (raw == null) return user;
+            String trimmed = raw.trim();
+            if (!ZoneId.getAvailableZoneIds().contains(trimmed)) return user;
+            String normalized = ZoneId.of(trimmed).getId();
+            if (!normalized.equals(user.oidcZoneId())) {
+                users.updateOidcZone(user.id(), normalized);
+                return new User(
+                        user.id(), user.subject(), user.username(), user.email(), user.emailVerified(),
+                        user.displayName(), user.createdAt(), user.theme(), user.tutorialDismissed(),
+                        user.zoneId(), normalized, user.detectedZoneId(), user.hourCycle(), user.dateStyle(),
+                        user.zonePromptDismissed(), user.notifyDefault(), user.notifyDmDefault(),
+                        user.emailNotifyEnabled(), user.emailNotifyDelayMinutes(), user.emailNotifyRepeatMinutes(),
+                        user.avatarStorageKey(), user.avatarContentType(), user.avatarUpdatedAt(),
+                        user.lastActiveAt(), user.admin(), user.suspendedAt(), user.suspendedBy(),
+                        user.suspensionNote());
+            }
+        } catch (RuntimeException e) {
+            log.debug("Could not record zoneinfo claim for {}", user.username(), e);
+        }
         return user;
+    }
+
+    /**
+     * Effective per-user upload cap in bytes matching Spring's {@code CurrentUser#uploadCapBytes}.
+     */
+    public long uploadCapBytes(@Nullable Authentication auth) {
+        if (auth == null) {
+            return AttachmentBytes.NO_PER_FILE_CAP;
+        }
+        if (auth instanceof ApiKeyAuthentication) {
+            return AttachmentBytes.DEFAULT_MAX_BYTES;
+        }
+        if (isWorkspaceAdmin(auth)) {
+            return AttachmentBytes.UNLIMITED;
+        }
+        Object raw = auth.getAttributes().get("chat_max_upload_bytes");
+        if (raw == null) {
+            return AttachmentBytes.NO_PER_FILE_CAP;
+        }
+        try {
+            if (raw instanceof Number n) return n.longValue();
+            return Long.parseLong(raw.toString().trim());
+        } catch (NumberFormatException ex) {
+            return AttachmentBytes.NO_PER_FILE_CAP;
+        }
     }
 
     public static boolean isWorkspaceAdmin(Authentication auth) {

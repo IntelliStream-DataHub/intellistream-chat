@@ -17,6 +17,7 @@
 package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.domain.Conversation;
+import ai.intellistream.chat.domain.ConversationAttachment;
 import ai.intellistream.chat.domain.ConversationMessage;
 import ai.intellistream.chat.domain.ConversationType;
 import ai.intellistream.chat.domain.User;
@@ -28,24 +29,32 @@ import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.service.AttachmentHook;
 import ai.intellistream.chat.service.ChannelExtrasHook;
+import ai.intellistream.chat.service.ConversationAttachmentService;
 import ai.intellistream.chat.service.ConversationReactionService;
 import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.MarkdownRenderer;
 import ai.intellistream.chat.service.UserService;
 import ai.intellistream.chat.web.dto.AddGroupMemberRequest;
+import ai.intellistream.chat.web.dto.ConversationAttachmentDto;
 import ai.intellistream.chat.web.dto.ConversationDto;
 import ai.intellistream.chat.web.dto.ConversationEvent;
 import ai.intellistream.chat.web.dto.ConversationMemberDto;
 import ai.intellistream.chat.web.dto.ConversationMessageDto;
 import ai.intellistream.chat.web.dto.CreateGroupRequest;
 import ai.intellistream.chat.web.dto.EditMessageRequest;
+import ai.intellistream.chat.web.dto.HtmlPreviewDto;
+import ai.intellistream.chat.web.dto.MarkdownPreviewDto;
 import ai.intellistream.chat.web.dto.ReactionRequest;
 import ai.intellistream.chat.web.dto.SendMessageRequest;
 import ai.intellistream.chat.web.dto.StartDirectRequest;
 import ai.intellistream.chat.ws.ConversationAlertPublisher;
 import ai.intellistream.chat.ws.WsHub;
+import io.micronaut.http.HttpRequest;
 import io.micronaut.http.HttpResponse;
+import io.micronaut.http.MediaType;
+import io.micronaut.http.ServerHttpRequest;
 import io.micronaut.http.annotation.Body;
+import io.micronaut.http.annotation.Consumes;
 import io.micronaut.http.annotation.Controller;
 import io.micronaut.http.annotation.Delete;
 import io.micronaut.http.annotation.Get;
@@ -62,6 +71,7 @@ import io.micronaut.serde.annotation.Serdeable;
 import jakarta.validation.Valid;
 import org.jspecify.annotations.Nullable;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -69,6 +79,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
 
 @Controller("/api/conversations")
 @Secured(SecurityRule.IS_AUTHENTICATED)
@@ -79,6 +90,7 @@ public class ConversationRestController {
     private final UserService userService;
     private final CurrentUser currentUser;
     private final MarkdownRenderer markdown;
+    private final ConversationAttachmentService attachments;
     private final ConversationReactionService reactions;
     private final WsHub wsHub;
     private final RateLimiter rateLimiter;
@@ -90,6 +102,7 @@ public class ConversationRestController {
                                       UserService userService,
                                       CurrentUser currentUser,
                                       MarkdownRenderer markdown,
+                                      ConversationAttachmentService attachments,
                                       ConversationReactionService reactions,
                                       WsHub wsHub,
                                       RateLimiter rateLimiter,
@@ -100,6 +113,7 @@ public class ConversationRestController {
         this.userService = userService;
         this.currentUser = currentUser;
         this.markdown = markdown;
+        this.attachments = attachments;
         this.reactions = reactions;
         this.wsHub = wsHub;
         this.rateLimiter = rateLimiter;
@@ -310,6 +324,79 @@ public class ConversationRestController {
         extras.unfurlConversationMessage(dto);
         alerts.alert(conv, saved, me);
         return dto;
+    }
+
+    @Post("/{conversationId}/attachments")
+    @Consumes(MediaType.ALL)
+    public ConversationMessageDto uploadAttachment(@PathVariable Long conversationId,
+                                                   ServerHttpRequest<?> request,
+                                                   Authentication auth) throws IOException {
+        var me = currentUser.resolve(auth);
+        requireRate(me, "dm-attachment-upload", 10);
+        var conv = conversations.requireById(conversationId);
+        var maxBytes = currentUser.uploadCapBytes(auth);
+        ConversationAttachmentService.UploadResult result;
+        try (var upload = RawUpload.from(request, true)) {
+            result = attachments.upload(conv, me, upload.filename(), upload.contentType(),
+                    upload.declaredLength(), maxBytes, upload.caption(), upload.body());
+        }
+        var message = result.message();
+        var dto = ConversationMessageDto.from(message, me,
+                markdown.renderInConversation(message.bodyMarkdown()),
+                List.of(ConversationAttachmentDto.from(conversationId, result.attachment())),
+                List.of(), 0L, List.of());
+        wsHub.broadcast("/topic/conversations/" + conversationId, dto);
+        extras.unfurlConversationMessage(dto);
+        alerts.alert(conv, message, me);
+        return dto;
+    }
+
+    @Get("/{conversationId}/attachments/{attachmentId}/markdown")
+    public MarkdownPreviewDto markdownPreview(@PathVariable Long conversationId,
+                                              @PathVariable Long attachmentId,
+                                              Authentication auth) throws IOException {
+        var attachment = requireForPreview(conversationId, attachmentId, auth);
+        return AttachmentPreviews.markdown(attachment.filename(), attachment.contentType(),
+                attachments.resolve(attachment), markdown);
+    }
+
+    @Get("/{conversationId}/attachments/{attachmentId}/html")
+    public HtmlPreviewDto htmlPreview(@PathVariable Long conversationId,
+                                      @PathVariable Long attachmentId,
+                                      Authentication auth) throws IOException {
+        var attachment = requireForPreview(conversationId, attachmentId, auth);
+        return AttachmentPreviews.html(attachment.filename(), attachment.contentType(),
+                attachments.resolve(attachment));
+    }
+
+    private ConversationAttachment requireForPreview(Long conversationId, Long attachmentId, Authentication auth) {
+        var me = currentUser.resolve(auth);
+        requireRate(me, "dm-attachment-preview", 30);
+        try {
+            return attachments.requireForDownload(conversationId, attachmentId, me);
+        } catch (NoSuchElementException ex) {
+            throw new ResourceNotFoundException("Attachment not found");
+        }
+    }
+
+    @Get("/{conversationId}/attachments/{attachmentId}/download")
+    public HttpResponse<?> downloadAttachment(@PathVariable Long conversationId,
+                                              @PathVariable Long attachmentId,
+                                              @Nullable @QueryValue("disposition") String dispositionParam,
+                                              HttpRequest<?> request,
+                                              Authentication auth) throws IOException {
+        var me = currentUser.resolve(auth);
+        requireRate(me, "dm-attachment-download", 200);
+        ConversationAttachment attachment;
+        try {
+            attachment = attachments.requireForDownload(conversationId, attachmentId, me);
+        } catch (NoSuchElementException ex) {
+            return HttpResponse.notFound();
+        }
+        var path = attachments.resolve(attachment);
+        var etag = "\"" + attachment.storageKey() + "\"";
+        return UploadParts.fileResponse(request, path,
+                attachment.filename(), attachment.contentType(), dispositionParam, etag);
     }
 
     private List<ConversationMessageDto> renderAll(long conversationId,

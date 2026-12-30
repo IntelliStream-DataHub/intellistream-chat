@@ -65,6 +65,17 @@ public interface UserRepository extends CrudRepository<User, Long> {
     @Query("UPDATE users SET last_active_at = :at WHERE id = :id")
     void touchLastActive(Long id, Instant at);
 
+    @Query("UPDATE users SET avatar_storage_key = :storageKey, avatar_content_type = :contentType, "
+            + "avatar_updated_at = :updatedAt WHERE id = :id")
+    long updateAvatar(Long id, @Nullable String storageKey, @Nullable String contentType,
+                      @Nullable Instant updatedAt);
+
+    @Query("UPDATE users SET oidc_zone_id = :oidcZoneId WHERE id = :id")
+    long updateOidcZone(Long id, @Nullable String oidcZoneId);
+
+    @Query("SELECT avatar_storage_key FROM users WHERE avatar_storage_key IS NOT NULL")
+    List<String> findAllAvatarStorageKeys();
+
     @Query("SELECT * FROM users WHERE lower(username) IN (:lowerUsernames)")
     List<User> findByLowerUsernameIn(Collection<String> lowerUsernames);
 

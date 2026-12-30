@@ -19,13 +19,14 @@ package ai.intellistream.chat.service;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.UserRepository;
 import io.micronaut.context.annotation.Value;
+import io.micronaut.transaction.SynchronousTransactionManager;
 import io.micronaut.transaction.annotation.ReadOnly;
-import io.micronaut.transaction.annotation.Transactional;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.sql.Connection;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
@@ -54,11 +55,17 @@ public class UserService {
     ) {}
 
     private final UserRepository users;
+    private final SynchronousTransactionManager<Connection> txManager;
+    private final MessageIndexHook messageIndex;
     private final boolean linkByVerifiedEmail;
 
     public UserService(UserRepository users,
+                       SynchronousTransactionManager<Connection> txManager,
+                       @Nullable MessageIndexHook messageIndex,
                        @Value("${ichat.identity.link-by-verified-email:true}") boolean linkByVerifiedEmail) {
         this.users = users;
+        this.txManager = txManager;
+        this.messageIndex = messageIndex != null ? messageIndex : MessageIndexHook.NOOP;
         this.linkByVerifiedEmail = linkByVerifiedEmail;
     }
 
@@ -97,56 +104,63 @@ public class UserService {
                         && u.admin() == claims.admin());
     }
 
-    @Transactional
     public User upsert(ClaimView claims) {
-        String desiredUsername = sanitizeUsername(claims.username(), claims.subject());
-        var existing = users.findBySubject(claims.subject())
-                .or(() -> linkableByVerifiedEmail(claims.subject(), claims.email(), claims.emailVerified()));
-        if (existing.isPresent()) {
-            var row = existing.get();
-            String resolvedUsername = uniqueUsername(desiredUsername, claims.subject(), row);
-            if (!Objects.equals(row.subject(), claims.subject())
-                    || !Objects.equals(row.username(), resolvedUsername)
-                    || !Objects.equals(row.email(), claims.email())
-                    || row.emailVerified() != claims.emailVerified()
-                    || !Objects.equals(row.displayName(), claims.displayName())
-                    || row.admin() != claims.admin()) {
-                // TODO(Phase 5): invoke SearchIndex reindexAuthorMessagesAfterCommit on username rename (N23)
-                users.updateIdentity(row.id(), claims.subject(), resolvedUsername, claims.email(),
+        return txManager.executeWrite(status -> {
+            String desiredUsername = sanitizeUsername(claims.username(), claims.subject());
+            var existing = users.findBySubject(claims.subject())
+                    .or(() -> linkableByVerifiedEmail(claims.subject(), claims.email(), claims.emailVerified()));
+            if (existing.isPresent()) {
+                var row = existing.get();
+                String resolvedUsername = uniqueUsername(desiredUsername, claims.subject(), row);
+                boolean renamed = !Objects.equals(row.username(), resolvedUsername);
+                boolean authorIndexChanged = row.username() == null
+                        || !row.username().equalsIgnoreCase(resolvedUsername);
+                if (!Objects.equals(row.subject(), claims.subject())
+                        || renamed
+                        || !Objects.equals(row.email(), claims.email())
+                        || row.emailVerified() != claims.emailVerified()
+                        || !Objects.equals(row.displayName(), claims.displayName())
+                        || row.admin() != claims.admin()) {
+                    users.updateIdentity(row.id(), claims.subject(), resolvedUsername, claims.email(),
+                            claims.emailVerified(), claims.displayName(), claims.admin());
+                    if (authorIndexChanged && row.id() != null) {
+                        long authorId = row.id();
+                        TxCallbacks.afterCommit(status, () -> messageIndex.reindexAuthorMessages(authorId));
+                    }
+                    return users.findById(row.id()).orElseThrow();
+                }
+                return row;
+            }
+            // Untargeted ON CONFLICT DO NOTHING covers BOTH uk_users_subject (same-subject concurrent
+            // first logins) AND uk_users_username_lower (distinct subjects racing for the same free
+            // handle). If findBySubject is empty after insertIgnore, another subject won the handle;
+            // recompute a collision-suffixed handle and retry within a bounded loop.
+            User winner = null;
+            for (int attempt = 0; attempt < 5; attempt++) {
+                String resolvedUsername = uniqueUsername(desiredUsername, claims.subject(), null);
+                users.insertIgnore(claims.subject(), resolvedUsername, claims.email(),
+                        claims.emailVerified(), claims.displayName(), claims.admin(), Instant.now());
+                var found = users.findBySubject(claims.subject());
+                if (found.isPresent()) {
+                    winner = found.get();
+                    break;
+                }
+            }
+            if (winner == null) {
+                throw new IllegalStateException("Unable to provision unique username for subject " + claims.subject());
+            }
+            String settledUsername = uniqueUsername(desiredUsername, claims.subject(), winner);
+            if (!Objects.equals(winner.username(), settledUsername)
+                    || !Objects.equals(winner.email(), claims.email())
+                    || winner.emailVerified() != claims.emailVerified()
+                    || !Objects.equals(winner.displayName(), claims.displayName())
+                    || winner.admin() != claims.admin()) {
+                users.updateIdentity(winner.id(), claims.subject(), settledUsername, claims.email(),
                         claims.emailVerified(), claims.displayName(), claims.admin());
-                return users.findById(row.id()).orElseThrow();
+                return users.findById(winner.id()).orElseThrow();
             }
-            return row;
-        }
-        // Untargeted ON CONFLICT DO NOTHING covers BOTH uk_users_subject (same-subject concurrent
-        // first logins) AND uk_users_username_lower (distinct subjects racing for the same free
-        // handle). If findBySubject is empty after insertIgnore, another subject won the handle;
-        // recompute a collision-suffixed handle and retry within a bounded loop.
-        User winner = null;
-        for (int attempt = 0; attempt < 5; attempt++) {
-            String resolvedUsername = uniqueUsername(desiredUsername, claims.subject(), null);
-            users.insertIgnore(claims.subject(), resolvedUsername, claims.email(),
-                    claims.emailVerified(), claims.displayName(), claims.admin(), Instant.now());
-            var found = users.findBySubject(claims.subject());
-            if (found.isPresent()) {
-                winner = found.get();
-                break;
-            }
-        }
-        if (winner == null) {
-            throw new IllegalStateException("Unable to provision unique username for subject " + claims.subject());
-        }
-        String settledUsername = uniqueUsername(desiredUsername, claims.subject(), winner);
-        if (!Objects.equals(winner.username(), settledUsername)
-                || !Objects.equals(winner.email(), claims.email())
-                || winner.emailVerified() != claims.emailVerified()
-                || !Objects.equals(winner.displayName(), claims.displayName())
-                || winner.admin() != claims.admin()) {
-            users.updateIdentity(winner.id(), claims.subject(), settledUsername, claims.email(),
-                    claims.emailVerified(), claims.displayName(), claims.admin());
-            return users.findById(winner.id()).orElseThrow();
-        }
-        return winner;
+            return winner;
+        });
     }
 
     private Optional<User> linkableByVerifiedEmail(String subject, @Nullable String email, boolean emailVerified) {

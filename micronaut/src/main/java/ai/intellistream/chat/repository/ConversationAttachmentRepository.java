@@ -43,6 +43,37 @@ public interface ConversationAttachmentRepository extends CrudRepository<Convers
 
     List<ConversationAttachment> findByConversationMessageIdAndDeletedAtIsNullOrderByCreatedAtAsc(Long conversationMessageId);
 
+    @Query("SELECT * FROM conversation_attachments WHERE conversation_message_id = :messageId ORDER BY created_at ASC, id ASC")
+    List<ConversationAttachment> findByConversationMessageIdOrderByCreatedAtAsc(Long messageId);
+
+    @Query("SELECT * FROM conversation_attachments WHERE conversation_message_id IN (:messageIds) ORDER BY created_at ASC, id ASC")
+    List<ConversationAttachment> findByConversationMessageIdInOrderByCreatedAtAsc(Collection<Long> messageIds);
+
+    @Query("SELECT a.id, a.filename, a.content_type, a.size_bytes, a.created_at, "
+            + "c.id AS conversation_id, c.type AS conversation_type, c.title AS conversation_title "
+            + "FROM conversation_attachments a "
+            + "JOIN conversation_messages m ON m.id = a.conversation_message_id "
+            + "JOIN conversations c ON c.id = m.conversation_id "
+            + "WHERE m.author_id = :ownerId AND a.deleted_at IS NULL "
+            + "AND lower(a.filename) LIKE :pattern ESCAPE '!' "
+            + "ORDER BY a.created_at DESC, a.id DESC "
+            + "LIMIT :limit")
+    List<UserConversationFileRow> findUploadedBy(Long ownerId, String pattern, int limit);
+
+    @Query("SELECT COUNT(*) FROM conversation_attachments a "
+            + "JOIN conversation_messages m ON m.id = a.conversation_message_id "
+            + "WHERE m.author_id = :ownerId AND a.deleted_at IS NULL "
+            + "AND lower(a.filename) LIKE :pattern ESCAPE '!'")
+    long countUploadedBy(Long ownerId, String pattern);
+
+    @Query("SELECT COALESCE(SUM(a.size_bytes), 0) FROM conversation_attachments a "
+            + "JOIN conversation_messages m ON m.id = a.conversation_message_id "
+            + "WHERE m.author_id = :ownerId AND a.deleted_at IS NULL")
+    long sumBytesUploadedBy(Long ownerId);
+
+    @Query("SELECT storage_key FROM conversation_attachments WHERE deleted_at IS NULL")
+    List<String> findAllLiveStorageKeys();
+
     @Query("UPDATE conversation_attachments SET deleted_at = :at, deleted_by = :by, deleted_by_username = :byUsername "
             + "WHERE id = :id AND deleted_at IS NULL")
     long tombstone(Long id, Instant at, Long by, String byUsername);

@@ -23,12 +23,23 @@ import io.micronaut.data.model.query.builder.sql.Dialect;
 import io.micronaut.data.repository.CrudRepository;
 
 import java.time.Instant;
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface UserStorageRepository extends CrudRepository<UserStorage, Long> {
 
     Optional<UserStorage> findByUserId(Long userId);
+
+    List<UserStorage> findByUserIdIn(Collection<Long> userIds);
+
+    @Query("SELECT COALESCE(SUM(bytes_used), 0) FROM user_storage")
+    long totalBytesUsed();
+
+    @Query("SELECT * FROM user_storage ORDER BY bytes_used DESC, user_id ASC LIMIT :limit")
+    List<UserStorage> findTopUsers(int limit);
 
     @Query("INSERT INTO user_storage (user_id, bytes_used, quota_bytes, updated_at) "
             + "VALUES (:userId, 0, NULL, :now) ON CONFLICT (user_id) DO NOTHING")
@@ -47,6 +58,12 @@ public interface UserStorageRepository extends CrudRepository<UserStorage, Long>
             + "ON CONFLICT (user_id) DO UPDATE "
             + "SET bytes_used = GREATEST(user_storage.bytes_used + :delta, 0), updated_at = :now")
     void addBytes(Long userId, long delta, Instant now);
+
+    @Query("INSERT INTO user_storage (user_id, bytes_used, quota_bytes, updated_at) "
+            + "VALUES (:userId, 0, :quotaBytes, :now) "
+            + "ON CONFLICT (user_id) DO UPDATE "
+            + "SET quota_bytes = :quotaBytes, updated_at = :now")
+    void upsertQuota(Long userId, @Nullable Long quotaBytes, Instant now);
 
     @Query("UPDATE user_storage SET bytes_used = GREATEST(bytes_used - :delta, 0), updated_at = :now "
             + "WHERE user_id = :userId")

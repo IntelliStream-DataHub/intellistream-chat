@@ -29,4 +29,10 @@ public interface AdminAuditRepository extends CrudRepository<AdminAudit, Long> {
 
     @Query("SELECT * FROM admin_audit ORDER BY created_at DESC, id DESC LIMIT :limit")
     List<AdminAudit> findRecent(int limit);
+
+    @Query("SELECT * FROM admin_audit ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset")
+    List<AdminAudit> findRecentPaged(int limit, int offset);
+
+    @Query("SELECT * FROM admin_audit WHERE target_user = :targetUser ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset")
+    List<AdminAudit> findByTargetUserPaged(Long targetUser, int limit, int offset);
 }

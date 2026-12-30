@@ -314,6 +314,16 @@ public class ConversationService {
         });
     }
 
+    public void reindexAfterAttachmentChange(ConversationMessage message, String authorUsername,
+                                             io.micronaut.transaction.@Nullable TransactionStatus<?> status) {
+        var filenames = messages.findIndexFilenames(message.id());
+        long msgId = message.id();
+        long convId = message.conversationId();
+        String bodyMd = message.bodyMarkdown();
+        TxCallbacks.afterCommit(status, () ->
+                messageIndex.indexConversationMessage(msgId, convId, authorUsername, bodyMd, filenames));
+    }
+
     @ReadOnly
     public List<ConversationMessage> recent(Conversation conversation, User viewer, int limit) {
         requireMember(conversation, viewer);

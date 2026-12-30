@@ -108,6 +108,35 @@ public interface MessageRepository extends CrudRepository<Message, Long> {
     @Query("SELECT filename FROM attachments WHERE message_id = :messageId AND deleted_at IS NULL ORDER BY id ASC")
     List<String> findIndexFilenames(Long messageId);
 
+    @Query("SELECT a.message_id, a.filename FROM attachments a "
+            + "JOIN messages m ON m.id = a.message_id "
+            + "WHERE a.message_id IN (:messageIds) AND a.deleted_at IS NULL AND m.deleted_at IS NULL "
+            + "ORDER BY a.id ASC")
+    List<MessageFilenameRow> findIndexFilenamesByIds(Collection<Long> messageIds);
+
+    @Query("SELECT id FROM messages WHERE deleted_at IS NULL")
+    List<Long> findAllLiveIds();
+
+    @Query("SELECT COUNT(*) FROM messages WHERE deleted_at IS NULL")
+    long countLive();
+
+    @Query("SELECT m.id, m.channel_id AS container_id, u.username AS author, m.body_markdown "
+            + "FROM messages m JOIN users u ON u.id = m.author_id "
+            + "WHERE m.id > :afterId AND m.deleted_at IS NULL "
+            + "ORDER BY m.id ASC LIMIT :limit")
+    List<MessageIndexRow> findIndexRowsAfter(long afterId, int limit);
+
+    @Query("SELECT m.id, m.channel_id AS container_id, u.username AS author, m.body_markdown "
+            + "FROM messages m JOIN users u ON u.id = m.author_id "
+            + "WHERE m.id IN (:ids) AND m.deleted_at IS NULL")
+    List<MessageIndexRow> findIndexRowsByIds(Collection<Long> ids);
+
+    @Query("SELECT m.id, m.channel_id AS container_id, u.username AS author, m.body_markdown "
+            + "FROM messages m JOIN users u ON u.id = m.author_id "
+            + "WHERE m.author_id = :authorId AND m.deleted_at IS NULL "
+            + "ORDER BY m.id ASC")
+    List<MessageIndexRow> findIndexRowsByAuthorId(Long authorId);
+
     @Query("SELECT msg.channel_id AS id, COUNT(*) AS cnt "
             + "FROM messages msg "
             + "LEFT JOIN channel_reads cr ON cr.channel_id = msg.channel_id AND cr.user_id = :userId "

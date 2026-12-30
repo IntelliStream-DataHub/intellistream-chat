@@ -75,5 +75,22 @@ public interface ConversationMessageRepository extends CrudRepository<Conversati
     @Query("SELECT filename FROM conversation_attachments WHERE conversation_message_id = :messageId AND deleted_at IS NULL ORDER BY id ASC")
     List<String> findIndexFilenames(Long messageId);
 
+    @Query("SELECT conversation_message_id AS message_id, filename FROM conversation_attachments "
+            + "WHERE conversation_message_id IN (:messageIds) AND deleted_at IS NULL ORDER BY id ASC")
+    List<MessageFilenameRow> findIndexFilenamesByIds(Collection<Long> messageIds);
+
+    @Query("SELECT id FROM conversation_messages")
+    List<Long> findAllIds();
+
+    @Query("SELECT m.id, m.conversation_id AS container_id, u.username AS author, m.body_markdown "
+            + "FROM conversation_messages m JOIN users u ON u.id = m.author_id "
+            + "WHERE m.id IN (:ids)")
+    List<MessageIndexRow> findIndexRowsByIds(Collection<Long> ids);
+
+    @Query("SELECT m.id, m.conversation_id AS container_id, u.username AS author, m.body_markdown "
+            + "FROM conversation_messages m JOIN users u ON u.id = m.author_id "
+            + "WHERE m.author_id = :authorId ORDER BY m.id ASC")
+    List<MessageIndexRow> findIndexRowsByAuthorId(Long authorId);
+
     void deleteByIdIn(Collection<Long> ids);
 }

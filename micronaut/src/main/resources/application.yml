@@ -3,6 +3,8 @@ micronaut:
     name: intellistream-chat
   serde:
     serialization:
+      # Match Spring Boot Jackson's default (serialize empty lists as [] rather than omitting them).
+      inclusion: ALWAYS
       # Micronaut Serde 3 source-generated serializers inline encoder.encodeLong() for boxed Long
       # fields and bypass custom Serializer<Long> beans; fall back to introspection-backed
       # ObjectSerializer so LongIdSerializer consistently encodes boxed Long IDs as JSON strings.
@@ -11,6 +13,8 @@ micronaut:
     host: ${SERVER_ADDRESS:127.0.0.1}
     port: ${SERVER_PORT:8080}
     idle-timeout: 75s
+    max-request-size: ${ICHAT_MAX_REQUEST_SIZE:10737418240}
+    max-request-buffer-size: 10MB
     netty:
       max-initial-line-length: 8192
       max-header-size: 16384
@@ -67,6 +71,10 @@ micronaut:
         access:
           - isAnonymous()
       - pattern: /fonts/**
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /branding/logo
         http-method: GET
         access:
           - isAnonymous()

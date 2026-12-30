@@ -35,6 +35,14 @@ public record AdminAudit(
         @MappedProperty("created_at") Instant createdAt
 ) {
 
+    public static final String SUSPEND = "user.suspend";
+    public static final String UNSUSPEND = "user.unsuspend";
+    public static final String PURGE_MESSAGES = "user.messages.purge";
+    public static final String RESTORE_MESSAGES = "user.messages.restore";
+    public static final String DELETE_MESSAGE = "message.delete";
+    public static final String QUOTA_SET = "user.quota.set";
+    public static final String RETENTION_PURGE = "system.retention.purge";
+
     public static AdminAudit createNew(@Nullable Long actorId, String action, @Nullable Long targetUser,
                                        @Nullable String targetRef, @Nullable String detail) {
         return new AdminAudit(null, actorId, action, targetUser, targetRef, detail, Instant.now());

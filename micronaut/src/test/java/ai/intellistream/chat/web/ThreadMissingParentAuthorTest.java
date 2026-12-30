@@ -128,8 +128,9 @@ class ThreadMissingParentAuthorTest {
         when(markdown.renderInConversation(any(), any())).thenReturn("<p>rendered</p>");
 
         var controller = new ConversationRestController(
-                convService, userService, currentUser, markdown, reactions,
-                mock(WsHub.class), new RateLimiter(true),
+                convService, userService, currentUser, markdown,
+                mock(ai.intellistream.chat.service.ConversationAttachmentService.class),
+                reactions, mock(WsHub.class), new RateLimiter(true),
                 mock(ConversationAlertPublisher.class), AttachmentHook.NOOP, ChannelExtrasHook.NOOP);
 
         // Only reply author is present; parent author (999L) is missing

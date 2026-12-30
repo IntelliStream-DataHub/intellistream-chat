@@ -22,7 +22,11 @@ import ai.intellistream.chat.security.AccessDeniedException;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.StorageQuotaExceededException;
+import ai.intellistream.chat.security.StorageUnavailableException;
 import ai.intellistream.chat.security.UnauthenticatedException;
+import ai.intellistream.chat.security.UploadTooLargeException;
+import ai.intellistream.chat.service.UserFileService;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.http.HttpResponse;
 import io.micronaut.http.HttpStatus;
@@ -84,6 +88,46 @@ public class ApiExceptionHandler {
         return SuspensionEnforcementFilter.denyResponse(req.getPath());
     }
 
+    @Error(global = true, exception = UploadTooLargeException.class)
+    public HttpResponse<UploadTooLargeBody> uploadTooLarge(HttpRequest<?> req, UploadTooLargeException ex) {
+        var traceId = newTraceId();
+        log.warn("[trace={}] upload_too_large: maxBytes={}", traceId, ex.getMaxBytes());
+        return HttpResponse.status(HttpStatus.REQUEST_ENTITY_TOO_LARGE)
+                .body(new UploadTooLargeBody("upload_too_large", ex.getMessage(),
+                        ex.getMaxBytes(), traceId, ex.getMessage()));
+    }
+
+    @Error(global = true, exception = StorageQuotaExceededException.class)
+    public HttpResponse<StorageQuotaBody> storageQuota(HttpRequest<?> req, StorageQuotaExceededException ex) {
+        var traceId = newTraceId();
+        log.warn("[trace={}] storage_quota_exceeded: used={} quota={}",
+                traceId, ex.getUsedBytes(), ex.getQuotaBytes());
+        return HttpResponse.status(HttpStatus.REQUEST_ENTITY_TOO_LARGE)
+                .body(new StorageQuotaBody("storage_quota_exceeded", ex.getMessage(),
+                        ex.getQuotaBytes(), ex.getUsedBytes(), ex.getRemainingBytes(),
+                        traceId, ex.getMessage()));
+    }
+
+    @Error(global = true, exception = StorageUnavailableException.class)
+    public HttpResponse<ErrorBody> storageUnavailable(HttpRequest<?> req, StorageUnavailableException ex) {
+        var traceId = newTraceId();
+        log.error("[trace={}] storage_unavailable: {}", traceId, ex.getMessage(), ex);
+        var msg = "The server is out of storage space — an administrator has been notified.";
+        return HttpResponse.status(HttpStatus.INSUFFICIENT_STORAGE)
+                .header("Retry-After", "300")
+                .body(new ErrorBody("storage_unavailable", msg, traceId, msg));
+    }
+
+    @Error(global = true, exception = UserFileService.FileDeleteRefusedException.class)
+    public HttpResponse<ErrorBody> fileDeleteRefused(HttpRequest<?> req,
+                                                     UserFileService.FileDeleteRefusedException ex) {
+        var traceId = newTraceId();
+        log.info("[trace={}] file_delete_refused: {}", traceId, ex.getMessage());
+        var msg = ex.getMessage() == null ? "That file cannot be deleted here." : ex.getMessage();
+        return HttpResponse.status(HttpStatus.CONFLICT)
+                .body(new ErrorBody("file_delete_refused", msg, traceId, msg));
+    }
+
     @Error(global = true, exception = RateLimitExceededException.class)
     public HttpResponse<ErrorBody> rateLimited(HttpRequest<?> req, RateLimitExceededException ex) {
         var traceId = newTraceId();
@@ -126,4 +170,12 @@ public class ApiExceptionHandler {
 
     @Serdeable
     public record ErrorBody(String code, String message, String traceId, String error) {}
+
+    @Serdeable
+    public record UploadTooLargeBody(String code, String message, long maxBytes,
+                                     String traceId, String error) {}
+
+    @Serdeable
+    public record StorageQuotaBody(String code, String message, long quotaBytes, long usedBytes,
+                                   long remainingBytes, String traceId, String error) {}
 }
