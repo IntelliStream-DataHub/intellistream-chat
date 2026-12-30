@@ -17,6 +17,7 @@
 package ai.intellistream.chat.ws;
 
 import ai.intellistream.chat.domain.User;
+import ai.intellistream.chat.metrics.WritePathMetrics;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.service.ChannelExtrasHook;
@@ -58,6 +59,7 @@ public class ChatWsAppHandler implements WsAppHandler {
     private final MentionService mentionService;
     private final ChannelAlertPublisher channelAlerts;
     private final ChannelExtrasHook extras;
+    private final @Nullable WritePathMetrics metrics;
 
     public ChatWsAppHandler(ChannelService channelService,
                             MessageService messageService,
@@ -66,7 +68,8 @@ public class ChatWsAppHandler implements WsAppHandler {
                             RateLimiter rateLimiter,
                             MentionService mentionService,
                             ChannelAlertPublisher channelAlerts,
-                            @Nullable ChannelExtrasHook extras) {
+                            @Nullable ChannelExtrasHook extras,
+                            @Nullable WritePathMetrics metrics) {
         this.channelService = channelService;
         this.messageService = messageService;
         this.markdown = markdown;
@@ -75,6 +78,7 @@ public class ChatWsAppHandler implements WsAppHandler {
         this.mentionService = mentionService;
         this.channelAlerts = channelAlerts;
         this.extras = extras != null ? extras : ChannelExtrasHook.NOOP;
+        this.metrics = metrics;
     }
 
     @Override
@@ -99,7 +103,9 @@ public class ChatWsAppHandler implements WsAppHandler {
     }
 
     private void handleSend(WsClient client, long channelId, @Nullable JsonNode body) {
+        var lap = metrics != null ? metrics.lap() : null;
         User user = client.user();
+        if (lap != null) lap.mark(metrics.resolveUser);
         if (!rateLimiter.tryAcquire(user.username(), "ws-send", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("send rate exceeded");
         }
@@ -118,6 +124,7 @@ public class ChatWsAppHandler implements WsAppHandler {
         }
 
         var channel = channelService.requireByIdForMessaging(channelId);
+        if (lap != null) lap.mark(metrics.loadChannel);
         ChannelExtrasHook.SlashResult slashed;
         try {
             slashed = extras.dispatchSlash(channel, user, text);
@@ -125,17 +132,24 @@ public class ChatWsAppHandler implements WsAppHandler {
             sendNotice(client, text, clientId, "error", badArgs.getMessage());
             return;
         }
+        if (lap != null) lap.mark(metrics.slashDispatch);
         if (slashed.notice() != null) {
             sendNotice(client, text, clientId, slashed.notice().level(), slashed.notice().text());
         }
         if (slashed.handled()) {
             var saved = slashed.message();
-            if (saved == null) return;
+            if (saved == null) {
+                if (lap != null) lap.finish(metrics.total);
+                return;
+            }
             var mentions = mentionService.usernamesForMessage(saved.id());
+            if (lap != null) lap.mark(metrics.mentionReadback);
             var poll = extras.pollFor(saved.id(), user);
+            if (lap != null) lap.mark(metrics.pollLookup);
             var knownMentions = mentions.isEmpty() ? Set.<String>of()
                     : mentions.stream().map(s -> s.toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
             var bodyHtml = markdown.render(saved.bodyMarkdown(), knownMentions);
+            if (lap != null) lap.mark(metrics.render);
             var dto = MessageDto.from(saved, user, bodyHtml, List.of(), List.of(), 0L, mentions, poll, null);
             String finalClientId = clientId;
             Durability.alreadyCommitted().whenDurable(() -> {
@@ -143,6 +157,10 @@ public class ChatWsAppHandler implements WsAppHandler {
                 channelAlerts.alertMessage(dto);
                 extras.unfurlChannelMessage(dto);
             });
+            if (lap != null) {
+                lap.mark(metrics.broadcast);
+                lap.finish(metrics.total);
+            }
             return;
         }
 
@@ -152,6 +170,7 @@ public class ChatWsAppHandler implements WsAppHandler {
         if (text.indexOf('@') < 0) {
             String trimmed = text.trim();
             String bodyHtml = markdown.render(trimmed, Set.of());
+            if (lap != null) lap.mark(metrics.render);
             var posted = messageService.postBuffered(channel, user, text, msg -> {
                 var dto = MessageDto.from(msg, user, bodyHtml, List.of(), List.of(), 0L, List.of(), null, null);
                 return () -> {
@@ -160,23 +179,33 @@ public class ChatWsAppHandler implements WsAppHandler {
                     extras.unfurlChannelMessage(dto);
                 };
             });
+            if (lap != null) {
+                lap.mark(metrics.persist);
+                lap.finish(metrics.total);
+            }
             posted.whenFailed(() -> sendNotice(client, text, finalClientId, "error",
                     "Message could not be saved. Please try again."));
             return;
         }
 
         var posted = messageService.postBuffered(channel, user, text);
+        if (lap != null) lap.mark(metrics.persist);
         var saved = posted.message();
         var mentions = posted.mentionedUsernames();
         var knownMentions = mentions.isEmpty() ? Set.<String>of()
                 : mentions.stream().map(s -> s.toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
         var bodyHtml = markdown.render(saved.bodyMarkdown(), knownMentions);
+        if (lap != null) lap.mark(metrics.render);
         var dto = MessageDto.from(saved, user, bodyHtml, List.of(), List.of(), 0L, mentions, null, null);
         posted.whenDurable(() -> {
             wsHub.broadcast("/topic/channels/" + channelId, MessageEvent.created(dto, finalClientId));
             channelAlerts.alertMessage(dto);
             extras.unfurlChannelMessage(dto);
         });
+        if (lap != null) {
+            lap.mark(metrics.broadcast);
+            lap.finish(metrics.total);
+        }
         posted.whenFailed(() -> sendNotice(client, text, finalClientId, "error",
                 "Message could not be saved. Please try again."));
     }

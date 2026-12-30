@@ -87,5 +87,11 @@ public interface ConversationMemberRepository extends CrudRepository<Conversatio
             + "WHERE cm.conversation_id = :conversationId")
     List<String> findMemberUsernamesByConversationId(Long conversationId);
 
+    @Query("UPDATE conversation_members SET "
+            + "last_email_notified_at = CASE WHEN last_email_notified_at IS NULL OR last_email_notified_at < :notifiedAt THEN :notifiedAt ELSE last_email_notified_at END, "
+            + "last_email_message_at = CASE WHEN last_email_message_at IS NULL OR last_email_message_at < :newestMessageAt THEN :newestMessageAt ELSE last_email_message_at END "
+            + "WHERE id = :memberId")
+    long stampEmailNotified(Long memberId, Instant notifiedAt, Instant newestMessageAt);
+
     void deleteByConversationIdAndUserId(Long conversationId, Long userId);
 }

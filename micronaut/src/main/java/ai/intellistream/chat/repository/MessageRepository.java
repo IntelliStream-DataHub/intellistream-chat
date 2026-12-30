@@ -147,8 +147,37 @@ public interface MessageRepository extends CrudRepository<Message, Long> {
             + "GROUP BY msg.channel_id")
     List<IdCountRow> countUnreadPerChannel(Long userId, Collection<Long> channelIds);
 
+    @Query("SELECT channel_id AS id, COUNT(*) AS cnt FROM messages WHERE parent_id IS NULL AND deleted_at IS NULL GROUP BY channel_id")
+    List<IdCountRow> countTopLevelLivePerChannel();
+
+    @Query("SELECT * FROM messages WHERE id = :id")
+    Optional<Message> findByIdIncludingDeleted(Long id);
+
+    @Query("SELECT id FROM messages WHERE author_id = :authorId AND deleted_at IS NULL AND id > :afterId ORDER BY id ASC LIMIT :limit")
+    List<Long> findLiveIdsByAuthorAfter(Long authorId, long afterId, int limit);
+
+    @Query("SELECT id FROM messages WHERE author_id = :authorId AND deleted_at IS NOT NULL AND id > :afterId ORDER BY id ASC LIMIT :limit")
+    List<Long> findDeletedIdsByAuthorAfter(Long authorId, long afterId, int limit);
+
+    @Query("UPDATE messages SET deleted_at = :at, deleted_by = :by WHERE id IN (:ids) AND deleted_at IS NULL")
+    long softDeleteByIds(Collection<Long> ids, Instant at, @Nullable Long by);
+
+    @Query("UPDATE messages SET deleted_at = NULL, deleted_by = NULL WHERE id IN (:ids) AND deleted_at IS NOT NULL")
+    long restoreByIds(Collection<Long> ids);
+
+    @Query("SELECT m.id FROM messages m "
+            + "WHERE m.deleted_at IS NOT NULL AND m.deleted_at < :cutoff "
+            + "AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.parent_id = m.id AND r.deleted_at IS NULL) "
+            + "ORDER BY m.id ASC LIMIT :limit")
+    List<Long> findPurgeableIds(Instant cutoff, int limit);
+
+    @Query("SELECT m.id AS id, m.parent_id AS parent_id, (m.deleted_at IS NULL) AS live, "
+            + "(m.deleted_at IS NOT NULL AND m.deleted_at < :cutoff) AS eligible "
+            + "FROM messages m WHERE m.id IN (:ids) OR m.parent_id IN (:ids) ORDER BY m.id ASC FOR UPDATE")
+    List<ReplyLockRow> lockCandidatesAndReplies(Collection<Long> ids, Instant cutoff);
+
     @Query("UPDATE messages SET deleted_at = :at, deleted_by = :by WHERE id = :id AND deleted_at IS NULL")
     long softDelete(Long id, Instant at, Long by);
 
-    void deleteByIdIn(Collection<Long> ids);
+    long deleteByIdIn(Collection<Long> ids);
 }

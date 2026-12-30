@@ -75,6 +75,8 @@ public final class CsrfProtectionFilter implements Ordered {
 
     private static final Set<HttpMethod> SAFE_METHODS = Set.of(
             HttpMethod.GET, HttpMethod.HEAD, HttpMethod.OPTIONS, HttpMethod.TRACE);
+    private static final java.util.regex.Pattern SECRET_LINK_POST =
+            java.util.regex.Pattern.compile("^/api/secrets/[A-Za-z0-9_-]{22}/(status|open)$");
     private static final SecureRandom RNG = new SecureRandom();
     private static final Base64.Encoder B64_URL = Base64.getUrlEncoder().withoutPadding();
 
@@ -147,7 +149,7 @@ public final class CsrfProtectionFilter implements Ordered {
             return new PreBodyResult(true, HttpResponse.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("error", "Invalid bearer credential")), null);
         }
-        if (SAFE_METHODS.contains(request.getMethod()) || statelessBearerAuth) {
+        if (SAFE_METHODS.contains(request.getMethod()) || statelessBearerAuth || isCsrfExemptPath(request)) {
             return new PreBodyResult(true, null, null);
         }
         String cookieToken = request.getCookies().findCookie(COOKIE_NAME)
@@ -244,9 +246,17 @@ public final class CsrfProtectionFilter implements Ordered {
         return auth instanceof ApiKeyAuthentication || auth instanceof BearerJwtAuthentication;
     }
 
+    private static boolean isCsrfExemptPath(HttpRequest<?> request) {
+        if (request.getMethod() != HttpMethod.POST) return false;
+        String path = request.getPath();
+        return path != null && SECRET_LINK_POST.matcher(path).matches();
+    }
+
     private static boolean isNonCsrfPath(String path) {
         if (path == null) return false;
         return path.equals("/actuator/health")
+                || path.equals("/openapi.yaml")
+                || path.equals("/api-docs")
                 || path.startsWith("/js/")
                 || path.startsWith("/css/")
                 || path.startsWith("/img/")

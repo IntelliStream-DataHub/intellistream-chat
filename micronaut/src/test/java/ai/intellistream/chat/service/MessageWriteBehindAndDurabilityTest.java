@@ -208,7 +208,7 @@ class MessageWriteBehindAndDurabilityTest {
 
         var handler = new ChatWsAppHandler(
                 channelService, messageService, markdown, wsHub, rateLimiter,
-                mentionService, channelAlerts, ChannelExtrasHook.NOOP);
+                mentionService, channelAlerts, ChannelExtrasHook.NOOP, null);
 
         var session = mock(WebSocketSession.class);
         when(session.getId()).thenReturn("sess-1");

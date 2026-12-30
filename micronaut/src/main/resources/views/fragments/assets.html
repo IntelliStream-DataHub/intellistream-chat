@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+<th:block th:fragment="js(bundle)">
+    <script th:each="src : ${assetService.urls(bundle)}"
+            type="text/javascript" th:src="${src}" defer></script>
+</th:block>
+<th:block th:fragment="moduleJs(bundle)">
+    <th:block th:if="${assetService.unbundled}">
+        <script th:each="src : ${assetService.urls(bundle)}"
+                type="module" th:src="${src}" defer></script>
+    </th:block>
+    <th:block th:unless="${assetService.unbundled}">
+        <script th:each="src : ${assetService.urls(bundle)}"
+                type="text/javascript" th:src="${src}" defer></script>
+    </th:block>
+</th:block>
+<th:block th:fragment="css(bundle)">
+    <link th:each="src : ${assetService.urls(bundle)}" rel="stylesheet" th:href="${src}"/>
+</th:block>
+<th:block th:fragment="hljsCss(theme)" th:with="href=${assetService.hljsThemeUrl(theme)}">
+    <link rel="stylesheet" data-hljs-theme="1" th:href="${href}"/>
+</th:block>
+<th:block th:fragment="metaUrl(name, bundle)" th:with="url=${assetService.url(bundle)}">
+    <meta th:name="${name}" th:content="${url}"/>
+</th:block>
+</body>
+</html>

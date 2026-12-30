@@ -61,6 +61,7 @@ public class WsHub {
     private final JsonMapper jsonMapper;
     private final @Nullable PresenceTracker presenceTracker;
     private volatile @Nullable Consumer<WsClient> offlineListener;
+    private volatile @Nullable Consumer<WsClient> sessionClosedListener;
 
     private final ConcurrentHashMap<String, WsClient> clientsBySessionId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Set<WsClient>> clientsByUserId = new ConcurrentHashMap<>();
@@ -83,6 +84,11 @@ public class WsHub {
     /** Registers a callback invoked once whenever any removal path transitions a user offline. */
     public void setOfflineListener(@Nullable Consumer<WsClient> listener) {
         this.offlineListener = listener;
+    }
+
+    /** Registers a callback invoked once whenever an individual WebSocket session closes. */
+    public void setSessionClosedListener(@Nullable Consumer<WsClient> listener) {
+        this.sessionClosedListener = listener;
     }
 
     public long revocationVersion() {
@@ -123,9 +129,10 @@ public class WsHub {
      */
     public boolean unregister(@Nullable WsClient client) {
         if (client == null) return false;
+        boolean removed;
         boolean wentOffline;
         synchronized (client) {
-            clientsBySessionId.remove(client.sessionId(), client);
+            removed = clientsBySessionId.remove(client.sessionId(), client);
             if (client.userId() >= 0) {
                 clientsByUserId.computeIfPresent(client.userId(), (uid, set) -> {
                     set.remove(client);
@@ -144,6 +151,16 @@ public class WsHub {
             }
             wentOffline = presenceTracker != null
                     && presenceTracker.disconnect(client.username(), client.sessionId());
+        }
+        if (removed) {
+            var closedListener = sessionClosedListener;
+            if (closedListener != null) {
+                try {
+                    closedListener.accept(client);
+                } catch (Throwable t) {
+                    log.debug("Session-closed listener error for session {}: {}", client.sessionId(), t.getMessage());
+                }
+            }
         }
         if (wentOffline) {
             var listener = offlineListener;

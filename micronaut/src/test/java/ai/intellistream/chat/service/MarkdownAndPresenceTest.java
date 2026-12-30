@@ -219,7 +219,7 @@ class MarkdownAndPresenceTest {
             var logoutListener = new WsLogoutEventListener(hub, workingRepo, exec);
             logoutListener.onLogout(new LogoutEvent(browserAuth, null, null));
             assertThat(offlineFired.await(5, TimeUnit.SECONDS)).isTrue();
-            verify(watcherSession).close(CloseReason.NORMAL);
+            verify(watcherSession, org.mockito.Mockito.timeout(2000)).close(CloseReason.NORMAL);
             assertThat(tracker.isOnline("alice")).isFalse();
             assertThat(offlineUser.get()).isEqualTo("alice");
         } finally {

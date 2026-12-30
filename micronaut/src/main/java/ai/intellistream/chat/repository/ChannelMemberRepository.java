@@ -108,5 +108,14 @@ public interface ChannelMemberRepository extends CrudRepository<ChannelMember, L
             + "AND (CASE WHEN cm.notify_level = 'DEFAULT' THEN u.notify_default ELSE cm.notify_level END) <> 'NONE'")
     List<UnmutedMemberRow> findUnmutedMembersByChannelId(Long channelId);
 
+    @Query("SELECT channel_id AS id, COUNT(*) AS cnt FROM channel_members GROUP BY channel_id")
+    List<IdCountRow> countMembersPerChannel();
+
+    @Query("UPDATE channel_members SET "
+            + "last_email_notified_at = CASE WHEN last_email_notified_at IS NULL OR last_email_notified_at < :notifiedAt THEN :notifiedAt ELSE last_email_notified_at END, "
+            + "last_email_message_at = CASE WHEN last_email_message_at IS NULL OR last_email_message_at < :newestMessageAt THEN :newestMessageAt ELSE last_email_message_at END "
+            + "WHERE id = :memberId")
+    long stampEmailNotified(Long memberId, Instant notifiedAt, Instant newestMessageAt);
+
     void deleteByChannelIdAndUserId(Long channelId, Long userId);
 }

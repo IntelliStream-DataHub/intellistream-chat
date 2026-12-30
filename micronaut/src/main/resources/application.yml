@@ -78,6 +78,30 @@ micronaut:
         http-method: GET
         access:
           - isAnonymous()
+      - pattern: /api/session
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /api-docs
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /openapi.yaml
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /s/*
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /api/secrets/*/status
+        http-method: POST
+        access:
+          - isAnonymous()
+      - pattern: /api/secrets/*/open
+        http-method: POST
+        access:
+          - isAnonymous()
     redirect:
       login-success: /channels
       login-failure: /?login=failed
@@ -181,6 +205,58 @@ ichat:
     threads: ${ICHAT_LINK_PREVIEWS_THREADS:2}
     queue-capacity: ${ICHAT_LINK_PREVIEWS_QUEUE_CAPACITY:500}
   default-zone: ${ICHAT_DEFAULT_ZONE:}
+  moderation:
+    retention-days: ${ICHAT_RETENTION_DAYS:30}
+    purge-enabled: ${ICHAT_PURGE_ENABLED:true}
+    purge-interval-ms: ${ICHAT_PURGE_INTERVAL_MS:3600000}
+    purge-batch-size: ${ICHAT_PURGE_BATCH_SIZE:500}
+    purge-max-batches: ${ICHAT_PURGE_MAX_BATCHES:200}
+    keycloak-writethrough:
+      enabled: ${ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_ENABLED:false}
+      server-url: ${ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_SERVER_URL:}
+      timeout-millis: ${ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_TIMEOUT_MILLIS:5000}
+  cleanup:
+    enabled: ${ICHAT_CLEANUP_ENABLED:true}
+    dry-run: ${ICHAT_CLEANUP_DRY_RUN:true}
+    grace: ${ICHAT_CLEANUP_GRACE:24h}
+  secrets:
+    max-plaintext-bytes: ${ICHAT_SECRETS_MAX_PLAINTEXT_BYTES:16384}
+    max-waiting-per-user: ${ICHAT_SECRETS_MAX_WAITING_PER_USER:50}
+    display-seconds: ${ICHAT_SECRETS_DISPLAY_SECONDS:300}
+    retention: ${ICHAT_SECRETS_RETENTION:30d}
+  calls:
+    enabled: ${ICHAT_CALLS_ENABLED:true}
+    turn-urls: ${ICHAT_TURN_URLS:}
+    turn-secret: ${ICHAT_TURN_SECRET:}
+    stun-urls: ${ICHAT_STUN_URLS:}
+    credential-ttl: ${ICHAT_TURN_CREDENTIAL_TTL:10m}
+    force-relay: ${ICHAT_CALLS_FORCE_RELAY:true}
+    video: ${ICHAT_CALLS_VIDEO:true}
+    ring-timeout: ${ICHAT_CALLS_RING_TIMEOUT:45s}
+  mail:
+    enabled: ${ICHAT_MAIL_ENABLED:false}
+    host: ${ICHAT_MAIL_HOST:}
+    port: ${ICHAT_MAIL_PORT:587}
+    username: ${ICHAT_MAIL_USERNAME:}
+    password: ${ICHAT_MAIL_PASSWORD:}
+    security: ${ICHAT_MAIL_SECURITY:STARTTLS}
+    ssl-trust: ${ICHAT_MAIL_SSL_TRUST:}
+    from: ${ICHAT_MAIL_FROM:}
+    from-name: ${ICHAT_MAIL_FROM_NAME:}
+    subject: ${ICHAT_MAIL_SUBJECT:}
+    base-url: ${ICHAT_MAIL_BASE_URL:}
+    require-verified-email: ${ICHAT_MAIL_REQUIRE_VERIFIED_EMAIL:true}
+    default-unread-delay-minutes: ${ICHAT_MAIL_DEFAULT_UNREAD_DELAY_MINUTES:15}
+    default-repeat-delay-minutes: ${ICHAT_MAIL_DEFAULT_REPEAT_DELAY_MINUTES:120}
+    max-snippets: ${ICHAT_MAIL_MAX_SNIPPETS:5}
+    poll-ms: ${ICHAT_MAIL_POLL_MS:60000}
+    scheduler-enabled: ${ICHAT_MAIL_SCHEDULER_ENABLED:true}
+    batch-size: ${ICHAT_MAIL_BATCH_SIZE:100}
+    max-lookback-hours: ${ICHAT_MAIL_MAX_LOOKBACK_HOURS:48}
+  mcp:
+    enabled: ${ICHAT_MCP_ENABLED:true}
+  api-docs:
+    enabled: ${ICHAT_API_DOCS_ENABLED:true}
   identity:
     link-by-verified-email: ${ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL:true}
   ratelimit:

@@ -37,7 +37,13 @@ class MessageModerationReadPathFilterTest {
     private static final Set<String> EXEMPT = Set.of(
             "lockIdsByChannel",
             "lockReplyIdsByParentId",
+            "findByIdIncludingDeleted",
+            "findDeletedIdsByAuthorAfter",
             "softDelete",
+            "softDeleteByIds",
+            "restoreByIds",
+            "findPurgeableIds",
+            "lockCandidatesAndReplies",
             "deleteByIdIn"
     );
 

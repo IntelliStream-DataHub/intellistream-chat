@@ -58,6 +58,9 @@ tasks.named<ProcessResources>("processResources") {
     from("../src/main/resources/templates") {
         into("views")
     }
+    from("../src/main/resources/openapi") {
+        into("openapi")
+    }
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
 

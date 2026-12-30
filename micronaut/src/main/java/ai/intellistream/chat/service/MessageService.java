@@ -19,6 +19,7 @@ package ai.intellistream.chat.service;
 import ai.intellistream.chat.domain.Channel;
 import ai.intellistream.chat.domain.Message;
 import ai.intellistream.chat.domain.User;
+import ai.intellistream.chat.metrics.WritePathMetrics;
 import ai.intellistream.chat.repository.AttachmentCreditRow;
 import ai.intellistream.chat.repository.AttachmentRepository;
 import ai.intellistream.chat.repository.MessageMentionRepository;
@@ -29,6 +30,7 @@ import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
 import io.micronaut.transaction.SynchronousTransactionManager;
 import io.micronaut.transaction.annotation.ReadOnly;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
 
@@ -75,6 +77,7 @@ public class MessageService {
     private final MessageIndexHook messageIndex;
     private final AttachmentHook attachmentHook;
     private final SynchronousTransactionManager<Connection> txManager;
+    private final @Nullable WritePathMetrics metrics;
 
     public MessageService(MessageRepository messageRepository,
                           AttachmentRepository attachmentRepository,
@@ -86,6 +89,22 @@ public class MessageService {
                           @Nullable MessageIndexHook messageIndex,
                           @Nullable AttachmentHook attachmentHook,
                           SynchronousTransactionManager<Connection> txManager) {
+        this(messageRepository, attachmentRepository, reactionRepository, mentionRepository,
+                channelService, mentionService, writeBehind, messageIndex, attachmentHook, txManager, null);
+    }
+
+    @Inject
+    public MessageService(MessageRepository messageRepository,
+                          AttachmentRepository attachmentRepository,
+                          MessageReactionRepository reactionRepository,
+                          MessageMentionRepository mentionRepository,
+                          ChannelService channelService,
+                          MentionService mentionService,
+                          MessageWriteBehind writeBehind,
+                          @Nullable MessageIndexHook messageIndex,
+                          @Nullable AttachmentHook attachmentHook,
+                          SynchronousTransactionManager<Connection> txManager,
+                          @Nullable WritePathMetrics metrics) {
         this.messageRepository = messageRepository;
         this.attachmentRepository = attachmentRepository;
         this.reactionRepository = reactionRepository;
@@ -96,6 +115,7 @@ public class MessageService {
         this.messageIndex = messageIndex != null ? messageIndex : MessageIndexHook.NOOP;
         this.attachmentHook = attachmentHook != null ? attachmentHook : AttachmentHook.NOOP;
         this.txManager = txManager;
+        this.metrics = metrics;
     }
 
     public Message post(Channel channel, User author, String body) {
@@ -114,15 +134,17 @@ public class MessageService {
     public Posted postBuffered(Channel channel, User author, String body,
                                @Nullable Function<Message, Runnable> onDurableFactory) {
         validate(body);
+        var lap = metrics != null ? metrics.lap() : null;
         channelService.requireWriteAccessCached(channel, author);
+        if (lap != null) lap.mark(metrics.accessCheck);
         String trimmed = body.trim();
         if (writeBehind.isEnabled() && trimmed.indexOf('@') < 0) {
-            var batched = postBatched(channel, author, trimmed, onDurableFactory);
+            var batched = postBatched(channel, author, trimmed, onDurableFactory, lap);
             if (batched != null) {
                 return batched;
             }
         }
-        var posted = postPersistent(channel, author, trimmed);
+        var posted = postPersistentInternal(channel, author, trimmed, false);
         if (onDurableFactory != null) {
             posted.durability().whenDurable(onDurableFactory.apply(posted.message()));
         }
@@ -130,7 +152,8 @@ public class MessageService {
     }
 
     private @Nullable Posted postBatched(Channel channel, User author, String body,
-                                         @Nullable Function<Message, Runnable> onDurableFactory) {
+                                         @Nullable Function<Message, Runnable> onDurableFactory,
+                                         WritePathMetrics.@Nullable Lap lap) {
         long id = writeBehind.nextMessageId();
         Instant createdAt = Instant.now();
         var entity = Message.preAssigned(id, channel.id(), author.id(), body, createdAt);
@@ -140,6 +163,7 @@ public class MessageService {
         }
         boolean accepted = writeBehind.enqueue(new MessageWriteBehind.PendingMessage(
                 id, channel.id(), author.id(), author.username(), body, createdAt, null, durability));
+        if (lap != null) lap.mark(metrics.enqueue);
         if (!accepted) {
             return null;
         }
@@ -147,16 +171,29 @@ public class MessageService {
     }
 
     public Posted postPersistent(Channel channel, User author, String body) {
+        return postPersistentInternal(channel, author, body, true);
+    }
+
+    private Posted postPersistentInternal(Channel channel, User author, String body, boolean checkAccess) {
         return txManager.executeWrite(status -> {
-            channelService.requireWriteAccessCached(channel, author);
+            var lap = metrics != null ? metrics.lap() : null;
+            if (checkAccess) {
+                channelService.requireWriteAccessCached(channel, author);
+                if (lap != null) lap.mark(metrics.accessCheck);
+            }
             var saved = messageRepository.save(Message.createNew(channel.id(), author.id(), body, null));
+            if (lap != null) lap.mark(metrics.insert);
             var mentioned = mentionService.syncMentions(saved.id(), channel, author.id(), saved.bodyMarkdown(), true);
+            if (lap != null) lap.mark(metrics.mentionSync);
             long msgId = saved.id();
             long chId = channel.id();
             String username = author.username();
             String bodyMd = saved.bodyMarkdown();
-            TxCallbacks.afterCommit(status, () ->
-                    messageIndex.indexChannelMessage(msgId, chId, username, bodyMd, List.of()));
+            TxCallbacks.afterCommit(status, () -> {
+                var idxLap = metrics != null ? metrics.lap() : null;
+                messageIndex.indexChannelMessage(msgId, chId, username, bodyMd, List.of());
+                if (idxLap != null) idxLap.mark(metrics.index);
+            });
             return new Posted(saved, mentioned, Durability.alreadyCommitted());
         });
     }
