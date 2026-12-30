@@ -17,10 +17,16 @@
 package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.calls.CallProperties;
+import ai.intellistream.chat.security.CsrfProtectionFilter;
+import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.service.AppSettingsService;
 import ai.intellistream.chat.service.AssetService;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.http.HttpRequest;
+import io.micronaut.security.authentication.Authentication;
+import io.micronaut.security.filters.SecurityFilter;
+import io.micronaut.session.Session;
+import io.micronaut.session.http.HttpSessionFilter;
 import io.micronaut.views.ModelAndView;
 import io.micronaut.views.model.ViewModelProcessor;
 import jakarta.inject.Singleton;
@@ -30,11 +36,14 @@ import java.util.Map;
 
 /**
  * Decorates every rendered Thymeleaf view model with shared asset, branding, call-capability,
- * and dev-tools attributes (Micronaut equivalent of Spring's {@code BrandingModelAdvice},
- * {@code CallModelAdvice}, {@code DevToolsModelAdvice}, and {@code @assetService} lookup).
+ * dev-tools, CSRF token, workspace-admin flag, query {@code param} map, and one-shot session flash
+ * attributes.
  */
 @Singleton
 public class CommonViewModelDecorator implements ViewModelProcessor<Map<String, Object>, HttpRequest<?>> {
+
+    public static final String SESSION_FLASH_KEY = "ichat.flash";
+    public static final String SESSION_ERROR_KEY = "ichat.error";
 
     private final AssetService assetService;
     private final AppSettingsService settings;
@@ -72,5 +81,35 @@ public class CommonViewModelDecorator implements ViewModelProcessor<Map<String, 
         model.putIfAbsent("callsAvailable", callProperties.isConfigured());
         model.putIfAbsent("callsVideo", callProperties.isConfigured() && callProperties.isVideo());
         model.putIfAbsent("devToolsEnabled", devToolsEnabled);
+
+        // Live workspace-admin authority for sec:authorize="hasRole('ADMIN')"
+        Authentication auth = request.getAttribute(SecurityFilter.AUTHENTICATION, Authentication.class).orElse(null);
+        model.putIfAbsent("isWorkspaceAdmin", CurrentUser.isWorkspaceAdmin(auth));
+
+        // Synchronized CSRF token (absent on /s/**, /api-docs, etc. where CsrfProtectionFilter skips it)
+        String csrfToken = request.getAttribute(CsrfProtectionFilter.ATTR_CSRF_TOKEN, String.class).orElse(null);
+        if (csrfToken != null && !csrfToken.isBlank()) {
+            model.putIfAbsent("_csrf", new CsrfProtectionFilter.CsrfTokenView(
+                    csrfToken, CsrfProtectionFilter.HEADER_NAME, CsrfProtectionFilter.FORM_PARAM_NAME));
+        }
+
+        // Servlet-compatible query parameter map for landing.html (${param.login[0]})
+        model.putIfAbsent("param", request.getParameters().asMap());
+
+        // Drain one-shot PRG flash attributes only when rendering the admin console so other open
+        // tabs (or /search) never consume or display admin flash messages.
+        if ("admin".equals(modelAndView.getView().orElse(null))) {
+            var targetModel = model;
+            request.getAttribute(HttpSessionFilter.SESSION_ATTRIBUTE, Session.class).ifPresent(session -> {
+                session.get(SESSION_FLASH_KEY, String.class).ifPresent(v -> {
+                    session.remove(SESSION_FLASH_KEY);
+                    targetModel.putIfAbsent("flash", v);
+                });
+                session.get(SESSION_ERROR_KEY, String.class).ifPresent(v -> {
+                    session.remove(SESSION_ERROR_KEY);
+                    targetModel.putIfAbsent("error", v);
+                });
+            });
+        }
     }
 }

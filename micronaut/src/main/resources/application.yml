@@ -40,6 +40,10 @@ micronaut:
     enabled: true
     authentication: session
     intercept-url-map:
+      - pattern: /
+        http-method: GET
+        access:
+          - isAnonymous()
       - pattern: /actuator/health
         http-method: GET
         access:
@@ -105,6 +109,12 @@ micronaut:
     redirect:
       login-success: /channels
       login-failure: /?login=failed
+      unauthorized:
+        enabled: true
+        url: /oauth2/authorization/keycloak
+      forbidden:
+        enabled: false
+      prior-to-login: true
     endpoints:
       login:
         enabled: false

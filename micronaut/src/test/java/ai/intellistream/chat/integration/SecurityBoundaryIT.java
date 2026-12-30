@@ -240,19 +240,19 @@ class SecurityBoundaryIT implements TestPropertyProvider {
 
         // HTML form POST carrying _csrf form parameter matching XSRF-TOKEN cookie also passes (e.g. POST /logout)
         var formCsrfOk = client.toBlocking().exchange(
-                HttpRequest.POST("/api/test-csrf/form", Map.of("_csrf", "form-csrf-tok"))
+                HttpRequest.POST("/api/test-csrf/form", Map.of("_csrf", "form-csrf-token-16"))
                         .contentType(MediaType.APPLICATION_FORM_URLENCODED_TYPE)
-                        .cookie(Cookie.of(CsrfProtectionFilter.COOKIE_NAME, "form-csrf-tok")),
+                        .cookie(Cookie.of(CsrfProtectionFilter.COOKIE_NAME, "form-csrf-token-16")),
                 String.class);
         assertThat(formCsrfOk.code()).isEqualTo(HttpStatus.OK.getCode());
 
         // Missing, mismatched, malformed percent-encoded, and >64 KiB form CSRF POSTs all return 403
         for (String badFormBody : List.of("other=1", "_csrf=wrong-tok", "_csrf=%ZZbad",
-                "_csrf=form-csrf-tok&pad=" + "x".repeat(70_000))) {
+                "_csrf=form-csrf-token-16&pad=" + "x".repeat(70_000))) {
             assertThatThrownBy(() -> client.toBlocking().exchange(
                     HttpRequest.POST("/api/test-csrf/form", badFormBody)
                             .contentType(MediaType.APPLICATION_FORM_URLENCODED_TYPE)
-                            .cookie(Cookie.of(CsrfProtectionFilter.COOKIE_NAME, "form-csrf-tok")),
+                            .cookie(Cookie.of(CsrfProtectionFilter.COOKIE_NAME, "form-csrf-token-16")),
                     String.class))
                     .isInstanceOf(HttpClientResponseException.class)
                     .satisfies(ex -> assertThat(((HttpClientResponseException) ex).getStatus().getCode()).isEqualTo(403));
@@ -277,9 +277,9 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                 java.net.http.HttpRequest.newBuilder(
                         java.net.URI.create("http://127.0.0.1:" + server.getPort() + "/api/test-csrf/form"))
                         .header("Content-Type", "application/x-www-form-urlencoded")
-                        .header("Cookie", CsrfProtectionFilter.COOKIE_NAME + "=form-csrf-tok")
+                        .header("Cookie", CsrfProtectionFilter.COOKIE_NAME + "=form-csrf-token-16")
                         .POST(java.net.http.HttpRequest.BodyPublishers.ofInputStream(
-                                () -> new java.io.ByteArrayInputStream("_csrf=form-csrf-tok".getBytes(java.nio.charset.StandardCharsets.UTF_8))))
+                                () -> new java.io.ByteArrayInputStream("_csrf=form-csrf-token-16".getBytes(java.nio.charset.StandardCharsets.UTF_8))))
                         .build(),
                 java.net.http.HttpResponse.BodyHandlers.ofString());
         assertThat(chunkedFormResp.statusCode()).isEqualTo(403);

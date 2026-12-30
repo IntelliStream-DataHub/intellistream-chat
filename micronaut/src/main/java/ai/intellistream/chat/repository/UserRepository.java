@@ -16,6 +16,8 @@
 
 package ai.intellistream.chat.repository;
 
+import ai.intellistream.chat.domain.DateStyle;
+import ai.intellistream.chat.domain.HourCycle;
 import ai.intellistream.chat.domain.NotificationLevel;
 import ai.intellistream.chat.domain.User;
 import io.micronaut.data.annotation.Query;
@@ -72,6 +74,27 @@ public interface UserRepository extends CrudRepository<User, Long> {
 
     @Query("UPDATE users SET oidc_zone_id = :oidcZoneId WHERE id = :id")
     long updateOidcZone(Long id, @Nullable String oidcZoneId);
+
+    @Query("UPDATE users SET theme = :theme WHERE id = :id")
+    long updateTheme(Long id, String theme);
+
+    @Query("UPDATE users SET zone_id = :zoneId WHERE id = :id")
+    long updateZoneId(Long id, @Nullable String zoneId);
+
+    @Query("UPDATE users SET zone_id = :zoneId, zone_prompt_dismissed = true WHERE id = :id")
+    long updateZoneIdAndDismissPrompt(Long id, String zoneId);
+
+    @Query("UPDATE users SET detected_zone_id = :detectedZoneId, zone_prompt_dismissed = true WHERE id = :id")
+    long updateDetectedZone(Long id, String detectedZoneId);
+
+    @Query("UPDATE users SET hour_cycle = :hourCycle, date_style = :dateStyle WHERE id = :id")
+    long updateTimeFormat(Long id, HourCycle hourCycle, DateStyle dateStyle);
+
+    @Query("UPDATE users SET zone_prompt_dismissed = true WHERE id = :id")
+    long dismissZonePrompt(Long id);
+
+    @Query("UPDATE users SET tutorial_dismissed = true WHERE id = :id")
+    long dismissTutorial(Long id);
 
     @Query("SELECT avatar_storage_key FROM users WHERE avatar_storage_key IS NOT NULL")
     List<String> findAllAvatarStorageKeys();

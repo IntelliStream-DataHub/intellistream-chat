@@ -79,14 +79,34 @@ public class AppSettingsService {
     }
 
     public AppSettings setLogo(String filename, String contentType) {
+        return setLogoReturningPrevious(filename, contentType).settings();
+    }
+
+    public record LogoChange(AppSettings settings, @Nullable String previousLogoPath) {}
+
+    public LogoChange setLogoReturningPrevious(String filename, String contentType) {
         Instant now = Instant.now();
-        return mutate(s -> new AppSettings(s.id(), s.title(), filename, contentType, now,
-                s.exposeUserEmails(), s.channelCreation(), s.allowPublicSecrets(), now));
+        var prev = new String[1];
+        AppSettings saved = mutate(s -> {
+            prev[0] = s.logoPath();
+            return new AppSettings(s.id(), s.title(), filename, contentType, now,
+                    s.exposeUserEmails(), s.channelCreation(), s.allowPublicSecrets(), now);
+        });
+        return new LogoChange(saved, prev[0]);
     }
 
     public AppSettings clearLogo() {
-        return mutate(s -> new AppSettings(s.id(), s.title(), null, null, null,
-                s.exposeUserEmails(), s.channelCreation(), s.allowPublicSecrets(), Instant.now()));
+        return clearLogoReturningPrevious().settings();
+    }
+
+    public LogoChange clearLogoReturningPrevious() {
+        var prev = new String[1];
+        AppSettings saved = mutate(s -> {
+            prev[0] = s.logoPath();
+            return new AppSettings(s.id(), s.title(), null, null, null,
+                    s.exposeUserEmails(), s.channelCreation(), s.allowPublicSecrets(), Instant.now());
+        });
+        return new LogoChange(saved, prev[0]);
     }
 
     public AppSettings setExposeUserEmails(boolean expose) {

@@ -16,8 +16,11 @@
 
 package ai.intellistream.chat.service;
 
+import ai.intellistream.chat.domain.DateStyle;
+import ai.intellistream.chat.domain.HourCycle;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.UserRepository;
+import ai.intellistream.chat.security.PublicBadRequestException;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.transaction.SynchronousTransactionManager;
 import io.micronaut.transaction.annotation.ReadOnly;
@@ -44,6 +47,10 @@ public class UserService {
     private static final Logger log = LoggerFactory.getLogger(UserService.class);
     private static final Pattern SAFE_USERNAME = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
     public static final int MAX_INVITE_CANDIDATES = 50;
+    public static final java.util.Set<String> ALLOWED_THEMES = java.util.Set.of(
+            "default", "dark", "orange", "pink", "green", "purple", "red", "cyan",
+            "indigo", "teal", "amber", "slate", "mocha", "ocean", "plum", "lime",
+            "midnight", "carbon", "forest", "dusk");
 
     public record ClaimView(
             String subject,
@@ -293,5 +300,74 @@ public class UserService {
 
     public static String escapeLike(String s) {
         return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
+    public User updateTheme(User user, @Nullable String theme) {
+        if (theme == null || !ALLOWED_THEMES.contains(theme)) {
+            throw new PublicBadRequestException("Unknown theme: " + theme);
+        }
+        return txManager.executeWrite(status -> {
+            users.updateTheme(user.id(), theme);
+            return users.findById(user.id()).orElseThrow();
+        });
+    }
+
+    public User chooseZone(User user, @Nullable String rawZone) {
+        String normalized;
+        if (rawZone == null || rawZone.isBlank()) {
+            normalized = null;
+        } else {
+            String trimmed = rawZone.trim();
+            if (!java.time.ZoneId.getAvailableZoneIds().contains(trimmed)) {
+                throw new PublicBadRequestException("Unknown time zone: " + trimmed);
+            }
+            normalized = java.time.ZoneId.of(trimmed).getId();
+        }
+        return txManager.executeWrite(status -> {
+            if (normalized != null) {
+                users.updateZoneIdAndDismissPrompt(user.id(), normalized);
+            } else {
+                users.updateZoneId(user.id(), null);
+            }
+            return users.findById(user.id()).orElseThrow();
+        });
+    }
+
+    public User updateTimeFormat(User user, HourCycle hourCycle, DateStyle dateStyle) {
+        var hc = hourCycle == null ? HourCycle.AUTO : hourCycle;
+        var ds = dateStyle == null ? DateStyle.AUTO : dateStyle;
+        return txManager.executeWrite(status -> {
+            users.updateTimeFormat(user.id(), hc, ds);
+            return users.findById(user.id()).orElseThrow();
+        });
+    }
+
+    public boolean recordDetectedZone(User user, @Nullable String rawZone) {
+        if (rawZone == null || rawZone.isBlank()) return false;
+        String trimmed = rawZone.trim();
+        if (!java.time.ZoneId.getAvailableZoneIds().contains(trimmed)) return false;
+        String normalized = java.time.ZoneId.of(trimmed).getId();
+        if (normalized.equals(user.detectedZoneId()) && user.zonePromptDismissed()) {
+            return false;
+        }
+        txManager.executeWrite(status -> {
+            users.updateDetectedZone(user.id(), normalized);
+            return null;
+        });
+        return true;
+    }
+
+    public void dismissZonePrompt(User user) {
+        txManager.executeWrite(status -> {
+            users.dismissZonePrompt(user.id());
+            return null;
+        });
+    }
+
+    public void dismissTutorial(User user) {
+        txManager.executeWrite(status -> {
+            users.dismissTutorial(user.id());
+            return null;
+        });
     }
 }
