@@ -17,6 +17,7 @@
 package ai.intellistream.chat.repository;
 
 import ai.intellistream.chat.domain.Poll;
+import io.micronaut.data.annotation.Query;
 import io.micronaut.data.jdbc.annotation.JdbcRepository;
 import io.micronaut.data.model.query.builder.sql.Dialect;
 import io.micronaut.data.repository.CrudRepository;
@@ -30,5 +31,14 @@ public interface PollRepository extends CrudRepository<Poll, Long> {
 
     Optional<Poll> findByMessageId(Long messageId);
 
+    @Query("SELECT * FROM polls WHERE id = :id FOR UPDATE")
+    Optional<Poll> findByIdForUpdate(Long id);
+
+    @Query("SELECT * FROM polls WHERE message_id = :messageId FOR UPDATE")
+    Optional<Poll> findByMessageIdForUpdate(Long messageId);
+
     List<Poll> findByMessageIdIn(Collection<Long> messageIds);
+
+    @Query("UPDATE polls SET question = :question WHERE id = :id")
+    long updateQuestion(Long id, String question);
 }

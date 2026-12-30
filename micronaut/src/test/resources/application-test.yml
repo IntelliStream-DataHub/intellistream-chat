@@ -8,3 +8,5 @@ ichat:
   search:
     lucene-dir: ${java.io.tmpdir}/ichat-mn-test-${random.uuid}/lucene
     async-indexing: false
+  link-previews:
+    dir: ${java.io.tmpdir}/ichat-mn-test-${random.uuid}/link-previews

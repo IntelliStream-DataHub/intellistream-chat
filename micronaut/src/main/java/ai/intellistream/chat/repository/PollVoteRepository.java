@@ -17,19 +17,35 @@
 package ai.intellistream.chat.repository;
 
 import ai.intellistream.chat.domain.PollVote;
+import io.micronaut.data.annotation.Query;
 import io.micronaut.data.jdbc.annotation.JdbcRepository;
 import io.micronaut.data.model.query.builder.sql.Dialect;
 import io.micronaut.data.repository.CrudRepository;
 
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface PollVoteRepository extends CrudRepository<PollVote, Long> {
 
-    List<PollVote> findByPollId(Long pollId);
+    Optional<PollVote> findByPollIdAndVoterId(Long pollId, Long voterId);
 
-    List<PollVote> findByPollIdIn(Collection<Long> pollIds);
+    List<PollVote> findByPollIdInAndVoterId(Collection<Long> pollIds, Long voterId);
+
+    @Query("SELECT option_id AS id, COUNT(*) AS cnt FROM poll_votes WHERE poll_id = :pollId GROUP BY option_id")
+    List<IdCountRow> tallyByPollId(Long pollId);
+
+    @Query("SELECT option_id AS id, COUNT(*) AS cnt FROM poll_votes WHERE poll_id IN (:pollIds) GROUP BY option_id")
+    List<IdCountRow> tallyByPollIds(Collection<Long> pollIds);
+
+    long countByPollId(Long pollId);
 
     long deleteByPollIdAndVoterId(Long pollId, Long voterId);
+
+    @Query("INSERT INTO poll_votes (poll_id, option_id, voter_id, voted_at) "
+            + "VALUES (:pollId, :optionId, :voterId, :votedAt) "
+            + "ON CONFLICT (poll_id, voter_id) DO NOTHING")
+    void insertVoteIgnore(Long pollId, Long optionId, Long voterId, Instant votedAt);
 }

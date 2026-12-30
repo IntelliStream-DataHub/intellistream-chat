@@ -30,4 +30,6 @@ public interface PollOptionRepository extends CrudRepository<PollOption, Long> {
     List<PollOption> findByPollIdOrderByPositionAsc(Long pollId);
 
     List<PollOption> findByPollIdInOrderByPositionAsc(Collection<Long> pollIds);
+
+    long deleteByPollId(Long pollId);
 }

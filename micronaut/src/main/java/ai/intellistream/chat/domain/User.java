@@ -85,7 +85,7 @@ public record User(
     }
 
     public java.time.ZoneId effectiveZone(java.time.ZoneId fallback) {
-        for (String candidate : new String[]{zoneId, oidcZoneId, detectedZoneId}) {
+        for (String candidate : new String[]{zoneId, detectedZoneId, oidcZoneId}) {
             if (candidate != null && !candidate.isBlank()) {
                 try {
                     return java.time.ZoneId.of(candidate.trim());

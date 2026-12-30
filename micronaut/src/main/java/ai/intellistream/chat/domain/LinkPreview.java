@@ -43,4 +43,12 @@ public record LinkPreview(
         EMPTY,
         FAILED
     }
+
+    public boolean isShowable() {
+        return status == Status.FETCHED && title != null && !title.isBlank();
+    }
+
+    public boolean hasImage() {
+        return imageKey != null && !imageKey.isBlank();
+    }
 }

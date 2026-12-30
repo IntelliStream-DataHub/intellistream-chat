@@ -26,6 +26,7 @@ import ai.intellistream.chat.service.AttachmentHook;
 import ai.intellistream.chat.service.ChannelExtrasHook;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.MarkdownRenderer;
+import ai.intellistream.chat.service.MentionService;
 import ai.intellistream.chat.service.MessageService;
 import ai.intellistream.chat.service.ReactionService;
 import ai.intellistream.chat.service.ReadStateService;
@@ -78,6 +79,7 @@ public class ChannelRestController {
 
     private final ChannelService channelService;
     private final MessageService messageService;
+    private final MentionService mentionService;
     private final ReactionService reactionService;
     private final ReadStateService readStateService;
     private final UserService userService;
@@ -93,6 +95,7 @@ public class ChannelRestController {
 
     public ChannelRestController(ChannelService channelService,
                                  MessageService messageService,
+                                 MentionService mentionService,
                                  ReactionService reactionService,
                                  ReadStateService readStateService,
                                  UserService userService,
@@ -107,6 +110,7 @@ public class ChannelRestController {
                                  @Nullable ChannelExtrasHook extras) {
         this.channelService = channelService;
         this.messageService = messageService;
+        this.mentionService = mentionService;
         this.reactionService = reactionService;
         this.readStateService = readStateService;
         this.userService = userService;
@@ -371,9 +375,9 @@ public class ChannelRestController {
     }
 
     @Post("/{id}/messages")
-    public @Nullable MessageDto post(@PathVariable Long id,
-                                     @Body @Valid SendMessageRequest body,
-                                     Authentication auth) {
+    public HttpResponse<MessageDto> post(@PathVariable Long id,
+                                         @Body @Valid SendMessageRequest body,
+                                         Authentication auth) {
         var me = currentUser.resolve(auth);
         if (!rateLimiter.tryAcquire(me.username(), "http-send", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("send rate exceeded");
@@ -386,13 +390,20 @@ public class ChannelRestController {
                 if (notice != null && "error".equals(notice.level())) {
                     throw new PublicBadRequestException(notice.text());
                 }
-                return null;
+                return HttpResponse.ok();
             }
+            var mentions = mentionService.usernamesForMessage(slashed.message().id());
+            var knownMentions = mentions.isEmpty() ? java.util.Set.<String>of()
+                    : mentions.stream().map(s -> s.toLowerCase(java.util.Locale.ROOT))
+                            .collect(java.util.stream.Collectors.toSet());
+            var poll = extras.pollFor(slashed.message().id(), me);
             var commandDto = MessageDto.from(slashed.message(), me,
-                    markdown.render(slashed.message().bodyMarkdown()));
+                    markdown.render(slashed.message().bodyMarkdown(), knownMentions),
+                    List.of(), List.of(), 0L, mentions, poll, null);
             wsHub.broadcast("/topic/channels/" + id, MessageEvent.created(commandDto));
             channelAlerts.alertMessage(commandDto);
-            return commandDto;
+            extras.unfurlChannelMessage(commandDto);
+            return HttpResponse.ok(commandDto);
         }
         var posted = messageService.postWithMentions(channel, me, body.body());
         var saved = posted.message();
@@ -401,7 +412,7 @@ public class ChannelRestController {
         wsHub.broadcast("/topic/channels/" + id, MessageEvent.created(dto));
         channelAlerts.alertMessage(dto);
         extras.unfurlChannelMessage(dto);
-        return dto;
+        return HttpResponse.ok(dto);
     }
 
     @Put("/{id}/favourite")

@@ -28,8 +28,8 @@ import java.util.List;
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface ReminderRepository extends CrudRepository<Reminder, Long> {
 
-    @Query("SELECT * FROM reminders WHERE fired_at IS NULL AND fire_at <= :now ORDER BY fire_at ASC LIMIT :limit FOR UPDATE SKIP LOCKED")
-    List<Reminder> lockDueBatch(Instant now, int limit);
+    @Query("SELECT id FROM reminders WHERE fired_at IS NULL AND fire_at <= :now ORDER BY fire_at ASC LIMIT :limit")
+    List<Long> findDueIds(Instant now, int limit);
 
     @Query("UPDATE reminders SET fired_at = :at WHERE id = :id AND fired_at IS NULL")
     long markFired(Long id, Instant at);

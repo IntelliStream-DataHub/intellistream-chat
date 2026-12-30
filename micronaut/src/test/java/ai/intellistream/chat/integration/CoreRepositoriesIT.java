@@ -247,7 +247,7 @@ class CoreRepositoriesIT implements TestPropertyProvider {
         var opt1 = pollOptions.save(PollOption.createNew(poll.id(), 0, "Tacos"));
         pollVotes.save(PollVote.createNew(poll.id(), opt1.id(), dave.id()));
         assertThat(pollOptions.findByPollIdOrderByPositionAsc(poll.id())).hasSize(1);
-        assertThat(pollVotes.findByPollId(poll.id())).hasSize(1);
+        assertThat(pollVotes.tallyByPollId(poll.id())).hasSize(1);
 
         var rem = reminders.save(Reminder.createNew(ch.id(), carol.id(), carol.id(),
                 Instant.now().minusSeconds(10), "Standup"));
@@ -255,8 +255,8 @@ class CoreRepositoriesIT implements TestPropertyProvider {
         var chanRem = reminders.save(Reminder.createNew(ch.id(), carol.id(), null,
                 Instant.now().minusSeconds(5), "Channel standup"));
         tx.executeWrite(status -> {
-            var due = reminders.lockDueBatch(Instant.now(), 10);
-            assertThat(due).extracting(Reminder::id).contains(rem.id(), chanRem.id());
+            var due = reminders.findDueIds(Instant.now(), 10);
+            assertThat(due).contains(rem.id(), chanRem.id());
             assertThat(reminders.markFired(rem.id(), Instant.now())).isEqualTo(1L);
             assertThat(reminders.markFired(chanRem.id(), Instant.now())).isEqualTo(1L);
             return null;

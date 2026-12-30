@@ -16,6 +16,8 @@
 
 package ai.intellistream.chat.web.dto;
 
+import ai.intellistream.chat.domain.LinkPreview;
+import ai.intellistream.chat.linkpreview.VideoLinks;
 import io.micronaut.serde.annotation.Serdeable;
 import org.jspecify.annotations.Nullable;
 
@@ -26,12 +28,24 @@ public record LinkPreviewDto(
         @Nullable String description,
         @Nullable String siteName,
         @Nullable String imageUrl,
-        @Nullable VideoRef video
+        VideoLinks.@Nullable VideoRef video
 ) {
     public static final String IMAGE_PATH = "/api/link-previews/images/";
 
-    @Serdeable
-    public record VideoRef(String provider, String embedUrl, int width, int height) {}
+    public static LinkPreviewDto from(LinkPreview p) {
+        return new LinkPreviewDto(
+                p.url(),
+                p.title(),
+                p.description(),
+                p.siteName(),
+                p.hasImage() ? IMAGE_PATH + p.imageKey() : null,
+                VideoLinks.of(p.url()));
+    }
+
+    public static @Nullable LinkPreviewDto videoOnly(String url) {
+        var video = VideoLinks.of(url);
+        return video == null ? null : new LinkPreviewDto(url, null, null, null, null, video);
+    }
 
     public boolean isRenderable() {
         return video != null || (url != null && title != null);
