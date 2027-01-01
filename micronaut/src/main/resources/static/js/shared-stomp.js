@@ -25,6 +25,33 @@ window.SharedStomp = (() => {
   const DEFAULT_HEARTBEAT_MS = 25000;
   const SESSION_CHANNEL = 'ichat-session';
 
+  const EVENT_PREFIX = '{"op":"event","dest":"';
+  const BODY_MARKER = ',"body":';
+
+  /**
+   * Zero-parse / zero-re-stringify extractor for the server's canonical event wire frame
+   * `{"op":"event","dest":"<dest>","body":<body>}`. Falls back to null on escaped dest strings
+   * or non-event opcodes so callers can use JSON.parse cleanly.
+   */
+  function extractEventFrame(raw) {
+    if (!raw.startsWith(EVENT_PREFIX) || raw.charCodeAt(raw.length - 1) !== 125 /* '}' */) {
+      return null;
+    }
+    const destStart = EVENT_PREFIX.length;
+    const destEnd = raw.indexOf('"', destStart);
+    if (destEnd < destStart) return null;
+    const dest = raw.slice(destStart, destEnd);
+    // Bail out if dest contains an escape sequence so JSON.parse unescapes it faithfully.
+    if (dest.indexOf('\\') !== -1) return null;
+    if (!raw.startsWith(BODY_MARKER, destEnd + 1)) return null;
+    const bodyStart = destEnd + 1 + BODY_MARKER.length;
+    if (bodyStart >= raw.length - 1) return null;
+    return {
+      dest: dest,
+      bodyStr: raw.slice(bodyStart, raw.length - 1),
+    };
+  }
+
   function parseOutboundBody(raw) {
     if (raw == null || raw === '') return null;
     if (typeof raw !== 'string') return raw;
@@ -200,6 +227,15 @@ window.SharedStomp = (() => {
       socket.onmessage = (evt) => {
         if (socket !== ws || typeof evt.data !== 'string') return;
         missedPongs = 0;
+        const fast = extractEventFrame(evt.data);
+        if (fast) {
+          const map = listenersByDest.get(fast.dest);
+          if (!map) return;
+          for (const cb of Array.from(map.values())) {
+            if (typeof cb === 'function') cb({ body: fast.bodyStr, headers: {} });
+          }
+          return;
+        }
         let frame;
         try { frame = JSON.parse(evt.data); } catch (_) { return; }
         if (!frame || typeof frame !== 'object') return;

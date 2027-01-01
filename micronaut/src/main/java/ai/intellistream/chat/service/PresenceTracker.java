@@ -34,7 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class PresenceTracker {
 
     private static final class UserState {
-        final Set<String> sessionIds = ConcurrentHashMap.newKeySet();
+        final Set<String> sessionIds = ConcurrentHashMap.newKeySet(2);
         volatile Instant lastActivity;
 
         UserState(Instant initialActivity) {

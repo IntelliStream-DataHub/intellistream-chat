@@ -30,6 +30,8 @@ import org.jsoup.nodes.Node;
 import org.jsoup.nodes.TextNode;
 import org.jsoup.safety.Cleaner;
 import org.jsoup.safety.Safelist;
+import org.jsoup.select.Evaluator;
+import org.jsoup.select.QueryParser;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -51,10 +53,12 @@ public class MarkdownRenderer {
 
     private static final Pattern SAFE_CODE_CLASS = Pattern.compile("^language-[A-Za-z0-9+#_.-]{1,40}$");
     private static final Pattern BROADCAST_WORD = Pattern.compile("(?i)@(?:channel|here|everyone)\\b");
+    private static final Evaluator CODE_WITH_CLASS = QueryParser.parse("pre[class], code[class]");
+    private static final Evaluator LINK_WITH_HREF = QueryParser.parse("a[href]");
 
     private final Parser parser;
     private final HtmlRenderer renderer;
-    private final Safelist safelist;
+    private final Cleaner cleaner;
     private final MentionService mentionService;
 
     public enum Room { CHANNEL, CONVERSATION }
@@ -65,12 +69,13 @@ public class MarkdownRenderer {
                 StrikethroughExtension.create());
         this.parser = Parser.builder().extensions(extensions).build();
         this.renderer = HtmlRenderer.builder().extensions(extensions).build();
-        this.safelist = Safelist.basic()
+        var safelist = Safelist.basic()
                 .removeTags("span")
                 .addTags("h1", "h2", "h3", "h4", "h5", "h6", "pre", "table", "thead", "tbody", "tr", "th", "td", "del")
                 .addAttributes("a", "rel", "target")
                 .addAttributes("code", "class")
                 .addAttributes("pre", "class");
+        this.cleaner = new Cleaner(safelist);
     }
 
     public String render(@Nullable String markdown) {
@@ -122,9 +127,9 @@ public class MarkdownRenderer {
         var node = parser.parse(markdown);
         String rawHtml = renderer.render(node);
         Document dirty = Jsoup.parseBodyFragment(rawHtml);
-        Document cleanDoc = new Cleaner(safelist).clean(dirty);
-        for (Element el : cleanDoc.select("pre[class], code[class]")) {
-            var kept = new ArrayList<String>();
+        Document cleanDoc = cleaner.clean(dirty);
+        for (Element el : cleanDoc.select(CODE_WITH_CLASS)) {
+            var kept = new ArrayList<String>(2);
             for (String token : el.className().split("\\s+")) {
                 if (SAFE_CODE_CLASS.matcher(token).matches()) {
                     kept.add(token);
@@ -136,22 +141,26 @@ public class MarkdownRenderer {
                 el.attr("class", String.join(" ", kept));
             }
         }
-        for (Element a : cleanDoc.select("a[href]")) {
+        for (Element a : cleanDoc.select(LINK_WITH_HREF)) {
             a.attr("rel", "noopener noreferrer nofollow");
             a.attr("target", "_blank");
         }
         return cleanDoc.body().html();
     }
 
-    private static boolean isPlainTextFastPath(String trimmed) {
+    static boolean isPlainTextFastPath(String trimmed) {
         int len = trimmed.length();
         boolean leadingDigits = len > 0 && trimmed.charAt(0) >= '0' && trimmed.charAt(0) <= '9';
         for (int i = 0; i < len; i++) {
             char c = trimmed.charAt(i);
             if (c < 0x20 || c == 0x7F) return false;
             switch (c) {
-                case '*', '_', '`', '~', '[', ']', '<', '>', '&', '\\', '#', '|', '!', ':', '/',
-                     '-', '+', '=', '@', '"', '\'' -> { return false; }
+                case '*', '_', '`', '~', '[', ']', '<', '>', '&', '\\', '#', '|', ':', '/',
+                     '-', '+', '=', '@', '"' -> { return false; }
+                case '!' -> {
+                    // Only `![` starts image syntax in CommonMark; standalone `!` is plain text.
+                    if (i + 1 < len && trimmed.charAt(i + 1) == '[') return false;
+                }
                 case '.', ')' -> {
                     if (leadingDigits) return false;
                     if (c == '.' && i >= 3

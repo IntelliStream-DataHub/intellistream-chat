@@ -173,7 +173,7 @@ datasources:
     dialect: POSTGRES
     pool-name: ${ICHAT_DB_POOL_NAME:ichat-writer}
     maximum-pool-size: ${ICHAT_DB_POOL_SIZE:20}
-    minimum-idle: 5
+    minimum-idle: ${ICHAT_DB_MIN_IDLE:2}
     data-source-properties:
       reWriteBatchedInserts: true
 
@@ -226,6 +226,7 @@ ichat:
     dir: ${ICHAT_BRANDING_DIR:./data/branding}
   search:
     lucene-dir: ${ICHAT_SEARCH_LUCENE_DIR:./data/lucene}
+    ram-buffer-mb: ${ICHAT_SEARCH_RAM_BUFFER_MB:32}
   link-previews:
     enabled: ${ICHAT_LINK_PREVIEWS_ENABLED:true}
     dir: ${ICHAT_LINK_PREVIEWS_DIR:./data/link-previews}

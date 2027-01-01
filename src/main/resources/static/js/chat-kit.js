@@ -313,18 +313,32 @@
    */
   const wireAutoResize = (ta, maxPx = 260) => {
     if (!ta) return;
+    let lastOverflow = '';
+    let rafId = 0;
     const resize = () => {
+      rafId = 0;
       ta.style.height = 'auto';
       const natural = ta.scrollHeight;
       ta.style.height = Math.min(natural, maxPx) + 'px';
-      ta.style.overflowY = natural > maxPx ? 'auto' : 'hidden';
+      const nextOverflow = natural > maxPx ? 'auto' : 'hidden';
+      if (nextOverflow !== lastOverflow) {
+        ta.style.overflowY = nextOverflow;
+        lastOverflow = nextOverflow;
+      }
     };
-    ta.addEventListener('input', resize);
+    const scheduleResize = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(resize);
+    };
+    ta.addEventListener('input', scheduleResize);
     resize();
     // Once more after the first frame: fonts and the sidebar settle after this runs, and a composer
     // that starts with text in it measures short until they do. Once per composer, not per keystroke.
     requestAnimationFrame(resize);
-    ta._autoResize = resize;
+    ta._autoResize = () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      resize();
+    };
   };
 
   // ---------- Markdown formatting toolbar ----------
@@ -1066,9 +1080,12 @@
       return b;
     };
     const matches = (emoji, lower) => {
-      if (emoji.n && emoji.n.toLowerCase().includes(lower)) return true;
-      if (emoji.k) for (const k of emoji.k) if (k.toLowerCase().includes(lower)) return true;
-      return false;
+      if (emoji._q === undefined) {
+        const parts = emoji.n ? [emoji.n] : [];
+        if (emoji.k && emoji.k.length) parts.push(emoji.k.join('\n'));
+        emoji._q = parts.join('\n').toLowerCase();
+      }
+      return emoji._q.includes(lower);
     };
     const renderGroups = () => {
       // Every section into one fragment, attached once: each section used to go into the live
@@ -1664,6 +1681,7 @@
       poster.src = p.imageUrl;
       poster.alt = '';
       poster.loading = 'lazy';
+      poster.decoding = 'async';
       play.appendChild(poster);
     }
     const glyph = document.createElement('span');
@@ -1735,6 +1753,7 @@
       img.src = p.imageUrl;
       img.alt = '';
       img.loading = 'lazy';
+      img.decoding = 'async';
       a.appendChild(img);
     }
     const text = document.createElement('span');

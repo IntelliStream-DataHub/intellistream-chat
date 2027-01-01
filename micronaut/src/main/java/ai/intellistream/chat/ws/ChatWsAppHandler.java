@@ -38,7 +38,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -48,8 +47,9 @@ import java.util.stream.Collectors;
 @Singleton
 public class ChatWsAppHandler implements WsAppHandler {
 
-    private static final Pattern SEND_DEST = Pattern.compile("^/app/channels/(\\d+)/send$");
-    private static final Pattern TYPING_DEST = Pattern.compile("^/app/channels/(\\d+)/typing$");
+    private static final String CHANNEL_PREFIX = "/app/channels/";
+    private static final String SEND_SUFFIX = "/send";
+    private static final String TYPING_SUFFIX = "/typing";
 
     private final ChannelService channelService;
     private final MessageService messageService;
@@ -83,22 +83,20 @@ public class ChatWsAppHandler implements WsAppHandler {
 
     @Override
     public boolean supports(String destination) {
-        return destination != null
-                && (SEND_DEST.matcher(destination).matches() || TYPING_DEST.matcher(destination).matches());
+        return parseChannelId(destination, SEND_SUFFIX) >= 0
+                || parseChannelId(destination, TYPING_SUFFIX) >= 0;
     }
 
     @Override
     public void handle(WsClient client, String destination, @Nullable JsonNode body) {
-        var sendMatcher = SEND_DEST.matcher(destination);
-        if (sendMatcher.matches()) {
-            long channelId = parseChannelId(sendMatcher.group(1));
-            handleSend(client, channelId, body);
+        long sendChannelId = parseChannelId(destination, SEND_SUFFIX);
+        if (sendChannelId >= 0) {
+            handleSend(client, sendChannelId, body);
             return;
         }
-        var typingMatcher = TYPING_DEST.matcher(destination);
-        if (typingMatcher.matches()) {
-            long channelId = parseChannelId(typingMatcher.group(1));
-            handleTyping(client, channelId);
+        long typingChannelId = parseChannelId(destination, TYPING_SUFFIX);
+        if (typingChannelId >= 0) {
+            handleTyping(client, typingChannelId);
         }
     }
 
@@ -237,11 +235,30 @@ public class ChatWsAppHandler implements WsAppHandler {
         return node != null && node.isString() ? node.getStringValue() : null;
     }
 
-    private static long parseChannelId(String raw) {
-        try {
-            return Long.parseLong(raw);
-        } catch (NumberFormatException ex) {
-            throw new IllegalArgumentException("Invalid channel id");
+    /** Zero-allocation parser for {@code /app/channels/<non-negative-digits><suffix>}; returns -1 if unmatched. */
+    static long parseChannelId(@Nullable String destination, String suffix) {
+        if (destination == null
+                || !destination.startsWith(CHANNEL_PREFIX)
+                || !destination.endsWith(suffix)) {
+            return -1L;
         }
+        int start = CHANNEL_PREFIX.length();
+        int end = destination.length() - suffix.length();
+        if (start >= end || end - start > 19) {
+            return -1L;
+        }
+        long value = 0L;
+        for (int i = start; i < end; i++) {
+            char c = destination.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1L;
+            }
+            int digit = c - '0';
+            if (value > (Long.MAX_VALUE - digit) / 10L) {
+                return -1L;
+            }
+            value = value * 10L + digit;
+        }
+        return value;
     }
 }

@@ -203,7 +203,13 @@ class MessagingAndChannelFlowIT implements TestPropertyProvider {
             String wsEvent = awaitFrameContaining(bobFrames, "Batched hello from WS");
             assertThat(wsEvent).contains("\"clientId\":\"cid-1\"").contains("\"type\":\"created\"");
             String alertEvent = awaitFrameContaining(bobFrames, "/user/queue/channel-alerts");
-            assertThat(alertEvent).contains("Batched hello from WS");
+            assertThat(alertEvent)
+                    .startsWith("{\"op\":\"event\",\"dest\":\"/user/queue/channel-alerts\",\"body\":")
+                    .contains("Batched hello from WS")
+                    .contains("\"channelId\":\"" + pub.id() + "\"")
+                    .contains("\"mentions\":[]")
+                    .contains("\"threadParticipants\":[]")
+                    .doesNotContain("\"parentId\"");
             // Confirm durability in Postgres
             assertThat(messageRepo.findRecentTopLevel(pub.id(), 10))
                     .anyMatch(m -> "Batched hello from WS".equals(m.bodyMarkdown()));

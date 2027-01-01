@@ -22,14 +22,25 @@ import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * In-memory sliding-window-counter rate limiter scoped per {@code (key, action, windowNanos)}.
+ *
+ * <p>Uses a lock-free {@link ConcurrentHashMap#get} fast path + per-bucket monitor (coordinating
+ * expiration via a {@code removed} flag checked under the same monitor) to eliminate per-call
+ * lambda/array allocations and hash-bin contention. When the table reaches {@code maxBuckets},
+ * expired buckets are pruned first and — if still full — the oldest entries by
+ * {@code lastSeenNanos} are evicted down to 75% capacity so memory stays approximately bounded.
  */
 @Singleton
 public class RateLimiter {
+
+    static final int DEFAULT_MAX_BUCKETS = 200_000;
 
     private record BucketKey(String key, String action, long windowNanos) {}
 
@@ -38,7 +49,8 @@ public class RateLimiter {
         long windowStart;
         int prevCount;
         int currCount;
-        long lastSeenNanos;
+        volatile long lastSeenNanos;
+        boolean removed;
 
         Bucket(long windowNanos, long now) {
             this.windowNanos = windowNanos;
@@ -97,54 +109,124 @@ public class RateLimiter {
     }
 
     private final ConcurrentMap<BucketKey, Bucket> windows = new ConcurrentHashMap<>();
+    private final AtomicBoolean evicting = new AtomicBoolean();
     private final boolean enabled;
+    private final int maxBuckets;
 
     @Inject
-    public RateLimiter(@Value("${ichat.ratelimit.enabled:true}") boolean enabled) {
+    public RateLimiter(@Value("${ichat.ratelimit.enabled:true}") boolean enabled,
+                       @Value("${ichat.ratelimit.max-buckets:200000}") int maxBuckets) {
         this.enabled = enabled;
+        this.maxBuckets = Math.max(1024, maxBuckets);
+    }
+
+    public RateLimiter(boolean enabled) {
+        this(enabled, DEFAULT_MAX_BUCKETS);
     }
 
     public boolean isEnabled() {
         return enabled;
     }
 
+    public int bucketCount() {
+        return windows.size();
+    }
+
     public boolean tryAcquire(String key, String action, int limit, Duration window) {
         if (!enabled) return true;
-        var winNanos = Math.max(1L, window.toNanos());
+        long winNanos = Math.max(1L, window.toNanos());
         var bucketKey = new BucketKey(key, action, winNanos);
-        var now = System.nanoTime();
-        var allowed = new boolean[1];
-        windows.compute(bucketKey, (k, bucket) -> {
+        long now = System.nanoTime();
+        while (true) {
+            Bucket bucket = windows.get(bucketKey);
             if (bucket == null) {
-                bucket = new Bucket(winNanos, now);
+                if (windows.size() >= maxBuckets) {
+                    evictToTarget(now);
+                }
+                Bucket created = new Bucket(winNanos, now);
+                Bucket existing = windows.putIfAbsent(bucketKey, created);
+                bucket = existing != null ? existing : created;
             }
-            allowed[0] = bucket.tryAcquire(now, limit);
-            return bucket;
-        });
-        return allowed[0];
+            synchronized (bucket) {
+                if (bucket.removed) {
+                    // Racing prune()/evict() retired this bucket; re-insert on next iteration.
+                    continue;
+                }
+                return bucket.tryAcquire(now, limit);
+            }
+        }
     }
 
     public boolean isOverLimit(String key, String action, int limit, Duration window) {
         if (!enabled) return false;
-        var winNanos = Math.max(1L, window.toNanos());
+        long winNanos = Math.max(1L, window.toNanos());
         var bucketKey = new BucketKey(key, action, winNanos);
-        if (!windows.containsKey(bucketKey)) {
+        Bucket bucket = windows.get(bucketKey);
+        if (bucket == null) {
             return false;
         }
-        var now = System.nanoTime();
-        var over = new boolean[1];
-        windows.computeIfPresent(bucketKey, (k, bucket) -> {
-            over[0] = bucket.isOverLimit(now, limit);
-            return bucket;
-        });
-        return over[0];
+        long now = System.nanoTime();
+        synchronized (bucket) {
+            if (bucket.removed) {
+                return false;
+            }
+            return bucket.isOverLimit(now, limit);
+        }
     }
 
     @Scheduled(fixedDelay = "2m")
     void prune() {
-        var now = System.nanoTime();
-        for (var key : windows.keySet()) {
-            windows.computeIfPresent(key, (k, bucket) -> bucket.isExpired(now) ? null : bucket);
+        pruneExpired(System.nanoTime());
+    }
+
+    private void evictToTarget(long now) {
+        if (!evicting.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            pruneExpired(now);
+            int target = maxBuckets - Math.max(1, maxBuckets / 4);
+            int excess = windows.size() - target;
+            if (excess <= 0) {
+                return;
+            }
+            // Snapshot (key, lastSeenNanos) and evict oldest entries first so active users'
+            // windows are preserved ahead of idle/one-shot keys.
+            record Candidate(BucketKey key, long lastSeenNanos) {}
+            var snapshot = new ArrayList<Candidate>(windows.size());
+            for (var entry : windows.entrySet()) {
+                snapshot.add(new Candidate(entry.getKey(), entry.getValue().lastSeenNanos));
+            }
+            snapshot.sort(Comparator.comparingLong(Candidate::lastSeenNanos));
+            int toDrop = Math.min(excess, snapshot.size());
+            for (int i = 0; i < toDrop; i++) {
+                windows.computeIfPresent(snapshot.get(i).key(), (k, current) -> {
+                    synchronized (current) {
+                        current.removed = true;
+                        return null;
+                    }
+                });
+            }
+        } finally {
+            evicting.set(false);
+        }
+    }
+
+    private void pruneExpired(long now) {
+        for (var entry : windows.entrySet()) {
+            Bucket bucket = entry.getValue();
+            if (!bucket.isExpired(now)) {
+                continue;
+            }
+            windows.computeIfPresent(entry.getKey(), (k, current) -> {
+                synchronized (current) {
+                    if (current.isExpired(now)) {
+                        current.removed = true;
+                        return null;
+                    }
+                    return current;
+                }
+            });
         }
     }
 }

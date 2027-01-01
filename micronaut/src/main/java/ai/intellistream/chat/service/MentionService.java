@@ -143,12 +143,48 @@ public class MentionService {
         if (body == null || body.isEmpty() || body.indexOf('@') < 0) {
             return Set.of();
         }
-        var out = new LinkedHashSet<String>();
-        var m = MENTION.matcher(nonCodeText(body));
-        while (m.find()) {
-            out.add(m.group(1));
+        // Fast path: when body contains no Markdown syntax characters that can open code spans/blocks,
+        // emphasis, links, quotes, tables, escapes, or HTML entities/blocks, scanning raw text is
+        // strictly equivalent to walking CommonMark Text nodes while skipping an AST parse.
+        String text = hasPotentialMarkdown(body) ? nonCodeText(body) : body;
+        return matchHandles(text);
+    }
+
+    /** Visible for parity testing against the fast path. */
+    Set<String> extractHandlesViaAst(@Nullable String body) {
+        if (body == null || body.isEmpty() || body.indexOf('@') < 0) {
+            return Set.of();
         }
+        return matchHandles(nonCodeText(body));
+    }
+
+    private static Set<String> matchHandles(String text) {
+        var m = MENTION.matcher(text);
+        if (!m.find()) {
+            return Set.of();
+        }
+        var out = new LinkedHashSet<String>(4);
+        do {
+            out.add(m.group(1));
+        } while (m.find());
         return out;
+    }
+
+    static boolean hasPotentialMarkdown(String body) {
+        int spaces = 0;
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            switch (c) {
+                case '`', '~', '<', '>', '\t', '*', '_', '[', ']', '(', ')', '\\', '|', '&' -> {
+                    return true;
+                }
+                case ' ' -> {
+                    if (++spaces >= 4) return true;
+                }
+                default -> spaces = 0;
+            }
+        }
+        return false;
     }
 
     /** Lower-cased existing usernames referenced by {@code body} (excluding reserved broadcasts). */

@@ -21,8 +21,10 @@ import ai.intellistream.chat.service.ChannelAccessCache;
 import ai.intellistream.chat.service.PresenceTracker;
 import ai.intellistream.chat.web.dto.ChannelEvent;
 import ai.intellistream.chat.web.dto.MessageDto;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.json.JsonMapper;
+import io.micronaut.serde.annotation.Serdeable;
 import io.micronaut.transaction.SynchronousTransactionManager;
 import jakarta.annotation.PreDestroy;
 import jakarta.inject.Inject;
@@ -33,7 +35,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.sql.Connection;
-import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -70,6 +72,18 @@ public class ChannelAlertPublisher {
     private final Executor executor;
     private final @Nullable ExecutorService ownedExecutor;
 
+    @Serdeable
+    record ChannelMessageAlert(
+            String type,
+            Long channelId,
+            Long id,
+            @JsonInclude(JsonInclude.Include.NON_NULL) @Nullable Long parentId,
+            String authorUsername,
+            String authorDisplayName,
+            String preview,
+            List<String> mentions,
+            List<String> threadParticipants) {}
+
     @Inject
     public ChannelAlertPublisher(ChannelAccessCache accessCache,
                                  ChannelMemberRepository memberRepository,
@@ -80,16 +94,23 @@ public class ChannelAlertPublisher {
                                  @Value("${ichat.alerts.threads:4}") int threads,
                                  @Value("${ichat.alerts.queue-capacity:16384}") int queueCapacity) {
         this(accessCache, memberRepository, presenceTracker, wsHub, jsonMapper, txManager,
-                new ThreadPoolExecutor(
-                        Math.max(1, threads), Math.max(1, threads), 60L, TimeUnit.SECONDS,
-                        new ArrayBlockingQueue<>(Math.max(256, queueCapacity)),
-                        r -> {
-                            var t = new Thread(r, "channel-alerts");
-                            t.setDaemon(true);
-                            return t;
-                        },
-                        new ThreadPoolExecutor.AbortPolicy()),
+                createAlertExecutor(threads, queueCapacity),
                 true);
+    }
+
+    private static ThreadPoolExecutor createAlertExecutor(int threads, int queueCapacity) {
+        int n = Math.max(1, threads);
+        var exec = new ThreadPoolExecutor(
+                n, n, 60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(Math.max(256, queueCapacity)),
+                r -> {
+                    var t = new Thread(r, "channel-alerts");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
     }
 
     ChannelAlertPublisher(ChannelAccessCache accessCache,
@@ -153,25 +174,29 @@ public class ChannelAlertPublisher {
             var members = accessCache.memberUsernames(dto.channelId(), this::loadMembersPrimary);
             if (members.isEmpty()) return;
 
-            var payload = new HashMap<String, Object>(10);
-            payload.put("type", "created");
-            payload.put("channelId", dto.channelId());
-            payload.put("id", dto.id());
-            if (dto.parentId() != null) payload.put("parentId", dto.parentId());
-            payload.put("authorUsername", dto.authorUsername());
-            payload.put("authorDisplayName", dto.authorDisplayName() != null ? dto.authorDisplayName() : dto.authorUsername());
-            payload.put("preview", preview(dto.bodyMarkdown()));
-            payload.put("mentions", dto.mentions() != null ? dto.mentions() : List.of());
-            payload.put("threadParticipants", dto.threadParticipants() != null ? dto.threadParticipants() : List.of());
-
-            String rawJson = jsonMapper.writeValueAsString(payload);
             String author = dto.authorUsername();
             var smaller = members.size() <= online.size() ? members : online;
             var larger = members.size() <= online.size() ? online : members;
+            var recipients = new ArrayList<String>(Math.min(smaller.size(), 32));
             for (String username : smaller) {
                 if (!larger.contains(username) || username.equals(author)) continue;
-                wsHub.sendRawJsonToUsername(username, USER_QUEUE, rawJson);
+                recipients.add(username);
             }
+            if (recipients.isEmpty()) return;
+
+            var alert = new ChannelMessageAlert(
+                    "created",
+                    dto.channelId(),
+                    dto.id(),
+                    dto.parentId(),
+                    author,
+                    dto.authorDisplayName() != null ? dto.authorDisplayName() : author,
+                    preview(dto.bodyMarkdown()),
+                    dto.mentions() != null ? dto.mentions() : List.of(),
+                    dto.threadParticipants() != null ? dto.threadParticipants() : List.of());
+
+            String rawJson = jsonMapper.writeValueAsString(alert);
+            wsHub.sendRawJsonToUsernames(recipients, USER_QUEUE, rawJson);
         } catch (IOException | RuntimeException ex) {
             log.warn("Could not publish channel alerts for channel {}", dto.channelId(), ex);
         }
@@ -186,13 +211,18 @@ public class ChannelAlertPublisher {
                     : accessCache.memberUsernames(channelId, this::loadMembersPrimary);
             if (members.isEmpty()) return;
 
-            String rawJson = jsonMapper.writeValueAsString(event);
             var smaller = members.size() <= online.size() ? members : online;
             var larger = members.size() <= online.size() ? online : members;
+            var recipients = new ArrayList<String>(Math.min(smaller.size(), 32));
             for (String username : smaller) {
-                if (!larger.contains(username)) continue;
-                wsHub.sendRawJsonToUsername(username, USER_QUEUE, rawJson);
+                if (larger.contains(username)) {
+                    recipients.add(username);
+                }
             }
+            if (recipients.isEmpty()) return;
+
+            String rawJson = jsonMapper.writeValueAsString(event);
+            wsHub.sendRawJsonToUsernames(recipients, USER_QUEUE, rawJson);
         } catch (IOException | RuntimeException ex) {
             log.warn("Could not publish channel lifecycle alert for channel {}", channelId, ex);
         }

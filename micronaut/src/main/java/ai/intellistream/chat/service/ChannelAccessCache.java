@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongFunction;
 
@@ -31,12 +32,18 @@ import java.util.function.LongFunction;
  * Hot-path cache for channel metadata, positive write-access decisions, and channel member
  * username sets. Coalesces concurrent misses off-lock and guards writes with a monotonic
  * invalidation version so a racing pre-eviction load can never repopulate stale access data.
+ *
+ * <p>Positive write-access entries are indexed two-level ({@code channelId -> (userId -> expiry)})
+ * so hot-path {@link #hasWriteAccess(long, long)} lookups allocate zero composite keys and
+ * {@link #evictChannel(long)} runs in O(1) instead of scanning the entire cache under lock.
  */
 @Singleton
 public class ChannelAccessCache {
 
     private final ConcurrentHashMap<Long, Entry<Channel>> channels = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<MemberKey, Long> writeAccessUntil = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, ConcurrentHashMap<Long, Long>> writeAccessByChannel =
+            new ConcurrentHashMap<>();
+    private final AtomicInteger writeAccessCount = new AtomicInteger();
     private final ConcurrentHashMap<Long, Entry<Set<String>>> memberUsernames = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, CompletableFuture<Channel>> inFlightChannels = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, CompletableFuture<Set<String>>> inFlightMembers = new ConcurrentHashMap<>();
@@ -54,6 +61,10 @@ public class ChannelAccessCache {
 
     public long currentVersion() {
         return invalidationVersion.get();
+    }
+
+    public int writeAccessSize() {
+        return writeAccessCount.get();
     }
 
     public Channel channel(long channelId, LongFunction<Channel> loader) {
@@ -90,7 +101,9 @@ public class ChannelAccessCache {
     }
 
     public boolean hasWriteAccess(long channelId, long userId) {
-        var until = writeAccessUntil.get(new MemberKey(channelId, userId));
+        var perChannel = writeAccessByChannel.get(channelId);
+        if (perChannel == null) return false;
+        var until = perChannel.get(userId);
         return until != null && until - System.nanoTime() > 0;
     }
 
@@ -104,10 +117,13 @@ public class ChannelAccessCache {
                 return;
             }
             long now = System.nanoTime();
-            if (writeAccessUntil.size() >= maxEntries) {
+            if (writeAccessCount.get() >= maxEntries) {
                 evictWriteAccess(now);
             }
-            writeAccessUntil.put(new MemberKey(channelId, userId), now + ttlNanos);
+            var perChannel = writeAccessByChannel.computeIfAbsent(channelId, k -> new ConcurrentHashMap<>(8));
+            if (perChannel.put(userId, now + ttlNanos) == null) {
+                writeAccessCount.incrementAndGet();
+            }
         }
     }
 
@@ -160,7 +176,10 @@ public class ChannelAccessCache {
             inFlightMembers.remove(channelId);
             channels.remove(channelId);
             memberUsernames.remove(channelId);
-            writeAccessUntil.keySet().removeIf(key -> key.channelId() == channelId);
+            var removed = writeAccessByChannel.remove(channelId);
+            if (removed != null) {
+                writeAccessCount.addAndGet(-removed.size());
+            }
         }
     }
 
@@ -168,7 +187,15 @@ public class ChannelAccessCache {
         synchronized (cacheWriteLock) {
             invalidationVersion.incrementAndGet();
             inFlightMembers.remove(channelId);
-            writeAccessUntil.remove(new MemberKey(channelId, userId));
+            var perChannel = writeAccessByChannel.get(channelId);
+            if (perChannel != null) {
+                if (perChannel.remove(userId) != null) {
+                    writeAccessCount.decrementAndGet();
+                }
+                if (perChannel.isEmpty()) {
+                    writeAccessByChannel.remove(channelId, perChannel);
+                }
+            }
             memberUsernames.remove(channelId);
         }
     }
@@ -180,7 +207,8 @@ public class ChannelAccessCache {
             inFlightMembers.clear();
             channels.clear();
             memberUsernames.clear();
-            writeAccessUntil.clear();
+            writeAccessByChannel.clear();
+            writeAccessCount.set(0);
         }
     }
 
@@ -197,14 +225,42 @@ public class ChannelAccessCache {
     }
 
     private void evictWriteAccess(long now) {
-        writeAccessUntil.entrySet().removeIf(e -> e.getValue() - now <= 0);
-        if (writeAccessUntil.size() >= maxEntries) {
-            int drop = Math.max(1, maxEntries / 4);
-            var it = writeAccessUntil.keySet().iterator();
-            while (it.hasNext() && drop-- > 0) {
-                it.next();
-                it.remove();
+        int live = 0;
+        var channelIt = writeAccessByChannel.entrySet().iterator();
+        while (channelIt.hasNext()) {
+            var chEntry = channelIt.next();
+            var perChannel = chEntry.getValue();
+            perChannel.entrySet().removeIf(e -> e.getValue() - now <= 0);
+            if (perChannel.isEmpty()) {
+                channelIt.remove();
+            } else {
+                live += perChannel.size();
             }
+        }
+        writeAccessCount.set(live);
+        if (live >= maxEntries) {
+            int drop = Math.max(1, maxEntries / 4);
+            var chIt = writeAccessByChannel.entrySet().iterator();
+            while (chIt.hasNext() && drop > 0) {
+                var perChannel = chIt.next().getValue();
+                if (perChannel.size() <= drop) {
+                    drop -= perChannel.size();
+                    live -= perChannel.size();
+                    chIt.remove();
+                } else {
+                    var userIt = perChannel.keySet().iterator();
+                    while (userIt.hasNext() && drop > 0) {
+                        userIt.next();
+                        userIt.remove();
+                        drop--;
+                        live--;
+                    }
+                    if (perChannel.isEmpty()) {
+                        chIt.remove();
+                    }
+                }
+            }
+            writeAccessCount.set(Math.max(0, live));
         }
     }
 
@@ -231,6 +287,4 @@ public class ChannelAccessCache {
     }
 
     private record Entry<T>(T value, long expiresAt) {}
-
-    private record MemberKey(long channelId, long userId) {}
 }

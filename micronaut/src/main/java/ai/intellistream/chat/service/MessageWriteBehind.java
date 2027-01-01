@@ -80,7 +80,7 @@ public class MessageWriteBehind {
     private final BlockingQueue<PendingMessage>[] queues;
     private final BlockingQueue<List<PendingMessage>> indexQueue;
     private final ExecutorService[] broadcasters;
-    private final ExecutorService prefetchExecutor;
+    private final @Nullable ExecutorService prefetchExecutor;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile Thread[] flushers = new Thread[0];
@@ -113,41 +113,52 @@ public class MessageWriteBehind {
         this.flushIntervalMillis = Math.max(1L, flushIntervalMillis);
         this.idBlockSize = Math.max(1, idBlockSize);
 
-        int shards = Math.max(1, flushThreads);
-        int perShard = Math.max(1024, queueCapacity / shards);
-        @SuppressWarnings("unchecked")
-        BlockingQueue<PendingMessage>[] shardQueues = new BlockingQueue[shards];
-        for (int i = 0; i < shards; i++) {
-            shardQueues[i] = new LinkedBlockingQueue<>(perShard);
-        }
-        this.queues = shardQueues;
-        this.indexQueue = new LinkedBlockingQueue<>(1024);
+        if (enabled) {
+            int shards = Math.max(1, flushThreads);
+            int perShard = Math.max(1024, queueCapacity / shards);
+            @SuppressWarnings("unchecked")
+            BlockingQueue<PendingMessage>[] shardQueues = new BlockingQueue[shards];
+            for (int i = 0; i < shards; i++) {
+                shardQueues[i] = new LinkedBlockingQueue<>(perShard);
+            }
+            this.queues = shardQueues;
+            this.indexQueue = new LinkedBlockingQueue<>(1024);
 
-        int workers = Math.max(1, broadcastThreads);
-        this.broadcasters = new ExecutorService[workers];
-        for (int i = 0; i < workers; i++) {
-            int idx = i;
-            this.broadcasters[i] = new ThreadPoolExecutor(
-                    1, 1, 0L, TimeUnit.MILLISECONDS,
-                    new LinkedBlockingQueue<>(16_384),
-                    r -> new Thread(r, "message-broadcast-" + idx),
-                    (r, exec) -> {
-                        if (exec.isShutdown()) {
-                            throw new RejectedExecutionException("broadcaster shut down");
-                        }
-                        try {
-                            exec.getQueue().put(r);
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            throw new RejectedExecutionException("interrupted waiting for broadcaster queue", ie);
-                        }
-                    });
+            int workers = Math.max(1, broadcastThreads);
+            this.broadcasters = new ExecutorService[workers];
+            for (int i = 0; i < workers; i++) {
+                int idx = i;
+                var exec = new ThreadPoolExecutor(
+                        1, 1, 60L, TimeUnit.SECONDS,
+                        new LinkedBlockingQueue<>(16_384),
+                        r -> new Thread(r, "message-broadcast-" + idx),
+                        (r, pool) -> {
+                            if (pool.isShutdown()) {
+                                throw new RejectedExecutionException("broadcaster shut down");
+                            }
+                            try {
+                                pool.getQueue().put(r);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new RejectedExecutionException("interrupted waiting for broadcaster queue", ie);
+                            }
+                        });
+                exec.allowCoreThreadTimeOut(true);
+                this.broadcasters[i] = exec;
+            }
+            this.prefetchExecutor = Executors.newSingleThreadExecutor(r -> {
+                var t = new Thread(r, "message-id-prefetch");
+                t.setDaemon(true);
+                return t;
+            });
+        } else {
+            @SuppressWarnings("unchecked")
+            BlockingQueue<PendingMessage>[] emptyQueues = new BlockingQueue[0];
+            this.queues = emptyQueues;
+            this.indexQueue = new LinkedBlockingQueue<>(1);
+            this.broadcasters = new ExecutorService[0];
+            this.prefetchExecutor = null;
         }
-        this.prefetchExecutor = Executors.newSingleThreadExecutor(r -> {
-            var t = new Thread(r, "message-id-prefetch");
-            t.setDaemon(true);
-            return t;
-        });
     }
 
     public boolean isEnabled() {
@@ -161,6 +172,7 @@ public class MessageWriteBehind {
             int len = block.ids().length;
             if (slot < len) {
                 if (len > 4 && slot == (len * 3) / 4 && prefetchedBlock == null
+                        && prefetchExecutor != null
                         && prefetchScheduled.compareAndSet(false, true)) {
                     prefetchExecutor.execute(this::prefetchNextBlock);
                 }
@@ -209,7 +221,9 @@ public class MessageWriteBehind {
 
     @PreDestroy
     void stop() {
-        prefetchExecutor.shutdownNow();
+        if (prefetchExecutor != null) {
+            prefetchExecutor.shutdownNow();
+        }
         if (!running.compareAndSet(true, false)) {
             shutdownBroadcasters();
             return;

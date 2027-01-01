@@ -23,6 +23,31 @@
 const IDLE_GRACE_MS = 3000;
 const LIVENESS_INTERVAL_MS = 30000;
 const MAX_MISSED_PONGS = 2;
+const EVENT_PREFIX = '{"op":"event","dest":"';
+const BODY_MARKER = ',"body":';
+
+/**
+ * Zero-parse / zero-re-stringify extractor for the server's canonical event wire frame
+ * `{"op":"event","dest":"<dest>","body":<body>}`. Avoids parsing and re-serializing every
+ * message payload inside the SharedWorker before postMessage hands it to tabs.
+ */
+function extractEventFrame(raw) {
+  if (!raw.startsWith(EVENT_PREFIX) || raw.charCodeAt(raw.length - 1) !== 125 /* '}' */) {
+    return null;
+  }
+  const destStart = EVENT_PREFIX.length;
+  const destEnd = raw.indexOf('"', destStart);
+  if (destEnd < destStart) return null;
+  const dest = raw.slice(destStart, destEnd);
+  if (dest.indexOf('\\') !== -1) return null;
+  if (!raw.startsWith(BODY_MARKER, destEnd + 1)) return null;
+  const bodyStart = destEnd + 1 + BODY_MARKER.length;
+  if (bodyStart >= raw.length - 1) return null;
+  return {
+    dest: dest,
+    bodyStr: raw.slice(bodyStart, raw.length - 1),
+  };
+}
 
 /** @type {Set<MessagePort>} */
 const ports = new Set();
@@ -125,6 +150,17 @@ function openSocket() {
   socket.onmessage = (evt) => {
     if (socket !== ws || typeof evt.data !== 'string') return;
     missedPongs = 0;
+    const fast = extractEventFrame(evt.data);
+    if (fast) {
+      const entry = destSubs.get(fast.dest);
+      if (!entry) return;
+      for (const [port, subIds] of Array.from(entry.listeners.entries())) {
+        for (const subId of subIds) {
+          postSafe(port, { type: 'message', subId: subId, body: fast.bodyStr, headers: {} });
+        }
+      }
+      return;
+    }
     let frame;
     try {
       frame = JSON.parse(evt.data);

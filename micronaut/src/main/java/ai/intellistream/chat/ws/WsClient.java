@@ -20,6 +20,8 @@ import ai.intellistream.chat.domain.User;
 import io.micronaut.websocket.CloseReason;
 import io.micronaut.websocket.WebSocketSession;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.Channel;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import org.jspecify.annotations.Nullable;
@@ -67,10 +69,10 @@ public final class WsClient {
     private int subPrevCount;
     private int subCurrCount;
 
-    // Active subscriptions (guarded by `this`)
+    // Active subscriptions (guarded by `this`, allocated lazily with compact capacity)
     private boolean closed;
-    private final Map<String, String> internalDestBySubId = new HashMap<>(8);
-    private final Map<String, Integer> refCountByInternalDest = new HashMap<>(8);
+    private @Nullable Map<String, String> internalDestBySubId;
+    private @Nullable Map<String, Integer> refCountByInternalDest;
 
     // Bounded FIFO serial execution queue (guarded by `serialLock`, allocated lazily)
     private record QueuedTask(Runnable runnable, boolean isSend) {}
@@ -147,11 +149,13 @@ public final class WsClient {
     }
 
     public synchronized int activeSubscriptionCount() {
-        return internalDestBySubId.size();
+        return internalDestBySubId == null ? 0 : internalDestBySubId.size();
     }
 
     public synchronized Set<String> subscribedInternalDestinations() {
-        return Set.copyOf(refCountByInternalDest.keySet());
+        return refCountByInternalDest == null || refCountByInternalDest.isEmpty()
+                ? Set.of()
+                : Set.copyOf(refCountByInternalDest.keySet());
     }
 
     /**
@@ -318,6 +322,10 @@ public final class WsClient {
         if (closed) {
             return TrackResult.CLOSED;
         }
+        if (internalDestBySubId == null) {
+            internalDestBySubId = new HashMap<>(4);
+            refCountByInternalDest = new HashMap<>(4);
+        }
         String previous = internalDestBySubId.get(subId);
         if (internalDest.equals(previous)) {
             return TrackResult.ALREADY_SUBSCRIBED;
@@ -342,6 +350,9 @@ public final class WsClient {
     }
 
     synchronized List<String> untrack(@Nullable String subId, @Nullable String internalDest) {
+        if (internalDestBySubId == null || refCountByInternalDest == null) {
+            return List.of();
+        }
         List<String> dropped = new ArrayList<>(1);
         if (subId != null && !subId.isBlank()) {
             String dest = internalDestBySubId.remove(subId);
@@ -364,6 +375,9 @@ public final class WsClient {
     }
 
     synchronized List<String> untrackByPrefix(String baseTopic) {
+        if (internalDestBySubId == null || refCountByInternalDest == null || refCountByInternalDest.isEmpty()) {
+            return List.of();
+        }
         String subPrefix = baseTopic + "/";
         List<String> matched = new ArrayList<>(2);
         for (String dest : new ArrayList<>(refCountByInternalDest.keySet())) {
@@ -386,19 +400,21 @@ public final class WsClient {
             pendingSubCount = 0;
             if (pendingSerial != null) {
                 pendingSerial.clear();
+                pendingSerial = null;
             }
         }
         if (closed) {
             return Set.of();
         }
         closed = true;
-        if (refCountByInternalDest.isEmpty()) {
-            internalDestBySubId.clear();
+        if (refCountByInternalDest == null || refCountByInternalDest.isEmpty()) {
+            internalDestBySubId = null;
+            refCountByInternalDest = null;
             return Set.of();
         }
         Set<String> copy = Set.copyOf(refCountByInternalDest.keySet());
-        internalDestBySubId.clear();
-        refCountByInternalDest.clear();
+        internalDestBySubId = null;
+        refCountByInternalDest = null;
         return copy;
     }
 
@@ -436,7 +452,23 @@ public final class WsClient {
             if (!nettyChannel.isWritable()) {
                 return WriteResult.UNWRITABLE;
             }
-            nettyChannel.writeAndFlush(new TextWebSocketFrame(json), nettyChannel.voidPromise());
+            ByteBufAllocator alloc = nettyChannel.alloc();
+            if (alloc == null) {
+                alloc = ByteBufAllocator.DEFAULT;
+            }
+            ByteBuf buf = alloc.directBuffer(ByteBufUtil.utf8MaxBytes(json));
+            boolean handedOff = false;
+            try {
+                ByteBufUtil.writeUtf8(buf, json);
+                var frame = new TextWebSocketFrame(buf);
+                // Netty's writeAndFlush takes ownership of `frame` (and releases it on failure).
+                handedOff = true;
+                nettyChannel.writeAndFlush(frame, nettyChannel.voidPromise());
+            } finally {
+                if (!handedOff) {
+                    buf.release();
+                }
+            }
             return WriteResult.WRITTEN;
         }
         if (!session.isOpen()) {

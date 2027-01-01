@@ -108,7 +108,9 @@ public class MessageIndexService {
 
     static final int SCHEMA_VERSION = 3;
     static final String COMMIT_KEY_SCHEMA = "ichat.index.schema";
-    static final double DEFAULT_RAM_BUFFER_MB = 256;
+    static final double DEFAULT_RAM_BUFFER_MB = 32;
+    private static final SimpleHTMLFormatter HIGHLIGHT_FORMATTER = new SimpleHTMLFormatter("<mark>", "</mark>");
+    private static final SimpleHTMLEncoder HIGHLIGHT_ENCODER = new SimpleHTMLEncoder();
 
     public static final int MAX_WINDOW = 1000;
 
@@ -143,14 +145,16 @@ public class MessageIndexService {
     private final AtomicBoolean pendingRefresh = new AtomicBoolean(false);
     private final AtomicBoolean pendingCommit = new AtomicBoolean(false);
 
-    @jakarta.inject.Inject
-    public MessageIndexService(
-            @Value("${ichat.search.lucene-dir:./data/lucene}") String dir,
-            @Value("${ichat.search.async-indexing:true}") boolean async) {
+    public MessageIndexService(String dir, boolean async) {
         this(dir, async, DEFAULT_RAM_BUFFER_MB);
     }
 
-    public MessageIndexService(String dir, boolean async, double ramBufferMb) {
+    @jakarta.inject.Inject
+    public MessageIndexService(
+            @Value("${ichat.search.lucene-dir:./data/lucene}") String dir,
+            @Value("${ichat.search.async-indexing:true}") boolean async,
+            @Value("${ichat.search.ram-buffer-mb:32}") double ramBufferMb) {
+        double effectiveRamBufferMb = Math.max(4.0, ramBufferMb);
         this.async = async;
         var path = Path.of(dir);
         FSDirectory openedDir = null;
@@ -162,7 +166,7 @@ public class MessageIndexService {
             this.schemaVersion = readSchemaVersion(directory);
             var config = new IndexWriterConfig(analyzer);
             config.setOpenMode(IndexWriterConfig.OpenMode.CREATE_OR_APPEND);
-            config.setRAMBufferSizeMB(ramBufferMb);
+            config.setRAMBufferSizeMB(effectiveRamBufferMb);
             config.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
             if (config.getMergePolicy() instanceof TieredMergePolicy tiered) {
                 tiered.setSegmentsPerTier(20);
@@ -515,10 +519,8 @@ public class MessageIndexService {
 
     private @Nullable String highlightWithQuery(@Nullable Query q, @Nullable String body, int maxLen) {
         if (q == null || body == null || body.isBlank()) return null;
-        var formatter = new SimpleHTMLFormatter("<mark>", "</mark>");
-        var encoder = new SimpleHTMLEncoder();
         var scorer = new QueryScorer(q, F_BODY);
-        var highlighter = new Highlighter(formatter, encoder, scorer);
+        var highlighter = new Highlighter(HIGHLIGHT_FORMATTER, HIGHLIGHT_ENCODER, scorer);
         highlighter.setTextFragmenter(new SimpleSpanFragmenter(scorer, Math.max(40, maxLen)));
         try (var stream = analyzer.tokenStream(F_BODY, new StringReader(body))) {
             return highlighter.getBestFragment(stream, body);
@@ -529,8 +531,7 @@ public class MessageIndexService {
 
     private @Nullable String highlightFilenameWithQuery(@Nullable Query q, @Nullable String filename) {
         if (q == null || filename == null || filename.isBlank()) return null;
-        var highlighter = new Highlighter(new SimpleHTMLFormatter("<mark>", "</mark>"),
-                new SimpleHTMLEncoder(), new QueryScorer(q, F_FILENAME));
+        var highlighter = new Highlighter(HIGHLIGHT_FORMATTER, HIGHLIGHT_ENCODER, new QueryScorer(q, F_FILENAME));
         highlighter.setTextFragmenter(new NullFragmenter());
         try (var stream = analyzer.tokenStream(F_FILENAME, new StringReader(filename))) {
             return highlighter.getBestFragment(stream, filename);

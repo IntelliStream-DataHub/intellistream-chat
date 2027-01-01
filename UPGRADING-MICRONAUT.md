@@ -53,3 +53,20 @@ IntelliStream Chat's Micronaut 5 module (`:micronaut`) is designed as an **in-pl
    journalctl -u intellistream-chat -n 50 --no-pager
    ```
 5. **Rollback (if needed):** Stop the service, put the previous Spring Boot JAR back in place, and start it — no database schema changes were made by the Micronaut upgrade.
+
+## Memory & JVM tuning (low-RAM hosts)
+
+Micronaut 5 removes Hibernate ORM and Spring's runtime reflection graph, runs on Netty 4.2 (whose default adaptive allocator uses far less off-heap memory than Netty 4.1's pooled arenas), defaults Lucene's index RAM buffer to 32 MiB (`ICHAT_SEARCH_RAM_BUFFER_MB=32`), keeps idle DB connections low (`ICHAT_DB_MIN_IDLE=2`), and uses direct buffers for zero-copy WebSocket fan-out. On small hosts (512 MiB–1 GiB RAM), these Java 25 flags cut RSS further:
+
+```bash
+java \
+  --enable-native-access=ALL-UNNAMED \
+  -XX:+UseCompactObjectHeaders \
+  -XX:MaxRAMPercentage=65 \
+  -XX:MaxDirectMemorySize=128m \
+  -jar /opt/intellistream-chat/intellistream-chat.jar
+```
+
+- `-XX:+UseCompactObjectHeaders` (JEP 519, Java 25): shrinks every heap object header by 4 bytes (~10–20% smaller live heap).
+- `-XX:MaxDirectMemorySize=128m`: caps off-heap direct memory used by Netty 4.2's adaptive allocator and WebSocket buffers.
+- `ICHAT_SEARCH_RAM_BUFFER_MB`: defaults to `32` (raise to `128`–`256` only if running huge one-off reindex jobs; lower to `16` on very tight boxes).

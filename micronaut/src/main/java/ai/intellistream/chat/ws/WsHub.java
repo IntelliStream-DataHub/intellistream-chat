@@ -21,7 +21,8 @@ import io.micronaut.json.JsonMapper;
 import io.micronaut.scheduling.annotation.Scheduled;
 import io.micronaut.websocket.CloseReason;
 import io.netty.buffer.ByteBuf;
-import io.netty.buffer.Unpooled;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.ByteBufUtil;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
@@ -29,9 +30,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -271,6 +272,53 @@ public class WsHub {
         return userId == null ? 0 : sendRawJsonToUser(userId, userQueueDest, rawBodyJson);
     }
 
+    /**
+     * Fans out a single pre-serialized user-queue payload to multiple usernames using ONE shared
+     * pooled direct {@link ByteBuf} (zero-copy {@code retainedDuplicate()} across every online
+     * recipient's socket, and zero allocation if no recipient is subscribed).
+     */
+    public int sendRawJsonToUsernames(Collection<String> usernames, String userQueueDest, String rawBodyJson) {
+        if (usernames == null || usernames.isEmpty()) return 0;
+        boolean ephemeral = isEphemeralDestination(userQueueDest);
+        String wireFrame = null;
+        ByteBuf sharedBuf = null;
+        int delivered = 0;
+        List<WsClient> slowClients = null;
+        try {
+            for (String username : usernames) {
+                if (username == null) continue;
+                Long userId = userIdByUsername.get(username);
+                if (userId == null) continue;
+                Set<WsClient> subs = subscribersByDest.get(userQueueInternalKey(userId, userQueueDest));
+                if (subs == null || subs.isEmpty()) continue;
+                if (sharedBuf == null) {
+                    wireFrame = buildEventWireFrame(userQueueDest, rawBodyJson);
+                    sharedBuf = encodeDirectWireFrame(wireFrame);
+                }
+                for (WsClient client : subs) {
+                    var result = client.writeSharedFrame(sharedBuf, wireFrame);
+                    if (result == WsClient.WriteResult.WRITTEN) {
+                        delivered++;
+                    } else if (result == WsClient.WriteResult.UNWRITABLE) {
+                        droppedSlowConsumerFrames.increment();
+                        if (!ephemeral) {
+                            if (slowClients == null) {
+                                slowClients = new ArrayList<>(2);
+                            }
+                            slowClients.add(client);
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (sharedBuf != null) {
+                sharedBuf.release();
+            }
+        }
+        evictSlowClients(slowClients, userQueueDest);
+        return delivered;
+    }
+
     public int revokeChannelSubscription(long channelId, long userId) {
         revocationVersion.incrementAndGet();
         return revokeTopicPrefixForUser("/topic/channels/" + channelId, userId);
@@ -408,8 +456,7 @@ public class WsHub {
     private int fanOut(Set<WsClient> subs, String wireDest, String bodyJson) {
         boolean ephemeral = isEphemeralDestination(wireDest);
         String wireFrame = buildEventWireFrame(wireDest, bodyJson);
-        byte[] utf8 = wireFrame.getBytes(StandardCharsets.UTF_8);
-        ByteBuf sharedBuf = Unpooled.wrappedBuffer(utf8);
+        ByteBuf sharedBuf = encodeDirectWireFrame(wireFrame);
         int delivered = 0;
         List<WsClient> slowClients = null;
         try {
@@ -430,16 +477,30 @@ public class WsHub {
         } finally {
             sharedBuf.release();
         }
-        if (slowClients != null) {
-            for (WsClient slow : slowClients) {
-                slowConsumerEvictions.increment();
-                log.debug("Evicting slow WebSocket consumer session={} user={} dest={}",
-                        slow.sessionId(), slow.username(), wireDest);
-                unregister(slow);
-                slow.closeAndForceDrop(SLOW_CONSUMER_CLOSE);
-            }
-        }
+        evictSlowClients(slowClients, wireDest);
         return delivered;
+    }
+
+    private void evictSlowClients(@Nullable List<WsClient> slowClients, String wireDest) {
+        if (slowClients == null) return;
+        for (WsClient slow : slowClients) {
+            slowConsumerEvictions.increment();
+            log.debug("Evicting slow WebSocket consumer session={} user={} dest={}",
+                    slow.sessionId(), slow.username(), wireDest);
+            unregister(slow);
+            slow.closeAndForceDrop(SLOW_CONSUMER_CLOSE);
+        }
+    }
+
+    private static ByteBuf encodeDirectWireFrame(String wireFrame) {
+        ByteBuf buf = ByteBufAllocator.DEFAULT.directBuffer(ByteBufUtil.utf8MaxBytes(wireFrame));
+        try {
+            ByteBufUtil.writeUtf8(buf, wireFrame);
+            return buf;
+        } catch (Throwable t) {
+            buf.release();
+            throw t;
+        }
     }
 
     static boolean isEphemeralDestination(String wireDest) {

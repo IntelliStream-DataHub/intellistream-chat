@@ -247,6 +247,39 @@
     }
   };
 
+  const liveAppendQueue = [];
+  let liveAppendRaf = 0;
+  let liveAppendTimer = 0;
+
+  const flushLiveAppends = () => {
+    if (liveAppendRaf) { cancelAnimationFrame(liveAppendRaf); liveAppendRaf = 0; }
+    if (liveAppendTimer) { clearTimeout(liveAppendTimer); liveAppendTimer = 0; }
+    if (!liveAppendQueue.length) return;
+    const batch = liveAppendQueue.splice(0, liveAppendQueue.length);
+    if (batch.length === 1) {
+      appendMessage(batch[0]);
+    } else {
+      appendMessages(batch);
+    }
+  };
+
+  const enqueueLiveAppend = (msg) => {
+    if (!msg || !msg.id) return;
+    liveAppendQueue.push(msg);
+    if (liveAppendRaf || liveAppendTimer) return;
+    if (document.hidden) {
+      liveAppendTimer = setTimeout(flushLiveAppends, 0);
+    } else {
+      liveAppendRaf = requestAnimationFrame(flushLiveAppends);
+    }
+  };
+
+  // Flush on BOTH transitions (hidden and visible) so a rAF scheduled just before hiding never
+  // stalls the queue while the tab is backgrounded.
+  document.addEventListener('visibilitychange', () => {
+    if (liveAppendQueue.length) flushLiveAppends();
+  });
+
   /**
    * @return the appended <li>, or undefined when the message was a duplicate or a thread reply
    */
@@ -769,10 +802,12 @@
       return;
     }
     if (payload && payload.type === 'message-updated') {
+      flushLiveAppends();
       if (payload.message) replaceMessageDom(payload.message);
       return;
     }
     if (payload && payload.type === 'link-preview') {
+      flushLiveAppends();
       // The card for a message that contained a link, a moment after the message. Every copy on
       // screen — the feed's and, if it is open on that message, the thread panel's.
       const sel = 'li.message[data-id="' + CSS.escape(payload.messageId) + '"]';
@@ -780,6 +815,7 @@
       return;
     }
     if (payload && payload.type === 'message-deleted') {
+      flushLiveAppends();
       if (payload.messageId) removeMessageDom(payload.messageId);
       // A deleted reply takes one off its parent's count. A deleted parent takes its whole thread
       // with it, and the panel showing that thread has to close rather than sit there displaying
@@ -788,7 +824,12 @@
       else if (String(threadPanel?.openId()) === String(payload.messageId)) threadPanel.close();
       return;
     }
-    appendMessage(payload);
+    if (payload && payload.parentId) {
+      flushLiveAppends();
+      appendMessage(payload);
+    } else {
+      enqueueLiveAppend(payload);
+    }
     // A message the viewer is watching arrive is a message they have read — including a thread
     // reply, which counts toward this conversation's unread the same way a channel's does. In a
     // multi-member conversation the viewer's own messages are skipped (they do not count as unread);
@@ -979,6 +1020,7 @@
       }
       const dto = await res.json().catch(() => null);
       if (dto) {
+        flushLiveAppends();
         appendMessage(dto);
         if (isSoloConversation && dto.id) scheduleMarkRead();
       }
