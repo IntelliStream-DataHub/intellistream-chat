@@ -204,11 +204,12 @@ public final class CsrfProtectionFilter implements Ordered {
                 .map(ct -> ct.matches(MediaType.MULTIPART_FORM_DATA_TYPE))
                 .orElse(false);
         // Multipart form CSRF extraction is restricted exclusively to authenticated workspace
-        // admins posting to /admin/logo so anonymous/non-admin callers can never trigger large
-        // multipart buffering, while oversized admin logo uploads (>256 KB, up to 5 MB) still
-        // pass CSRF and receive the friendly PRG flash error instead of raw JSON 403.
+        // admins of the active tenant posting to /admin/logo so anonymous/non-admin callers can
+        // never trigger large multipart buffering, while oversized admin logo uploads (>256 KB,
+        // up to 5 MB) still pass CSRF and receive the friendly PRG flash error instead of raw JSON 403.
+        var tenant = request.getAttribute(TenantContext.REQUEST_ATTR, TenantContext.class).orElse(null);
         if (isMultipart && "/admin/logo".equals(request.getPath())
-                && auth != null && CurrentUser.isWorkspaceAdmin(auth)) {
+                && auth != null && CurrentUser.isWorkspaceAdmin(auth, tenant)) {
             return new PreBodyResult(false, null, cookieToken, true);
         }
         return new PreBodyResult(true,

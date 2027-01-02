@@ -410,7 +410,8 @@ public class ThymeleafConfig implements BeanCreatedEventListener<TemplateEngine>
             boolean allowed;
             if ("hasRole('ADMIN')".equals(expr) || "hasRole(\"ADMIN\")".equals(expr)
                     || "hasAuthority('ROLE_ADMIN')".equals(expr)) {
-                allowed = Boolean.TRUE.equals(context.getVariable("isWorkspaceAdmin"));
+                allowed = Boolean.TRUE.equals(context.getVariable("tenantAdmin"))
+                        || Boolean.TRUE.equals(context.getVariable("isWorkspaceAdmin"));
             } else if ("isAuthenticated()".equals(expr)) {
                 allowed = context.getVariable("me") != null;
             } else {

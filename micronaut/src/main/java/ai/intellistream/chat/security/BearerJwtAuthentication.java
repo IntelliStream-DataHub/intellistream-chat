@@ -19,6 +19,7 @@ package ai.intellistream.chat.security;
 import io.micronaut.security.authentication.Authentication;
 
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -27,16 +28,27 @@ import java.util.Objects;
  * after Micronaut's full JWT signature, expiration, issuer, and {@link BearerJwtClientValidator}
  * pipeline has succeeded.
  *
- * <p>Allows {@link CsrfProtectionFilter} to distinguish genuine stateless Bearer JWT authentication
- * from OIDC cookie sessions (which also carry {@code azp}/{@code aud} ID-token claims) strictly by
- * Java type, with zero mutable request attributes.
+ * <p>Allows {@link CsrfProtectionFilter} and {@link TenantResolutionFilter} to distinguish genuine
+ * stateless Bearer JWT authentication from OIDC cookie sessions strictly by Java type, and exposes
+ * pre-parsed Keycloak organization memberships from the verified JWT.
  */
 public final class BearerJwtAuthentication implements Authentication {
 
     private final Authentication delegate;
+    private final List<KeycloakOrgMembership> organizations;
 
     public BearerJwtAuthentication(Authentication delegate) {
+        this(delegate, KeycloakOrgClaimsParser.parseClaims(
+                Objects.requireNonNull(delegate, "delegate").getAttributes()));
+    }
+
+    public BearerJwtAuthentication(Authentication delegate, List<KeycloakOrgMembership> organizations) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.organizations = organizations == null ? List.of() : List.copyOf(organizations);
+    }
+
+    public List<KeycloakOrgMembership> getOrganizations() {
+        return organizations;
     }
 
     @Override
