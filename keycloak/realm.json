@@ -11,6 +11,309 @@
   "ssoSessionMaxLifespan": 28800,
   "ssoSessionIdleTimeoutRememberMe": 28800,
   "ssoSessionMaxLifespanRememberMe": 28800,
+  "clientScopes": [
+    {
+      "name": "basic",
+      "description": "OpenID Connect scope for add all basic claims to the token",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "auth_time",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usersessionmodel-note-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.session.note": "AUTH_TIME",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "auth_time",
+            "jsonType.label": "long"
+          }
+        },
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "profile",
+      "description": "OpenID Connect built-in scope: profile",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "consent.screen.text": "${profileScopeConsentText}",
+        "display.on.consent.screen": "true"
+      },
+      "protocolMappers": [
+        {
+          "name": "full name",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-full-name-mapper",
+          "consentRequired": false,
+          "config": {
+            "id.token.claim": "true",
+            "introspection.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "family name",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "user.attribute": "lastName",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "family_name",
+            "jsonType.label": "String"
+          }
+        },
+        {
+          "name": "given name",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "user.attribute": "firstName",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "given_name",
+            "jsonType.label": "String"
+          }
+        },
+        {
+          "name": "username",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "user.attribute": "username",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "preferred_username",
+            "jsonType.label": "String"
+          }
+        },
+        {
+          "name": "zoneinfo",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "user.attribute": "zoneinfo",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "zoneinfo",
+            "jsonType.label": "String"
+          }
+        },
+        {
+          "name": "locale",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "user.attribute": "locale",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "locale",
+            "jsonType.label": "String"
+          }
+        }
+      ]
+    },
+    {
+      "name": "email",
+      "description": "OpenID Connect built-in scope: email",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "consent.screen.text": "${emailScopeConsentText}",
+        "display.on.consent.screen": "true"
+      },
+      "protocolMappers": [
+        {
+          "name": "email",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "user.attribute": "email",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "email",
+            "jsonType.label": "String"
+          }
+        },
+        {
+          "name": "email verified",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-property-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "user.attribute": "emailVerified",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "email_verified",
+            "jsonType.label": "boolean"
+          }
+        }
+      ]
+    },
+    {
+      "name": "roles",
+      "description": "OpenID Connect scope for add user roles to the access token",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "consent.screen.text": "${rolesScopeConsentText}",
+        "display.on.consent.screen": "true"
+      },
+      "protocolMappers": [
+        {
+          "name": "realm roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "consentRequired": false,
+          "config": {
+            "multivalued": "true",
+            "claim.name": "realm_access.roles",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "client roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-client-role-mapper",
+          "consentRequired": false,
+          "config": {
+            "multivalued": "true",
+            "claim.name": "resource_access.${client_id}.roles",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "audience resolve",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-resolve-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "web-origins",
+      "description": "OpenID Connect scope for add allowed web origins to the access token",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "consent.screen.text": "",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "allowed web origins",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-allowed-origins-mapper",
+          "consentRequired": false,
+          "config": {
+            "introspection.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "organization",
+      "description": "Additional claims about the organizations and organization groups a subject belongs to",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "consent.screen.text": "${organizationScopeConsentText}",
+        "display.on.consent.screen": "true"
+      },
+      "protocolMappers": [
+        {
+          "name": "organization",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-organization-membership-mapper",
+          "consentRequired": false,
+          "config": {
+            "claim.name": "organization",
+            "jsonType.label": "JSON",
+            "multivalued": "true",
+            "addOrganizationId": "true",
+            "addOrganizationAttributes": "false",
+            "addOrganizationDomain": "false",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "organization groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-organization-group-membership-mapper",
+          "consentRequired": false,
+          "config": {
+            "addGroupRoleMappings": "false",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "defaultDefaultClientScopes": [
+    "basic",
+    "profile",
+    "email",
+    "roles",
+    "web-origins"
+  ],
+  "defaultOptionalClientScopes": [
+    "organization"
+  ],
   "clients": [
     {
       "clientId": "ichat-client",
@@ -33,6 +336,16 @@
       "attributes": {
         "post.logout.redirect.uris": "+"
       },
+      "defaultClientScopes": [
+        "basic",
+        "profile",
+        "email",
+        "roles",
+        "web-origins"
+      ],
+      "optionalClientScopes": [
+        "organization"
+      ],
       "protocolMappers": [
         {
           "name": "chat_max_upload_bytes",
@@ -65,12 +378,92 @@
       ]
     }
   ],
+  "organizations": [
+    {
+      "id": "10000000-0000-4000-8000-000000000001",
+      "name": "Acme Corp",
+      "alias": "acme",
+      "enabled": true,
+      "description": "Acme Corp customer workspace",
+      "domains": [
+        {
+          "name": "acme.example",
+          "verified": true
+        }
+      ],
+      "groups": [
+        {
+          "id": "11000000-0000-4000-8000-000000000001",
+          "name": "workspace-admins"
+        },
+        {
+          "id": "11000000-0000-4000-8000-000000000002",
+          "name": "members"
+        }
+      ],
+      "members": [
+        {
+          "username": "alice",
+          "membershipType": "UNMANAGED",
+          "groups": [
+            "11000000-0000-4000-8000-000000000001"
+          ]
+        },
+        {
+          "username": "bob",
+          "membershipType": "UNMANAGED",
+          "groups": [
+            "11000000-0000-4000-8000-000000000002"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "10000000-0000-4000-8000-000000000002",
+      "name": "Globex Inc",
+      "alias": "globex",
+      "enabled": true,
+      "description": "Globex Inc customer workspace",
+      "domains": [
+        {
+          "name": "globex.example",
+          "verified": true
+        }
+      ],
+      "groups": [
+        {
+          "id": "12000000-0000-4000-8000-000000000001",
+          "name": "workspace-admins"
+        },
+        {
+          "id": "12000000-0000-4000-8000-000000000002",
+          "name": "members"
+        }
+      ],
+      "members": [
+        {
+          "username": "alice",
+          "membershipType": "UNMANAGED",
+          "groups": [
+            "12000000-0000-4000-8000-000000000002"
+          ]
+        },
+        {
+          "username": "carol",
+          "membershipType": "UNMANAGED",
+          "groups": [
+            "12000000-0000-4000-8000-000000000001"
+          ]
+        }
+      ]
+    }
+  ],
   "users": [
     {
       "id": "856199a6-37da-4ce5-82d7-9a3a3ea58359",
       "username": "alice",
       "enabled": true,
-      "email": "alice@example.com",
+      "email": "alice@acme.example",
       "emailVerified": true,
       "firstName": "Alice",
       "lastName": "Anderson",
@@ -90,7 +483,7 @@
       "id": "8a17163a-a71d-4d41-af39-19dd3794bd54",
       "username": "bob",
       "enabled": true,
-      "email": "bob@example.com",
+      "email": "bob@acme.example",
       "emailVerified": true,
       "firstName": "Bob",
       "lastName": "Brown",
@@ -98,6 +491,44 @@
         {
           "type": "password",
           "value": "bob",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "ichat-user"
+      ]
+    },
+    {
+      "id": "c3a9f701-5e14-4d2b-9f0c-221a9e7c3301",
+      "username": "carol",
+      "enabled": true,
+      "email": "carol@globex.example",
+      "emailVerified": true,
+      "firstName": "Carol",
+      "lastName": "Chen",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "carol",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "ichat-user"
+      ]
+    },
+    {
+      "id": "d4b8e602-6f25-4e3c-a01d-332b0f8d4402",
+      "username": "outsider",
+      "enabled": true,
+      "email": "outsider@example.com",
+      "emailVerified": true,
+      "firstName": "Oscar",
+      "lastName": "Outsider",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "outsider",
           "temporary": false
         }
       ],
@@ -116,7 +547,11 @@
       },
       {
         "name": "ichat-admin",
-        "description": "Application admin (ichat-admin) — required to access /admin and platform-wide actions."
+        "description": "Single-tenant Spring Boot app admin role (ignored by Micronaut multi-tenant KeycloakRolesFinder, which derives per-tenant admin exclusively from Keycloak Organization Groups)."
+      },
+      {
+        "name": "ichat-platform-admin",
+        "description": "Platform operator role (ROLE_PLATFORM_ADMIN) — strictly separate from per-organization workspace admin."
       }
     ]
   },

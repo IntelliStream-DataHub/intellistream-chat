@@ -27,17 +27,29 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Extracts IntelliStream Chat roles from Keycloak's {@code realm_access.roles} claim.
+ * Extracts realm-level IntelliStream Chat roles from Keycloak's {@code realm_access.roles} claim.
  *
- * <p>Maps {@code ichat-admin} → {@code ROLE_ADMIN} and grants {@code ROLE_USER} to authenticated
- * workspace users (matching Spring's {@code KeycloakRolesConverter}). A bare Keycloak {@code admin}
- * role is deliberately ignored.
+ * <p>In multi-tenant mode, workspace admin privileges are strictly per-organization and derived
+ * from Keycloak Organization Groups via {@link KeycloakOrgClaimsParser} — NEVER from a global
+ * realm role. Consequently:
+ * <ul>
+ *   <li>Every authenticated token receives {@link #ROLE_USER}.</li>
+ *   <li>{@code ichat-platform-admin} maps to {@link #ROLE_PLATFORM_ADMIN} (strictly separate from
+ *       customer workspace admin).</li>
+ *   <li>Legacy {@code ichat-admin} and bare Keycloak {@code admin} realm roles are deliberately
+ *       ignored so a realm role can never bypass per-organization admin boundaries.</li>
+ * </ul>
  */
 @Singleton
 @Replaces(DefaultRolesFinder.class)
 public class KeycloakRolesFinder implements RolesFinder {
 
+    /**
+     * Legacy single-tenant admin role constant retained only for compilation compatibility during
+     * Wave 1/2 migration; never granted by {@link #resolveRoles(Map)}.
+     */
     public static final String ROLE_ADMIN = "ROLE_ADMIN";
+    public static final String ROLE_PLATFORM_ADMIN = "ROLE_PLATFORM_ADMIN";
     public static final String ROLE_USER = "ROLE_USER";
 
     @Override
@@ -50,8 +62,8 @@ public class KeycloakRolesFinder implements RolesFinder {
         Object realmAccessObj = attributes.get("realm_access");
         if (realmAccessObj instanceof Map<?, ?> realmAccess) {
             Object rolesObj = realmAccess.get("roles");
-            if (rolesObj instanceof Collection<?> rawRoles && rawRoles.contains("ichat-admin")) {
-                roles.add(ROLE_ADMIN);
+            if (rolesObj instanceof Collection<?> rawRoles && rawRoles.contains("ichat-platform-admin")) {
+                roles.add(ROLE_PLATFORM_ADMIN);
             }
         }
         return List.copyOf(roles);

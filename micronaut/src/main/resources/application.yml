@@ -141,6 +141,7 @@ micronaut:
             - openid
             - profile
             - email
+            - "organization:*"
           openid:
             fetch-configuration: false
             issuer: ${ichat.security.keycloak.issuer-uri}
@@ -211,8 +212,13 @@ ichat:
     keycloak:
       client-id: ${KEYCLOAK_CLIENT_ID:ichat-client}
       issuer-uri: ${KEYCLOAK_ISSUER_URI:`http://localhost:8081/realms/ichat-realm`}
+      org-admin-group: ${ICHAT_ORG_ADMIN_GROUP:/workspace-admins}
+    oidc:
+      org-refresh-interval: ${ICHAT_OIDC_ORG_REFRESH_INTERVAL:5m}
     jwt:
       accepted-clients: ${ICHAT_JWT_ACCEPTED_CLIENTS:${ichat.security.keycloak.client-id}}
+  tenancy:
+    default-org-id: ${ICHAT_DEFAULT_ORG_ID:default}
   api-keys:
     enabled: ${ICHAT_API_KEYS_ENABLED:true}
     max-active-per-user: ${ICHAT_API_KEYS_MAX_ACTIVE_PER_USER:10}
