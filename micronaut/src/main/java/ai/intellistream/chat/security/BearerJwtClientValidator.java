@@ -20,7 +20,9 @@ import io.micronaut.context.annotation.Value;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.security.token.Claims;
 import io.micronaut.security.token.jwt.validator.GenericJwtClaimsValidator;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import org.jspecify.annotations.Nullable;
 
 import java.util.Arrays;
 import java.util.Collection;
@@ -37,9 +39,18 @@ public class BearerJwtClientValidator implements GenericJwtClaimsValidator<HttpR
 
     private final Set<String> acceptedClients;
 
+    public BearerJwtClientValidator(String acceptedClientsCsv) {
+        this(acceptedClientsCsv, null);
+    }
+
+    @Inject
     public BearerJwtClientValidator(
-            @Value("${ichat.security.jwt.accepted-clients:ichat-client}") String acceptedClientsCsv) {
-        this.acceptedClients = Arrays.stream(acceptedClientsCsv.split(","))
+            @Value("${ichat.security.jwt.accepted-clients:}") @Nullable String acceptedClientsCsv,
+            @Value("${ichat.security.keycloak.client-id:ichat-client}") @Nullable String defaultClientId) {
+        String effective = (acceptedClientsCsv != null && !acceptedClientsCsv.isBlank())
+                ? acceptedClientsCsv
+                : defaultClientId;
+        this.acceptedClients = effective == null ? Set.of() : Arrays.stream(effective.split(","))
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
                 .collect(Collectors.toUnmodifiableSet());

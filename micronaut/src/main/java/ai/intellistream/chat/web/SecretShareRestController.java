@@ -57,6 +57,7 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
@@ -130,12 +131,17 @@ public class SecretShareRestController {
                                                     ServerHttpRequest<?> request,
                                                     @Nullable Authentication auth,
                                                     @Nullable TenantContext tenant) {
-        request.byteBody().allowDiscard();
-        var viewer = currentUser.signedIn(auth, tenant);
-        if (viewer.isPresent()) {
-            budget(viewer.get(), "secret-status", 60);
-        } else {
-            requireAnonymousBudget(request);
+        Optional<User> viewer;
+        try {
+            viewer = currentUser.signedIn(auth, tenant);
+            if (viewer.isPresent()) {
+                budget(viewer.get(), "secret-status", 60);
+            } else {
+                requireAnonymousBudget(request);
+            }
+        } catch (RuntimeException ex) {
+            request.byteBody().allowDiscard();
+            throw ex;
         }
         var outcome = secrets.status(publicId, readVerifier(request), viewer.orElse(null), Instant.now());
         if (outcome instanceof Outcome.Ok<SecretShareService.Preview>(var preview)) {
@@ -157,15 +163,20 @@ public class SecretShareRestController {
                                                   ServerHttpRequest<?> request,
                                                   @Nullable Authentication auth,
                                                   @Nullable TenantContext tenant) {
-        request.byteBody().allowDiscard();
-        var viewer = currentUser.signedIn(auth, tenant);
+        Optional<User> viewer;
+        try {
+            viewer = currentUser.signedIn(auth, tenant);
+            if (viewer.isPresent()) {
+                budget(viewer.get(), "secret-open", 30);
+            } else {
+                requireAnonymousBudget(request);
+            }
+        } catch (RuntimeException ex) {
+            request.byteBody().allowDiscard();
+            throw ex;
+        }
         String ip = ClientAddress.fromRequest(request);
         String client = ClientSummary.of(request.getHeaders().get(HttpHeaders.USER_AGENT));
-        if (viewer.isPresent()) {
-            budget(viewer.get(), "secret-open", 30);
-        } else {
-            requireAnonymousBudget(request);
-        }
         // Always include ip/client alongside viewer so cross-tenant opens of ANYONE secrets
         // (treated as external anonymous opens by SecretShareService) still record client metadata.
         var opener = new SecretShare.Opener(viewer.orElse(null), ip, client);

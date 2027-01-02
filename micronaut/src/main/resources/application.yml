@@ -216,7 +216,7 @@ ichat:
     oidc:
       org-refresh-interval: ${ICHAT_OIDC_ORG_REFRESH_INTERVAL:5m}
     jwt:
-      accepted-clients: ${ICHAT_JWT_ACCEPTED_CLIENTS:${ichat.security.keycloak.client-id}}
+      accepted-clients: ${ICHAT_JWT_ACCEPTED_CLIENTS:}
   tenancy:
     default-org-id: ${ICHAT_DEFAULT_ORG_ID:default}
   api-keys:

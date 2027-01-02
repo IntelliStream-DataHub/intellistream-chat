@@ -47,6 +47,7 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BiFunction;
 
 /**
  * Double-submit cookie CSRF protection + Bearer-vs-Session isolation (matching Spring's two
@@ -132,21 +133,31 @@ public final class CsrfProtectionFilter implements Ordered {
                         HttpResponse.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Missing CSRF token")));
             }
             CloseableByteBody split = byteBody.split(ByteBody.SplitBackpressureMode.FASTEST);
-            return split.buffer().handle((available, err) -> {
-                if (err != null || available == null) {
-                    if (available != null) available.close();
-                    return checkTokens(cookieToken, null);
-                }
-                try (CloseableAvailableByteBody body = available) {
-                    if (body.length() > maxBytes) {
-                        return checkTokens(cookieToken, null);
-                    }
-                    String presented = multipart
-                            ? extractMultipartCsrf(body.toByteArray(), boundary)
-                            : extractFormCsrf(body.toString(StandardCharsets.UTF_8));
-                    return checkTokens(cookieToken, presented);
-                }
-            });
+            var chCtx = nettyReq.getChannelHandlerContext();
+            var buffered = split.buffer();
+            BiFunction<CloseableAvailableByteBody, Throwable, @Nullable HttpResponse<?>> verify =
+                    (available, err) -> {
+                        if (err != null || available == null) {
+                            if (available != null) available.close();
+                            return checkTokens(cookieToken, null);
+                        }
+                        try (CloseableAvailableByteBody body = available) {
+                            if (body.length() > maxBytes) {
+                                return checkTokens(cookieToken, null);
+                            }
+                            String presented = multipart
+                                    ? extractMultipartCsrf(body.toByteArray(), boundary)
+                                    : extractFormCsrf(body.toString(StandardCharsets.UTF_8));
+                            return checkTokens(cookieToken, presented);
+                        }
+                    };
+            // Always resume asynchronously on the Netty event loop so FilterRunner / FormRouteCompleter
+            // never re-enter BaseSharedBuffer.subscribe0() while subscribeFull0() still holds working=true
+            // (which happens whenever an upstream async filter like TenantResolutionFilter shifts off the
+            // event loop and the form body finishes arriving before split.buffer() subscribes).
+            return chCtx != null
+                    ? buffered.handleAsync(verify, chCtx.executor())
+                    : buffered.handleAsync(verify);
         }
 
         HttpResponse<?> denial = checkTokens(cookieToken, extractTokenFromBodyMap(request));
