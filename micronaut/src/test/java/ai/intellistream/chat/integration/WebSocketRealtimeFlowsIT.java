@@ -56,7 +56,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class WebSocketRealtimeFlowsIT {
 
     @Container
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:18-alpine")
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:19-alpine")
             .withDatabaseName("ichat_ws_flows")
             .withUsername("ichat")
             .withPassword("ichat");

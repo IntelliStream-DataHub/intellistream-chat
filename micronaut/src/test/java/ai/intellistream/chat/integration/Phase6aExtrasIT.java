@@ -66,7 +66,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class Phase6aExtrasIT implements TestPropertyProvider {
 
     @SuppressWarnings("resource")
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:18-alpine")
+    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:19-alpine")
             .withDatabaseName("intellistream_chat")
             .withUsername("ichat_role")
             .withPassword("ichat_role");

@@ -88,13 +88,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class MultiTenantMigrationAndRefreshIT {
 
     @Container
-    static final PostgreSQLContainer MIGRATION_PG = new PostgreSQLContainer("postgres:18-alpine")
+    static final PostgreSQLContainer MIGRATION_PG = new PostgreSQLContainer("postgres:19-alpine")
             .withDatabaseName("ichat_v21_upgrade")
             .withUsername("ichat")
             .withPassword("ichat");
 
     @Container
-    static final PostgreSQLContainer REFRESH_PG = new PostgreSQLContainer("postgres:18-alpine")
+    static final PostgreSQLContainer REFRESH_PG = new PostgreSQLContainer("postgres:19-alpine")
             .withDatabaseName("ichat_oidc_refresh")
             .withUsername("ichat")
             .withPassword("ichat");

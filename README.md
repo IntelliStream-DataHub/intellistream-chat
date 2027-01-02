@@ -16,7 +16,7 @@ video calls, and OIDC single sign-on. One JVM process, one Postgres database, on
   </picture>
 </a>
 
-Built on Java 25, Spring Boot 4, PostgreSQL 18, Keycloak and embedded Apache Lucene. A stack chosen
+Built on Java 25, Spring Boot 4, PostgreSQL 19, Keycloak and embedded Apache Lucene. A stack chosen
 for how well it ages, not for how new it is.
 
 ## Quick start
@@ -34,7 +34,7 @@ sudo dnf install -y java-25-openjdk-devel podman podman-compose jq
 #    Ubuntu / Debian
 sudo apt install -y openjdk-25-jdk podman podman-compose jq
 
-# 3. Start Postgres 18, Keycloak 26 and the TURN relay that carries calls
+# 3. Start Postgres 19, Keycloak 26.8.4 and the TURN relay that carries calls
 podman compose up -d
 
 # 4. Export the dev OIDC client secret, and point the app at the relay
@@ -157,7 +157,7 @@ been allowed to grow a second process, and this one is a real cost, not a free f
 |---|---|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Language | **Java 25** | Virtual threads make a connection-per-user server cheap without async plumbing. A language with a 30-year compatibility record and tooling that will still work in a decade.                      |
 | Framework | **Spring Boot 4** | The most thoroughly documented server framework in existence. Any problem you hit has been hit before, in public, with an answer.                                                                 |
-| Storage | **PostgreSQL 18** | One database for everything. Schema changes go through Flyway migrations with `ddl-auto=validate`, so the schema is always exactly what the code expects.                                         |
+| Storage | **PostgreSQL 19** | One database for everything. Schema changes go through Flyway migrations with `ddl-auto=validate`, so the schema is always exactly what the code expects.                                         |
 | Search | **Embedded Apache Lucene** | Real full-text search — the same engine under Elasticsearch — with no second service to run, monitor or keep in sync. The index lives on local disk and rebuilds itself from Postgres on startup. |
 | Identity | **Keycloak (OIDC)** | Authentication is a solved problem owned by people who specialise in it. This codebase contains no password hashing, no session store, no reset flow — deliberately.                              |
 | Realtime | **STOMP over native WebSocket** | An in-process broker that does over 100,000 deliveries/second. No Apache Pulsar until you actually need multiple nodes.                                                                           |
@@ -316,8 +316,8 @@ proxy, JVM/GC tuning, and SELinux on AlmaLinux/RHEL — see:
 ### Runtime / build
 - **Java 25** toolchain
 - **Spring Boot 4.1.2**, Gradle Kotlin DSL
-- **PostgreSQL 18** (bigint identity PKs, partial indexes)
-- **Keycloak 26** as the OIDC issuer (runs out-of-process via `podman compose`)
+- **PostgreSQL 19** (bigint identity PKs, partial indexes)
+- **Keycloak 26.8.4** as the OIDC issuer (runs out-of-process via `podman compose`)
 
 ### Spring Boot starters
 | Starter | Brings in |
@@ -357,7 +357,7 @@ proxy, JVM/GC tuning, and SELinux on AlmaLinux/RHEL — see:
 - **JUnit 5** (Jupiter) via `spring-boot-starter-test`
 - **AssertJ**, **Mockito** (transitive)
 - `spring-security-test` for security helpers
-- **Testcontainers BOM 2.0.5** (`postgresql` + `junit-jupiter`) — real Postgres 18 per IT class (no H2)
+- **Testcontainers BOM 2.0.5** (`postgresql` + `junit-jupiter`) — real Postgres 19 (`:micronaut`) / Postgres 18 (legacy root) per IT class (no H2)
 - `spring-boot-testcontainers` for `@ServiceConnection` wiring
 
 ### Code generation
@@ -379,8 +379,8 @@ One JVM, three external dependencies (Keycloak, Postgres, a local data directory
 flowchart LR
   Browser["Browser<br/>Thymeleaf pages +<br/>vanilla JS + STOMP"]
   App["Spring Boot 4 app<br/>Java 25 · Tomcat 11<br/>virtual threads"]
-  KC["Keycloak 26<br/>OIDC issuer"]
-  PG[("PostgreSQL 18")]
+  KC["Keycloak 26.8.4<br/>OIDC issuer"]
+  PG[("PostgreSQL 19")]
   Lx[("Lucene index<br/>./data/lucene")]
   Fs[("Local files<br/>./data/{avatars,attachments,branding}")]
 

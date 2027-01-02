@@ -14,9 +14,14 @@ single-tenant data into a default workspace.
 
 ## What stays identical (and what V22 upgrades)
 
-- **PostgreSQL 18 schema & Flyway history:** `:micronaut` runs the shared
+- **PostgreSQL schema & Flyway history (PostgreSQL 16+, 19 recommended):** `:micronaut` runs the shared
   `src/main/resources/db/migration/V1__init.sql` through `V21__...` migrations against the same
   `flyway_schema_history` table, followed by `micronaut/src/main/resources/db/migration/V22__multi_tenant.sql`.
+  *(Upgrading PostgreSQL itself is not required for `V22`. If you also upgrade an existing
+  Docker/Podman Compose volume from `postgres:18-alpine` to `postgres:19-alpine`, `PGDATA` moves
+  from `/var/lib/postgresql/18/docker` to `/var/lib/postgresql/19/docker`: PG 19 starts an empty
+  cluster while the PG 18 data remains under `18/docker` — dump/restore or run `pg_upgrade` to keep
+  existing data, or `podman compose down -v` to discard local dev state.)*
   `V22` creates the `tenants` table (seeding default tenant `id=1`, `keycloak_org_id='default'`,
   `slug='default'`), converts `app_settings` from singleton `id=1` to per-tenant `tenant_id`, and
   backfills all existing single-tenant rows into tenant `1` using PostgreSQL 11+ metadata-only
@@ -49,9 +54,10 @@ can never administer another).
 
 Before cutting over an existing realm (or when building a new production realm by hand):
 
-1. **Upgrade Keycloak to 26.8+:**
+1. **Upgrade Keycloak to 26.8+ (26.8.4+ recommended):**
    Organization Groups and the built-in `oidc-organization-group-membership-mapper` require
-   **Keycloak 26.8.0 or later**. Upgrade your existing Keycloak server to 26.8+ before continuing.
+   **Keycloak 26.8.0 or later** (**26.8.4+** recommended for December 2026 OIDC/Admin security fixes).
+   Upgrade your existing Keycloak server to 26.8+ (ideally 26.8.4+) before continuing.
 2. **Enable Organizations on the realm:**
    In Keycloak Admin Console → `ichat-realm` → **Realm settings → General → Organizations** → **ON** → **Save**.
 3. **Configure both OIDC mappers on the `organization` client scope:**

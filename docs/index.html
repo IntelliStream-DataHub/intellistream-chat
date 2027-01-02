@@ -695,7 +695,7 @@ sudo apt install -y openjdk-25-jdk podman podman-compose jq</code></pre>
     <div class="qs-step">
       <h3><span class="num">3</span>Start Postgres, Keycloak and the call relay</h3>
 <pre><code>podman compose up -d</code></pre>
-      <p class="qs-note">Postgres 18 and Keycloak 26, with the <code>ichat-realm</code> realm pre-imported, two demo organizations (<code>acme</code> and <code>globex</code>), and four demo accounts (password matches username): <code>alice</code> (<code>acme</code> admin + <code>globex</code> member), <code>bob</code> (<code>acme</code> member), <code>carol</code> (<code>globex</code> admin), and <code>outsider</code> (0 orgs). Organization roles and isolation apply to the multi-tenant <code>:micronaut</code> runtime (<code>./gradlew :micronaut:run</code>, which applies a one-way schema migration — run <code>podman compose down -v</code> or point <code>ICHAT_DB_URL</code> at a separate database before going back to <code>bootRun</code>); the single-tenant <code>./gradlew bootRun</code> app uses the <code>ichat-admin</code> realm role (<code>alice</code> only). First boot takes 15 to 30 seconds while the realm imports. A coturn TURN relay comes up alongside them on loopback, which is what carries the audio and video for 1:1 calls.</p>
+      <p class="qs-note">Postgres 19 and Keycloak 26.8.4, with the <code>ichat-realm</code> realm pre-imported, two demo organizations (<code>acme</code> and <code>globex</code>), and four demo accounts (password matches username): <code>alice</code> (<code>acme</code> admin + <code>globex</code> member), <code>bob</code> (<code>acme</code> member), <code>carol</code> (<code>globex</code> admin), and <code>outsider</code> (0 orgs). Organization roles and isolation apply to the multi-tenant <code>:micronaut</code> runtime (<code>./gradlew :micronaut:run</code>, which applies a one-way schema migration — run <code>podman compose down -v</code> or point <code>ICHAT_DB_URL</code> at a separate database before going back to <code>bootRun</code>); the single-tenant <code>./gradlew bootRun</code> app uses the <code>ichat-admin</code> realm role (<code>alice</code> only). First boot takes 15 to 30 seconds while the realm imports. A coturn TURN relay comes up alongside them on loopback, which is what carries the audio and video for 1:1 calls.</p>
     </div>
 
     <div class="qs-step">
@@ -1070,8 +1070,8 @@ podman compose down -v   # also wipe the Postgres volume, for a fresh database</
           <li><b>Java 25</b> <span>, toolchain, virtual threads on</span></li>
           <li><b>Spring Boot 4.1</b> <span>, Spring Framework 7, Gradle Kotlin DSL</span></li>
           <li><b>Tomcat 11</b> <span>, embedded</span></li>
-          <li><b>PostgreSQL 18</b> <span>, the only datastore</span></li>
-          <li><b>Keycloak 26</b> <span>, OIDC issuer</span></li>
+          <li><b>PostgreSQL 19</b> <span>, the only datastore</span></li>
+          <li><b>Keycloak 26.8.4</b> <span>, OIDC issuer</span></li>
         </ul>
       </div>
       <div class="stack-col">

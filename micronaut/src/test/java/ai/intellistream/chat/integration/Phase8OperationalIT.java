@@ -61,7 +61,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class Phase8OperationalIT {
 
     @Container
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:18-alpine")
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:19-alpine")
             .withDatabaseName("ichat_phase8")
             .withUsername("ichat")
             .withPassword("ichat");

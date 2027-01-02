@@ -83,7 +83,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MultiTenantHttpAndAdminIsolationIT {
 
     @Container
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:18-alpine")
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:19-alpine")
             .withDatabaseName("ichat_mt_http")
             .withUsername("ichat")
             .withPassword("ichat");

@@ -80,7 +80,7 @@ import static org.mockito.Mockito.verify;
 class MultiTenantWebSocketAndPresenceIT {
 
     @Container
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:18-alpine")
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:19-alpine")
             .withDatabaseName("ichat_mt_ws")
             .withUsername("ichat")
             .withPassword("ichat");

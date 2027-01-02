@@ -21,9 +21,9 @@ repositories {
     mavenCentral()
 }
 
-val micronautPlatformVersion = "5.2.10"
-val commonmarkVersion = "0.31.0"
-val luceneVersion = "10.5.2"
+val micronautPlatformVersion = "5.2.11"
+val commonmarkVersion = "0.33.0"
+val luceneVersion = "10.6.1"
 val testcontainersVersion = "2.0.5"
 
 micronaut {
@@ -152,7 +152,7 @@ tasks.named<ProcessResources>("processResources") {
 }
 
 dependencies {
-    closureCompiler("com.google.javascript:closure-compiler:v20261021")
+    closureCompiler("com.google.javascript:closure-compiler:v20261216")
     // Compile-time annotation processors (zero runtime reflection)
     annotationProcessor(platform("io.micronaut.platform:micronaut-platform:$micronautPlatformVersion"))
     annotationProcessor("io.micronaut:micronaut-http-validation")
@@ -177,12 +177,17 @@ dependencies {
     implementation("io.micronaut.sql:micronaut-jdbc-hikari")
     implementation("io.micronaut.flyway:micronaut-flyway")
     runtimeOnly("org.flywaydb:flyway-database-postgresql")
-    runtimeOnly("org.postgresql:postgresql")
+    // Explicit security pin above Micronaut 5.2.11 BOM (42.7.13) for CVE-2026-107314, CVE-2026-107315,
+    // and CVE-2026-134841 through CVE-2026-134848 (removable once micronaut-platform BOM reaches 42.7.15+).
+    runtimeOnly("org.postgresql:postgresql:42.7.15")
 
     // Security: OAuth2/OIDC + Bearer JWT + Session
     implementation("io.micronaut.security:micronaut-security-oauth2")
     implementation("io.micronaut.security:micronaut-security-jwt")
     implementation("io.micronaut.security:micronaut-security-session")
+    // Explicit security pin above Micronaut 5.2.11 BOM (10.9.1) for JWE zip-bomb limit & DeflateUtils
+    // resource leak fix (removable once micronaut-platform BOM reaches 10.11.1+).
+    implementation("com.nimbusds:nimbus-jose-jwt:10.11.1")
 
     // Views (Thymeleaf 3.1) + Email + Metrics
     implementation("io.micronaut.views:micronaut-views-thymeleaf")
@@ -194,18 +199,18 @@ dependencies {
     implementation("org.commonmark:commonmark-ext-gfm-tables:$commonmarkVersion")
     implementation("org.commonmark:commonmark-ext-autolink:$commonmarkVersion")
     implementation("org.commonmark:commonmark-ext-gfm-strikethrough:$commonmarkVersion")
-    implementation("org.jsoup:jsoup:1.23.2")
+    implementation("org.jsoup:jsoup:1.24.1")
     implementation("org.apache.lucene:lucene-core:$luceneVersion")
     implementation("org.apache.lucene:lucene-analysis-common:$luceneVersion")
     implementation("org.apache.lucene:lucene-queryparser:$luceneVersion")
     implementation("org.apache.lucene:lucene-highlighter:$luceneVersion")
-    implementation("org.apache.tika:tika-core:4.1.0")
+    implementation("org.apache.tika:tika-core:4.3.0")
 
     // Logging + YAML config
     runtimeOnly("ch.qos.logback:logback-classic")
     runtimeOnly("org.yaml:snakeyaml")
 
-    // Testing (real Postgres 18 via Testcontainers, never H2)
+    // Testing (real PostgreSQL 19 via Testcontainers, never H2)
     testAnnotationProcessor(platform("io.micronaut.platform:micronaut-platform:$micronautPlatformVersion"))
     testAnnotationProcessor("io.micronaut.data:micronaut-data-processor")
     testAnnotationProcessor("io.micronaut.serde:micronaut-serde-processor")

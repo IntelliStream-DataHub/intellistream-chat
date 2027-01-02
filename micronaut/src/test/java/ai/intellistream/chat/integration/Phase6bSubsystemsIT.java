@@ -107,7 +107,7 @@ import static org.mockito.Mockito.when;
 class Phase6bSubsystemsIT implements TestPropertyProvider {
 
     @Container
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:18-alpine")
+    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:19-alpine")
             .withDatabaseName("intellistream_chat")
             .withUsername("ichat_role")
             .withPassword("ichat_role");

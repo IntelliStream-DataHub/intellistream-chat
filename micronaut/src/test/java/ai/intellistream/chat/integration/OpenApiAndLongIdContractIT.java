@@ -80,7 +80,7 @@ class OpenApiAndLongIdContractIT {
     private static final long UNSAFE_JS_ID = 9_007_199_254_740_993L;
 
     @Container
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:18-alpine")
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:19-alpine")
             .withDatabaseName("ichat_contract")
             .withUsername("ichat")
             .withPassword("ichat");

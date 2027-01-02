@@ -5,21 +5,21 @@ development use [`QUICKSTART-COMPOSE.md`](QUICKSTART-COMPOSE.md) instead.
 
 ## 1. PostgreSQL
 
-Install PostgreSQL 16+ (18 recommended):
+Install PostgreSQL 16+ (19 recommended):
 
 ```bash
 # RHEL / Fedora / Rocky
-sudo dnf install -y postgresql18-server postgresql18
-sudo /usr/pgsql-18/bin/postgresql-18-setup initdb
-sudo systemctl enable --now postgresql-18
+sudo dnf install -y postgresql19-server postgresql19
+sudo /usr/pgsql-19/bin/postgresql-19-setup initdb
+sudo systemctl enable --now postgresql-19
 
 # Debian / Ubuntu
-sudo apt install -y postgresql-18
+sudo apt install -y postgresql-19
 sudo systemctl enable --now postgresql
 
 # macOS (Homebrew)
-brew install postgresql@18
-brew services start postgresql@18
+brew install postgresql@19
+brew services start postgresql@19
 ```
 
 Then create the role and database:
@@ -37,12 +37,12 @@ Flyway creates the schema on first start. No manual DDL.
 
 ## 2. Keycloak
 
-Install Keycloak 26.8+ under `/opt/keycloak` (26.8+ is required for Organization Groups in the
-bundled `keycloak/realm.json`) — Keycloak needs Java 21+, so the Java 25 install this guide
+Install Keycloak 26.8+ (26.8.4+ recommended) under `/opt/keycloak` (26.8+ is required for Organization Groups in the
+bundled `keycloak/realm.json`; 26.8.4+ includes December 2026 OIDC/Admin security fixes) — Keycloak needs Java 21+, so the Java 25 install this guide
 already assumes is fine:
 
 ```bash
-KC_VERSION=26.8.0
+KC_VERSION=26.8.4
 curl -L https://github.com/keycloak/keycloak/releases/download/${KC_VERSION}/keycloak-${KC_VERSION}.tar.gz \
   | tar -xz -C /opt --transform 's|^keycloak-'"${KC_VERSION}"'|keycloak|'
 ```

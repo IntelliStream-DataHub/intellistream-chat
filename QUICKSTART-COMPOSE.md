@@ -1,6 +1,6 @@
 # IntelliStream Chat — quick start (Docker/Podman Compose)
 
-The fastest way to a running IntelliStream Chat: Postgres 18 and Keycloak 26 come up in containers
+The fastest way to a running IntelliStream Chat: Postgres 19 and Keycloak 26.8.4 come up in containers
 with everything pre-configured (realm, OIDC client, two demo organizations, four test users); the
 app itself runs from Gradle on the host.
 
@@ -38,8 +38,8 @@ This starts:
 
 | Service  | Image                        | Address                 | Credentials |
 |----------|------------------------------|-------------------------|-------------|
-| Postgres | `postgres:18-alpine`         | `127.0.0.1:5432`        | `ichat_role` / `ichat_role`, db `intellistream_chat` |
-| Keycloak | `keycloak:26.8`              | port `8081` (see note)  | admin console: `admin` / `admin` |
+| Postgres | `postgres:19-alpine`         | `127.0.0.1:5432`        | `ichat_role` / `ichat_role`, db `intellistream_chat` |
+| Keycloak | `keycloak:26.8.4`            | port `8081` (see note)  | admin console: `admin` / `admin` |
 | coturn   | `coturn:4.18`                | `127.0.0.1:3478/udp`    | shared secret `dev-turn-secret` |
 
 coturn is the TURN relay that carries voice and video for 1:1 calls. It binds to loopback, which is
@@ -139,7 +139,11 @@ podman compose down        # stop containers, keep the Postgres volume (chat his
 podman compose down -v     # also wipe the volume — chat history gone, fresh schema on next up
 ```
 
-That volume is the only difference between the two. Keycloak keeps no volume of its own, so the
+That volume is the only difference between the two. Note that upgrading an existing local Postgres 18
+compose volume to Postgres 19 moves `PGDATA` from `/var/lib/postgresql/18/docker` to
+`/var/lib/postgresql/19/docker`: PG 19 starts an empty cluster while your PG 18 data stays in the
+volume under `18/docker`. To keep existing data, dump from `postgres:18-alpine` and restore, or run
+`pg_upgrade`; to discard it and start fresh, run `podman compose down -v`. Keycloak keeps no volume of its own, so the
 realm re-imports on either form and the four demo accounts (`alice`, `bob`, `carol`, `outsider`)
 come back regardless.
 
@@ -148,7 +152,7 @@ want `down -v` to leave nothing behind.
 
 ## Pointing at existing infrastructure instead
 
-Already running Postgres 18 and Keycloak 26 elsewhere (managed cloud, a shared dev environment, a
+Already running Postgres 19 and Keycloak 26.8.4 elsewhere (managed cloud, a shared dev environment, a
 host install per `QUICKSTART-MANUAL.md`)? Skip `podman compose` for those two and point the app at
 them directly:
 

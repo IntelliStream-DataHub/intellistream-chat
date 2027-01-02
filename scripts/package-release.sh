@@ -68,7 +68,7 @@ cat > "$stage/README.txt" <<EOF
 IntelliStream Chat $tag
 =======================
 
-Requires Java 25 and a PostgreSQL 18 database. Keycloak 26 provides sign-in.
+Requires Java 25 and PostgreSQL 16+ (PostgreSQL 19 recommended). Keycloak 26.8+ (26.8.4+ recommended) provides sign-in.
 
 Run it:
 
