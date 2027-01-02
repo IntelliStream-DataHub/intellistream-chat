@@ -26,6 +26,7 @@ import ai.intellistream.chat.cleanup.CleanupTasks;
 import ai.intellistream.chat.domain.ChannelType;
 import ai.intellistream.chat.domain.NotificationLevel;
 import ai.intellistream.chat.domain.SecretAudience;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.mail.MailDelivery;
 import ai.intellistream.chat.mail.MailProperties;
 import ai.intellistream.chat.mail.UnreadEmailNotificationService;
@@ -179,13 +180,14 @@ class Phase6bSubsystemsIT implements TestPropertyProvider {
 
     @Test
     void moderationSecretsCallsMcpAboutSessionAndApiDocsEndToEnd() throws Exception {
-        var admin = userService.upsert(new UserService.ClaimView("sub-admin-6b", "admin6b", "admin6b@example.com", true, "Admin 6B", true));
-        var bob = userService.upsert(new UserService.ClaimView("sub-bob-6b", "bob6b", "bob6b@example.com", true, "Bob 6B", false));
-        var carol = userService.upsert(new UserService.ClaimView("sub-carol-6b", "carol6b", "carol6b@example.com", true, "Carol 6B", false));
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var admin = userService.upsert(t, new UserService.ClaimView("sub-admin-6b", "admin6b", "admin6b@example.com", true, "Admin 6B", true));
+        var bob = userService.upsert(t, new UserService.ClaimView("sub-bob-6b", "bob6b", "bob6b@example.com", true, "Bob 6B", false));
+        var carol = userService.upsert(t, new UserService.ClaimView("sub-carol-6b", "carol6b", "carol6b@example.com", true, "Carol 6B", false));
 
-        String adminTok = apiKeys.create(admin.id(), "admin-6b", 7).rawToken();
-        String bobTok = apiKeys.create(bob.id(), "bob-6b", 7).rawToken();
-        String carolTok = apiKeys.create(carol.id(), "carol-6b", 7).rawToken();
+        String adminTok = apiKeys.create(admin, "admin-6b", 7).rawToken();
+        String bobTok = apiKeys.create(bob, "bob-6b", 7).rawToken();
+        String carolTok = apiKeys.create(carol, "carol-6b", 7).rawToken();
 
         // 1. Session probe (anonymous + authenticated)
         var anonSession = client.toBlocking().retrieve(
@@ -382,7 +384,7 @@ class Phase6bSubsystemsIT implements TestPropertyProvider {
 
         banService.unsuspend(admin, carol);
         assertThat(suspensions.isSuspended(carol.id())).isFalse();
-        assertThat(auditService.recent(20, 0)).isNotEmpty();
+        assertThat(auditService.recent(t, 20, 0)).isNotEmpty();
 
         // Unread email service disabled returns 0 cleanly
         assertThat(unreadEmailService.sendDueNotifications(Instant.now())).isEqualTo(0);
@@ -473,7 +475,7 @@ class Phase6bSubsystemsIT implements TestPropertyProvider {
                 assertThat(inviteFrame).contains("\"peer\":\"admin6b\"").doesNotContain("\"reason\":null");
                 assertThat(awaitFrame(adminFrames, "\"type\":\"ringing\"")).contains("\"peer\":\"bob6b\"");
 
-                var ringing = callRegistry.current(admin.username()).orElseThrow();
+                var ringing = callRegistry.current(admin.id()).orElseThrow();
                 callHandler.handle(bobClient, "/app/calls/" + ringing.id() + "/accept", null);
                 assertThat(awaitFrame(adminFrames, "\"type\":\"accepted\"")).contains("\"callId\":\"" + ringing.id() + "\"");
 

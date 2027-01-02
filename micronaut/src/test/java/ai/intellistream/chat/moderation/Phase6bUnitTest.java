@@ -23,6 +23,7 @@ import ai.intellistream.chat.calls.CallProperties;
 import ai.intellistream.chat.calls.CallRegistry;
 import ai.intellistream.chat.calls.CallState;
 import ai.intellistream.chat.calls.TurnCredentialService;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.mail.EmailNotificationFormatter;
 import ai.intellistream.chat.mcp.McpProtocol;
 import ai.intellistream.chat.secretshare.ClientAddress;
@@ -76,24 +77,25 @@ class Phase6bUnitTest {
 
     @Test
     void callRegistryStateMachineAndTurnCredentials() {
+        long t = Tenant.DEFAULT_TENANT_ID;
         var now = Instant.parse("2026-06-01T12:00:00Z");
         var clock = Clock.fixed(now, ZoneOffset.UTC);
         var registry = new CallRegistry(clock);
 
-        var call = registry.invite(10L, "alice", "bob", CallMedia.VIDEO, "sess-a");
+        var call = registry.invite(t, 10L, 1L, "alice", 2L, "bob", CallMedia.VIDEO, "sess-a");
         assertThat(call.state()).isEqualTo(CallState.RINGING);
         assertThat(registry.isSessionInCall("sess-a")).isTrue();
-        assertThatThrownBy(() -> registry.invite(11L, "carol", "bob", CallMedia.AUDIO, "sess-c"))
+        assertThatThrownBy(() -> registry.invite(t, 11L, 3L, "carol", 2L, "bob", CallMedia.AUDIO, "sess-c"))
                 .isInstanceOf(CallBusyException.class);
 
-        var accepted = registry.accept(call.id(), "bob", "sess-b").orElseThrow();
+        var accepted = registry.accept(t, call.id(), 2L, "sess-b").orElseThrow();
         assertThat(accepted.state()).isEqualTo(CallState.ACTIVE);
         assertThat(registry.isSessionInCall("sess-b")).isTrue();
 
         var ended = registry.endForSession("sess-b", CallEndReason.DISCONNECTED);
         assertThat(ended).hasSize(1);
         assertThat(ended.getFirst().endReason()).isEqualTo(CallEndReason.DISCONNECTED);
-        assertThat(registry.current("alice")).isEmpty();
+        assertThat(registry.current(1L)).isEmpty();
 
         var props = new CallProperties();
         props.setTurnUrls(List.of("turn:turn.example.com:3478?transport=udp"));

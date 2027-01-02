@@ -22,6 +22,7 @@ import ai.intellistream.chat.domain.DateStyle;
 import ai.intellistream.chat.domain.HourCycle;
 import ai.intellistream.chat.domain.Message;
 import ai.intellistream.chat.domain.NotificationLevel;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.ws.ChannelAlertPublisher;
@@ -119,7 +120,7 @@ class MessageWriteBehindAndDurabilityTest {
         var durability = new Durability();
         durability.whenDurable(committedCallback::countDown);
         var pending = new MessageWriteBehind.PendingMessage(
-                101L, 7L, 42L, "alice", "hello", Instant.now(), null, durability);
+                101L, Tenant.DEFAULT_TENANT_ID, 7L, 42L, "alice", "hello", Instant.now(), null, durability);
         assertThat(wb.enqueue(pending)).isTrue();
         assertThat(enteredGetConnection.await(5, TimeUnit.SECONDS)).isTrue();
 
@@ -169,7 +170,7 @@ class MessageWriteBehindAndDurabilityTest {
         var durability = new Durability();
         durability.whenDurable(committed::countDown);
         assertThat(wb.enqueue(new MessageWriteBehind.PendingMessage(
-                202L, 7L, 42L, "alice", "retry me", Instant.now(), null, durability))).isTrue();
+                202L, Tenant.DEFAULT_TENANT_ID, 7L, 42L, "alice", "retry me", Instant.now(), null, durability))).isTrue();
 
         assertThat(committed.await(5, TimeUnit.SECONDS)).isTrue();
         wb.stop();
@@ -183,11 +184,12 @@ class MessageWriteBehindAndDurabilityTest {
     @Test
     @SuppressWarnings("unchecked")
     void wsSendFailureDeliversNoticeWithClientIdToSender() {
-        var user = new User(42L, "sub-42", "alice", "alice@example.test", true, "Alice", Instant.now(),
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var user = new User(42L, t, "sub-42", "alice", "alice@example.test", true, "Alice", Instant.now(),
                 "default", false, null, null, null, HourCycle.AUTO, DateStyle.AUTO, false,
                 NotificationLevel.MENTIONS, NotificationLevel.ALL, true, null, null,
                 null, null, null, null, false, null, null, null);
-        var channel = new Channel(7L, "general", "General", null, ChannelType.PUBLIC, 42L,
+        var channel = new Channel(7L, t, "general", "General", null, ChannelType.PUBLIC, 42L,
                 Instant.now(), null, null, null);
 
         var channelService = mock(ChannelService.class);
@@ -202,7 +204,7 @@ class MessageWriteBehindAndDurabilityTest {
         when(markdown.render(eq("hello ws"), anySet())).thenReturn("<p>hello ws</p>");
 
         var durability = new Durability();
-        var preAssigned = Message.preAssigned(500L, 7L, 42L, "hello ws", Instant.now());
+        var preAssigned = Message.preAssigned(500L, t, 7L, 42L, "hello ws", Instant.now());
         when(messageService.postBuffered(eq(channel), eq(user), eq("hello ws"), any()))
                 .thenReturn(new MessageService.Posted(preAssigned, List.of(), durability));
 

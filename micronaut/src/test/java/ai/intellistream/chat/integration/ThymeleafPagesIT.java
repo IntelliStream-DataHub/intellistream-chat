@@ -17,6 +17,7 @@
 package ai.intellistream.chat.integration;
 
 import ai.intellistream.chat.domain.ChannelType;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.moderation.AuditService;
 import ai.intellistream.chat.service.ApiKeyService;
 import ai.intellistream.chat.service.ChannelService;
@@ -184,9 +185,10 @@ class ThymeleafPagesIT implements TestPropertyProvider {
                 .noneMatch(c -> c.startsWith("ORIGINAL_URI="));
 
         // 2. Seed domain data (users, public/private channels, messages, reaction, poll, pin, DM, saved, audit)
-        var alice = userService.upsert(new UserService.ClaimView(
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var alice = userService.upsert(t, new UserService.ClaimView(
                 "sub-ui-alice", "uialice", "alice@example.com", true, "UI Alice", true));
-        var bob = userService.upsert(new UserService.ClaimView(
+        var bob = userService.upsert(t, new UserService.ClaimView(
                 "sub-ui-bob", "uibob", "bob@example.com", true, "UI Bob", false));
 
         var pubChan = channelService.create("general-ui", "General UI room", ChannelType.PUBLIC, alice, true);
@@ -255,7 +257,7 @@ class ThymeleafPagesIT implements TestPropertyProvider {
         assertThat(gzipProbe.headers().firstValue("Content-Encoding")).isEmpty();
 
         // Personal API key cannot access /profile (would leak API-key inventory) or POST /profile/*
-        String bobApiKey = apiKeyService.create(bob.id(), "ui-leak-test", 7).rawToken();
+        String bobApiKey = apiKeyService.create(bob, "ui-leak-test", 7).rawToken();
         assertThatThrownBy(() -> client.toBlocking().exchange(
                 HttpRequest.GET("/profile").bearerAuth(bobApiKey), String.class))
                 .isInstanceOf(HttpClientResponseException.class)
@@ -391,9 +393,27 @@ class ThymeleafPagesIT implements TestPropertyProvider {
         var logoPost = rawNoRedirectPostBytes("/admin/logo", aliceSess.cookieHeader(),
                 "multipart/form-data; boundary=" + boundary, mpBody);
         assertThat(logoPost.statusCode()).isEqualTo(303);
-        var brandingLogo = client.toBlocking().exchange(HttpRequest.GET("/branding/logo"), byte[].class);
+        var brandingLogo = client.toBlocking().exchange(
+                HttpRequest.GET("/branding/logo").header(HttpHeaders.COOKIE, aliceSess.cookieHeader()), byte[].class);
         assertThat(brandingLogo.code()).isEqualTo(200);
         assertThat(brandingLogo.body()).isEqualTo(tinyPng);
+        var tenantBrandingLogo = client.toBlocking().exchange(
+                HttpRequest.GET("/branding/logo/" + Tenant.DEFAULT_SLUG).header(HttpHeaders.COOKIE, aliceSess.cookieHeader()), byte[].class);
+        assertThat(tenantBrandingLogo.code()).isEqualTo(200);
+        assertThat(tenantBrandingLogo.body()).isEqualTo(tinyPng);
+        // Anonymous callers without a custom-domain Host cannot read a tenant's custom logo:
+        // /branding/logo/{slug} returns 403 (private, no-store) and /branding/logo redirects to the default SVG.
+        assertThatThrownBy(() -> client.toBlocking().exchange(
+                HttpRequest.GET("/branding/logo/" + Tenant.DEFAULT_SLUG), byte[].class))
+                .isInstanceOf(HttpClientResponseException.class)
+                .satisfies(e -> {
+                    var resp = ((HttpClientResponseException) e).getResponse();
+                    assertThat(resp.code()).isEqualTo(403);
+                    assertThat(resp.header(HttpHeaders.CACHE_CONTROL)).isEqualTo("private, no-store");
+                });
+        var anonLogoAfterUpload = rawNoRedirectGet("/branding/logo", null);
+        assertThat(anonLogoAfterUpload.statusCode()).isEqualTo(302);
+        assertThat(anonLogoAfterUpload.headers().firstValue("Location")).contains("/img/logo.svg");
 
         // Spoofed HTML bytes with Content-Type: image/png must be rejected by Tika MIME sniffing
         byte[] fakeHtml = "<html><script>alert(1)</script></html>".getBytes(StandardCharsets.UTF_8);

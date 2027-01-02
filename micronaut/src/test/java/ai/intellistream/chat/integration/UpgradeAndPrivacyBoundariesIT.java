@@ -17,11 +17,14 @@
 package ai.intellistream.chat.integration;
 
 import ai.intellistream.chat.domain.ChannelType;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.search.MessageIndexService;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.KeycloakOrgClaimsParser;
 import ai.intellistream.chat.security.KeycloakRolesFinder;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.security.UnauthenticatedException;
 import ai.intellistream.chat.service.ApiKeyService;
 import ai.intellistream.chat.service.AppSettingsService;
@@ -114,17 +117,18 @@ class UpgradeAndPrivacyBoundariesIT {
             var apiKeyService = ctx.getBean(ApiKeyService.class);
             var index = ctx.getBean(MessageIndexService.class);
 
-            User alice = userService.upsert(new UserService.ClaimView(
+            long t = Tenant.DEFAULT_TENANT_ID;
+            User alice = userService.upsert(t, new UserService.ClaimView(
                     "old-realm-sub-alice", "alice", "alice@example.test", true, "Alice Legacy", false));
-            User bob = userService.upsert(new UserService.ClaimView(
+            User bob = userService.upsert(t, new UserService.ClaimView(
                     "old-realm-sub-bob", "bob", "bob@example.test", true, "Bob Legacy", false));
-            User admin = userService.upsert(new UserService.ClaimView(
+            User admin = userService.upsert(t, new UserService.ClaimView(
                     "old-realm-sub-admin", "wsadmin", "admin@example.test", true, "Workspace Admin", true));
             // Two accounts sharing the same email to test ambiguous-email non-linking
             // (seed second with emailVerified=false so upsert creates a distinct row rather than linking)
-            userService.upsert(new UserService.ClaimView(
+            userService.upsert(t, new UserService.ClaimView(
                     "dup-sub-1", "dup1", "shared@example.test", true, "Dup One", false));
-            userService.upsert(new UserService.ClaimView(
+            userService.upsert(t, new UserService.ClaimView(
                     "dup-sub-2", "dup2", "shared@example.test", false, "Dup Two", false));
 
             aliceOriginalId = alice.id();
@@ -152,8 +156,8 @@ class UpgradeAndPrivacyBoundariesIT {
 
             index.flushNow();
 
-            aliceApiKey = apiKeyService.create(alice.id(), "upgrade-alice", 7).rawToken();
-            adminApiKey = apiKeyService.create(admin.id(), "upgrade-admin", 7).rawToken();
+            aliceApiKey = apiKeyService.create(alice, "upgrade-alice", 7).rawToken();
+            adminApiKey = apiKeyService.create(admin, "upgrade-admin", 7).rawToken();
         }
 
         // --- Phase 2: Cold restart on the SAME Postgres 18 DB + SAME Lucene/attachment dirs ---
@@ -221,69 +225,89 @@ class UpgradeAndPrivacyBoundariesIT {
             assertStatus(403, () -> http.toBlocking().exchange(
                     HttpRequest.GET("/admin").bearerAuth(adminApiKey), String.class));
 
+            long t = Tenant.DEFAULT_TENANT_ID;
+            var adminTenant = new TenantContext(
+                    t, Tenant.DEFAULT_SLUG, Tenant.DEFAULT_KEYCLOAK_ORG_ID, "Default Workspace", true, List.of());
+            var memberTenant = new TenantContext(
+                    t, Tenant.DEFAULT_SLUG, Tenant.DEFAULT_KEYCLOAK_ORG_ID, "Default Workspace", false, List.of());
             var adminController = ctx.getBean(AdminController.class);
             Authentication activeAdminAuth = Authentication.build(
                     "wsadmin",
-                    List.of(KeycloakRolesFinder.ROLE_ADMIN),
+                    List.of(KeycloakRolesFinder.ROLE_USER),
                     Map.of("sub", "old-realm-sub-admin",
                             "preferred_username", "wsadmin",
                             "email", "admin@example.test",
                             "email_verified", true,
-                            "name", "Workspace Admin"));
+                            "name", "Workspace Admin",
+                            KeycloakOrgClaimsParser.ORGANIZATION_CLAIM, Map.of(
+                                    Tenant.DEFAULT_SLUG, Map.of(
+                                            "id", Tenant.DEFAULT_KEYCLOAK_ORG_ID,
+                                            "groups", List.of(KeycloakOrgClaimsParser.DEFAULT_ADMIN_GROUP)))));
 
-            appSettings.setExposeUserEmails(false);
-            assertThat(appSettings.current().exposeUserEmails()).isFalse();
+            appSettings.setExposeUserEmails(t, false);
+            assertThat(appSettings.current(t).exposeUserEmails()).isFalse();
             String dirHidden = http.toBlocking().retrieve(
                     HttpRequest.GET("/api/users/directory?username=alice").bearerAuth(adminApiKey), String.class);
             assertThat(dirHidden).contains("\"username\":\"alice\"").doesNotContain("alice@example.test");
             String profileHidden = http.toBlocking().retrieve(
                     HttpRequest.GET("/api/users/alice").bearerAuth(adminApiKey), String.class);
             assertThat(profileHidden).contains("\"username\":\"alice\"").doesNotContain("alice@example.test");
-            String maskedAdminUsers = adminController.index(activeAdminAuth, HttpRequest.GET("/admin"))
+            String maskedAdminUsers = adminController.index(activeAdminAuth, adminTenant, HttpRequest.GET("/admin"))
                     .getModel().orElseThrow().get("userRows").toString();
             assertThat(maskedAdminUsers).doesNotContain("alice@example.test");
 
-            appSettings.setExposeUserEmails(true);
+            appSettings.setExposeUserEmails(t, true);
             String profileStillHidden = http.toBlocking().retrieve(
                     HttpRequest.GET("/api/users/alice").bearerAuth(adminApiKey), String.class);
             assertThat(profileStillHidden).doesNotContain("alice@example.test");
-            String exposedAdminUsers = adminController.index(activeAdminAuth, HttpRequest.GET("/admin"))
+            String exposedAdminUsers = adminController.index(activeAdminAuth, adminTenant, HttpRequest.GET("/admin"))
                     .getModel().orElseThrow().get("userRows").toString();
             assertThat(exposedAdminUsers).contains("alice@example.test");
-            appSettings.setExposeUserEmails(false);
+            appSettings.setExposeUserEmails(t, false);
 
             // 4. Realm-migration verified-email account linking re-keys Alice's existing row
-            User relinkedAlice = userService.upsert(new UserService.ClaimView(
+            User relinkedAlice = userService.upsert(t, new UserService.ClaimView(
                     "new-realm-sub-alice", "alice", "alice@example.test", true, "Alice Legacy", false));
             assertThat(relinkedAlice.id()).isEqualTo(aliceOriginalId);
             assertThat(relinkedAlice.subject()).isEqualTo("new-realm-sub-alice");
 
             // Unverified email NEVER links to Alice's existing row
-            User unverifiedImpostor = userService.upsert(new UserService.ClaimView(
+            User unverifiedImpostor = userService.upsert(t, new UserService.ClaimView(
                     "unverified-sub-99", "impostor", "alice@example.test", false, "Impostor", false));
             assertThat(unverifiedImpostor.id()).isNotEqualTo(aliceOriginalId);
 
             // Ambiguous verified email shared by 2 accounts NEVER links to either
-            User thirdShared = userService.upsert(new UserService.ClaimView(
+            User thirdShared = userService.upsert(t, new UserService.ClaimView(
                     "dup-sub-3", "dup3", "shared@example.test", true, "Dup Three", false));
-            assertThat(userRepo.findByEmailIgnoreCase("shared@example.test")).hasSize(3);
+            assertThat(userRepo.findByTenantIdAndEmailIgnoreCase(t, "shared@example.test")).hasSize(3);
             assertThat(thirdShared.subject()).isEqualTo("dup-sub-3");
 
-            // 5. CurrentUser fast path: revoked admin claim must NOT serve stale admin=true row
+            // 5. CurrentUser fast path: revoked tenant-admin claim must NOT serve stale admin=true row
             Authentication revokedAdminAuth = Authentication.build(
                     "wsadmin",
-                    List.of(), // ROLE_ADMIN revoked!
+                    List.of(KeycloakRolesFinder.ROLE_USER),
                     Map.of("sub", "old-realm-sub-admin",
                             "preferred_username", "wsadmin",
                             "email", "admin@example.test",
                             "email_verified", true,
-                            "name", "Workspace Admin"));
-            User resolvedAdmin = currentUser.resolve(revokedAdminAuth);
+                            "name", "Workspace Admin",
+                            KeycloakOrgClaimsParser.ORGANIZATION_CLAIM, Map.of(
+                                    Tenant.DEFAULT_SLUG, Map.of(
+                                            "id", Tenant.DEFAULT_KEYCLOAK_ORG_ID,
+                                            "groups", List.of("/members")))));
+            User resolvedAdmin = currentUser.resolve(revokedAdminAuth, memberTenant);
             assertThat(resolvedAdmin.admin()).isFalse();
 
             // Missing immutable `sub` claim fails closed
-            Authentication noSubAuth = Authentication.build("someone", List.of(), Map.of("preferred_username", "someone"));
-            assertThatThrownBy(() -> currentUser.resolve(noSubAuth))
+            Authentication noSubAuth = Authentication.build(
+                    "someone",
+                    List.of(KeycloakRolesFinder.ROLE_USER),
+                    Map.of("preferred_username", "someone",
+                            KeycloakOrgClaimsParser.ORGANIZATION_CLAIM, Map.of(
+                                    Tenant.DEFAULT_SLUG, Map.of(
+                                            "id", Tenant.DEFAULT_KEYCLOAK_ORG_ID,
+                                            "groups", List.of("/members")))));
+            assertThatThrownBy(() -> currentUser.resolve(noSubAuth, memberTenant))
                     .isInstanceOf(UnauthenticatedException.class);
         }
     }

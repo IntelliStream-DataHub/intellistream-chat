@@ -17,6 +17,7 @@
 package ai.intellistream.chat.integration;
 
 import ai.intellistream.chat.domain.ChannelType;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.MessageModerationService;
 import ai.intellistream.chat.moderation.RetentionPurgeScheduler;
@@ -102,13 +103,14 @@ class ConcurrencyQuotaAndRetentionIT {
             var jdbc = ctx.getBean(JdbcOperations.class);
 
             // 1. Concurrent same-subject first-login upsert race (8 threads -> 1 row, zero failures)
+            long t = Tenant.DEFAULT_TENANT_ID;
             try (var pool = Executors.newFixedThreadPool(8)) {
                 var gate = new CountDownLatch(1);
                 List<Future<User>> futures = new ArrayList<>();
                 for (int i = 0; i < 8; i++) {
                     futures.add(pool.submit(() -> {
                         gate.await();
-                        return userService.upsert(new UserService.ClaimView(
+                        return userService.upsert(t, new UserService.ClaimView(
                                 "race-same-sub", "sameuser", "same@example.test", true, "Same User", false));
                     }));
                 }
@@ -131,7 +133,7 @@ class ConcurrencyQuotaAndRetentionIT {
                     int idx = i;
                     futures.add(pool.submit(() -> {
                         gate.await();
-                        return userService.upsert(new UserService.ClaimView(
+                        return userService.upsert(t, new UserService.ClaimView(
                                 "race-sub-" + idx + "abcdef", "racer", "racer" + idx + "@example.test",
                                 true, "Racer " + idx, false));
                     }));
@@ -149,18 +151,19 @@ class ConcurrencyQuotaAndRetentionIT {
                 // Seed an explicit hash-suffixed collision handle so the hash-stability path is
                 // always exercised regardless of thread scheduling during the 8-way race above.
                 txManager.executeWrite(status -> jdbc.prepareStatement(
-                        "INSERT INTO users (subject, username, email, email_verified, display_name, admin, created_at) "
-                                + "VALUES (?, ?, ?, true, ?, false, ?)",
+                        "INSERT INTO users (tenant_id, subject, username, email, email_verified, display_name, admin, created_at) "
+                                + "VALUES (?, ?, ?, ?, true, ?, false, ?)",
                         ps -> {
-                            ps.setString(1, "race-sub-hash-seed");
-                            ps.setString(2, "racer-7f3a2b");
-                            ps.setString(3, "racerhash@example.test");
-                            ps.setString(4, "Racer Hash");
-                            ps.setTimestamp(5, Timestamp.from(Instant.now()));
+                            ps.setLong(1, t);
+                            ps.setString(2, "race-sub-hash-seed");
+                            ps.setString(3, "racer-7f3a2b");
+                            ps.setString(4, "racerhash@example.test");
+                            ps.setString(5, "Racer Hash");
+                            ps.setTimestamp(6, Timestamp.from(Instant.now()));
                             ps.executeUpdate();
                             return null;
                         }));
-                User hashSeeded = userService.requireByUsername("racer-7f3a2b");
+                User hashSeeded = userService.requireByUsername(t, "racer-7f3a2b");
                 firstLoginBySub.put(hashSeeded.subject(), hashSeeded);
 
                 // Second concurrent upsert across all 9 racers (8 raced + 1 hash-seeded):
@@ -171,7 +174,7 @@ class ConcurrencyQuotaAndRetentionIT {
                     User initial = entry.getValue();
                     secondFutures.add(pool.submit(() -> {
                         secondGate.await();
-                        return userService.upsert(new UserService.ClaimView(
+                        return userService.upsert(t, new UserService.ClaimView(
                                 initial.subject(), "racer", initial.email(),
                                 true, initial.displayName() + " v2", false));
                     }));
@@ -186,9 +189,9 @@ class ConcurrencyQuotaAndRetentionIT {
             }
 
             // 3. Concurrent delete accounting: 8 threads deleting the same message credit quota ONCE
-            User uploader = userService.upsert(new UserService.ClaimView(
+            User uploader = userService.upsert(t, new UserService.ClaimView(
                     "quota-sub-1", "quotauser", "quota@example.test", true, "Quota User", false));
-            User admin = userService.upsert(new UserService.ClaimView(
+            User admin = userService.upsert(t, new UserService.ClaimView(
                     "quota-admin-1", "quotaadmin", "qadmin@example.test", true, "Quota Admin", true));
             var ch = channelService.create("Quota Room", "Test", ChannelType.PUBLIC, uploader, false);
 

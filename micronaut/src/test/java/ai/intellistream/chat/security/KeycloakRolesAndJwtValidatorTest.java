@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.security;
 
+import ai.intellistream.chat.domain.Tenant;
 import io.micronaut.security.token.Claims;
 import org.junit.jupiter.api.Test;
 
@@ -29,15 +30,20 @@ import static org.mockito.Mockito.when;
 class KeycloakRolesAndJwtValidatorTest {
 
     @Test
-    void mapsOnlyIchatAdminToRoleAdminAndIgnoresBareKeycloakAdmin() {
+    void mapsPlatformAdminWithoutGrantingGlobalRoleAdminAndIgnoresLegacyIchatAdmin() {
         var finder = new KeycloakRolesFinder();
 
         assertThat(finder.resolveRoles(Map.of("realm_access", Map.of("roles", List.of("admin", "ichat-user")))))
-                .containsExactly("ROLE_USER");
+                .containsExactly(KeycloakRolesFinder.ROLE_USER);
+        // Legacy ichat-admin realm role MUST NOT grant global ROLE_ADMIN in multi-tenant Micronaut;
+        // per-tenant admin is resolved via Keycloak Organization group membership (/workspace-admins).
         assertThat(finder.resolveRoles(Map.of("realm_access", Map.of("roles", List.of("ichat-admin")))))
-                .containsExactly("ROLE_USER", "ROLE_ADMIN");
-        assertThat(new ApiKeyAuthentication(1L, "alice", "sub-alice").getRoles())
-                .containsExactly("ROLE_USER");
+                .containsExactly(KeycloakRolesFinder.ROLE_USER);
+        assertThat(finder.resolveRoles(Map.of("realm_access", Map.of("roles", List.of("ichat-platform-admin")))))
+                .containsExactly(KeycloakRolesFinder.ROLE_USER, KeycloakRolesFinder.ROLE_PLATFORM_ADMIN);
+        assertThat(new ApiKeyAuthentication(
+                Tenant.DEFAULT_TENANT_ID, Tenant.DEFAULT_SLUG, 1L, "alice", "sub-alice").getRoles())
+                .containsExactly(KeycloakRolesFinder.ROLE_USER);
     }
 
     @Test

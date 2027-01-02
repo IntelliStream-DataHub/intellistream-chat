@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.security;
 
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.SuspensionEnforcementFilter;
 import ai.intellistream.chat.moderation.SuspensionRegistry;
@@ -86,7 +87,8 @@ class CsrfAndApiKeyFetcherTest {
 
         MutableHttpRequest<?> apiKeyReq = HttpRequest.POST("/api/channels", "{}")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer ichat_valid");
-        apiKeyReq.setAttribute(SecurityFilter.AUTHENTICATION, new ApiKeyAuthentication(1L, "alice", "sub-alice"));
+        apiKeyReq.setAttribute(SecurityFilter.AUTHENTICATION,
+                new ApiKeyAuthentication(Tenant.DEFAULT_TENANT_ID, Tenant.DEFAULT_SLUG, 1L, "alice", "sub-alice"));
         assertThat(filter.enforceCsrf(apiKeyReq)).isNull();
 
         // Client validator passing alone (before a later validator like exp rejects the JWT) must
@@ -119,9 +121,15 @@ class CsrfAndApiKeyFetcherTest {
         var csrfFilter = new CsrfProtectionFilter();
         assertThat(suspensionFilter.getOrder()).isLessThan(csrfFilter.getOrder());
 
-        var currentUser = new CurrentUser(mock(UserService.class), mock(UserRepository.class));
-        assertThatThrownBy(() -> currentUser.resolve(null))
+        var currentUser = new CurrentUser(mock(UserService.class), mock(UserRepository.class), new KeycloakOrgClaimsParser());
+        var defaultTenant = new TenantContext(
+                Tenant.DEFAULT_TENANT_ID, Tenant.DEFAULT_SLUG, Tenant.DEFAULT_KEYCLOAK_ORG_ID,
+                "Default Workspace", false, List.of());
+        assertThatThrownBy(() -> currentUser.resolve(null, defaultTenant))
                 .isInstanceOf(UnauthenticatedException.class);
+        assertThatThrownBy(() -> currentUser.resolve(
+                Authentication.build("alice", List.of("ROLE_USER")), null))
+                .isInstanceOf(AccessDeniedException.class);
     }
 
     @Test
@@ -162,19 +170,21 @@ class CsrfAndApiKeyFetcherTest {
         CountDownLatch twoInFlight = new CountDownLatch(2);
         CountDownLatch releaseWorkers = new CountDownLatch(1);
         AtomicInteger verifyCalls = new AtomicInteger();
-        var base = User.createNew("sub-1", "alice", "alice@example.test", true, "Alice", false);
-        var owner = new User(1L, base.subject(), base.username(), base.email(), base.emailVerified(),
+        var base = User.createNew(Tenant.DEFAULT_TENANT_ID, "sub-1", "alice", "alice@example.test", true, "Alice", false);
+        var owner = new User(1L, Tenant.DEFAULT_TENANT_ID, base.subject(), base.username(), base.email(), base.emailVerified(),
                 base.displayName(), base.createdAt(), base.theme(), base.tutorialDismissed(),
                 base.zoneId(), base.oidcZoneId(), base.detectedZoneId(), base.hourCycle(), base.dateStyle(),
                 base.zonePromptDismissed(), base.notifyDefault(), base.notifyDmDefault(),
                 base.emailNotifyEnabled(), base.emailNotifyDelayMinutes(), base.emailNotifyRepeatMinutes(),
                 base.avatarStorageKey(), base.avatarContentType(), base.avatarUpdatedAt(),
                 base.lastActiveAt(), base.admin(), base.suspendedAt(), base.suspendedBy(), base.suspensionNote());
+        var tenant = new Tenant(Tenant.DEFAULT_TENANT_ID, Tenant.DEFAULT_KEYCLOAK_ORG_ID, Tenant.DEFAULT_SLUG,
+                "Default Workspace", null, true, base.createdAt(), base.createdAt());
         when(apiKeys.verify(anyString())).thenAnswer(inv -> {
             verifyCalls.incrementAndGet();
             twoInFlight.countDown();
             releaseWorkers.await(5, TimeUnit.SECONDS);
-            return new ApiKeyService.VerifyResult.Valid(null, owner);
+            return new ApiKeyService.VerifyResult.Valid(null, owner, tenant);
         });
 
         ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
@@ -212,7 +222,7 @@ class CsrfAndApiKeyFetcherTest {
             when(apiKeys.verify(anyString())).thenAnswer(inv -> {
                 burstStarted.countDown();
                 burstRelease.await(5, TimeUnit.SECONDS);
-                return new ApiKeyService.VerifyResult.Valid(null, owner);
+                return new ApiKeyService.VerifyResult.Valid(null, owner, tenant);
             });
             var queuingFetcher = new ApiKeyAuthenticationFetcher(apiKeys, new RateLimiter(true), pool, 2, 2000L);
             AtomicInteger burstSuccesses = new AtomicInteger();

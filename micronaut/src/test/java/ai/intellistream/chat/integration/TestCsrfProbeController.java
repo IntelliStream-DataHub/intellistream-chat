@@ -16,6 +16,11 @@
 
 package ai.intellistream.chat.integration;
 
+import ai.intellistream.chat.domain.Tenant;
+import ai.intellistream.chat.security.KeycloakOpenIdAuthenticationMapper;
+import ai.intellistream.chat.security.KeycloakOrgClaimsParser;
+import ai.intellistream.chat.security.KeycloakOrgMembership;
+import ai.intellistream.chat.security.KeycloakRolesFinder;
 import io.micronaut.http.MediaType;
 import io.micronaut.http.annotation.Body;
 import io.micronaut.http.annotation.Controller;
@@ -44,13 +49,23 @@ class TestCsrfProbeController {
                                     @QueryValue(defaultValue = "browseruser") String username,
                                     @QueryValue(defaultValue = "false") boolean admin,
                                     @Nullable @QueryValue String idToken) {
-        var roles = admin ? List.of("ROLE_USER", "ROLE_ADMIN") : List.of("ROLE_USER");
+        var roles = List.of(KeycloakRolesFinder.ROLE_USER);
+        var groups = admin
+                ? List.of(KeycloakOrgClaimsParser.DEFAULT_ADMIN_GROUP)
+                : List.of("/members");
+        var defaultOrg = new KeycloakOrgMembership(
+                Tenant.DEFAULT_KEYCLOAK_ORG_ID, Tenant.DEFAULT_SLUG, groups);
         var attrs = new java.util.HashMap<String, Object>();
         attrs.put("sub", sub);
         attrs.put("preferred_username", username);
         attrs.put("email", username + "@example.test");
         attrs.put("email_verified", Boolean.TRUE);
         attrs.put("name", username);
+        attrs.put(KeycloakOpenIdAuthenticationMapper.ATTR_ORGANIZATIONS, List.of(defaultOrg));
+        attrs.put(KeycloakOrgClaimsParser.ORGANIZATION_CLAIM, Map.of(
+                Tenant.DEFAULT_SLUG, Map.of(
+                        "id", Tenant.DEFAULT_KEYCLOAK_ORG_ID,
+                        "groups", groups)));
         if (idToken != null && !idToken.isBlank()) {
             attrs.put("openIdToken", idToken);
         }

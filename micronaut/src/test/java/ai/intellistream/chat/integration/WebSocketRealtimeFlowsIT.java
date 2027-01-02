@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.integration;
 
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.service.ApiKeyService;
 import ai.intellistream.chat.service.ConversationService;
@@ -90,15 +91,16 @@ class WebSocketRealtimeFlowsIT {
             var conversations = ctx.getBean(ConversationService.class);
             var jsonMapper = ctx.getBean(JsonMapper.class);
 
-            User alice = userService.upsert(new UserService.ClaimView(
+            long t = Tenant.DEFAULT_TENANT_ID;
+            User alice = userService.upsert(t, new UserService.ClaimView(
                     "ws-sub-alice", "alicews", "alicews@example.test", true, "Alice WS", false));
-            User bob = userService.upsert(new UserService.ClaimView(
+            User bob = userService.upsert(t, new UserService.ClaimView(
                     "ws-sub-bob", "bobws", "bobws@example.test", true, "Bob WS", false));
-            User carol = userService.upsert(new UserService.ClaimView(
+            User carol = userService.upsert(t, new UserService.ClaimView(
                     "ws-sub-carol", "carolws", "carolws@example.test", true, "Carol WS", false));
 
-            String aliceTok = apiKeys.create(alice.id(), "ws-alice", 7).rawToken();
-            String bobTok = apiKeys.create(bob.id(), "ws-bob", 7).rawToken();
+            String aliceTok = apiKeys.create(alice, "ws-alice", 7).rawToken();
+            String bobTok = apiKeys.create(bob, "ws-bob", 7).rawToken();
 
             var dm = conversations.directBetween(alice, bob);
             var group = conversations.createGroup("WS Group", alice, List.of(bob, carol));

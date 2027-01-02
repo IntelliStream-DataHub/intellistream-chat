@@ -18,6 +18,7 @@ package ai.intellistream.chat.service;
 
 import ai.intellistream.chat.domain.Channel;
 import ai.intellistream.chat.domain.ChannelType;
+import ai.intellistream.chat.domain.Tenant;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -32,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ChannelAccessCacheTest {
 
     private static Channel channel(long id, ChannelType type) {
-        return new Channel(id, "ch-" + id, "Channel " + id, null, type, 1L, Instant.now(), null, null, null);
+        return new Channel(id, Tenant.DEFAULT_TENANT_ID, "ch-" + id, "Channel " + id, null, type, 1L, Instant.now(), null, null, null);
     }
 
     @Test

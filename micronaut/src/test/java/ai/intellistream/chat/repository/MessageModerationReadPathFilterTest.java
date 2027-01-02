@@ -38,6 +38,7 @@ class MessageModerationReadPathFilterTest {
             "lockIdsByChannel",
             "lockReplyIdsByParentId",
             "findByIdIncludingDeleted",
+            "findByIdAndTenantIdIncludingDeleted",
             "findDeletedIdsByAuthorAfter",
             "softDelete",
             "softDeleteByIds",
