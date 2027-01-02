@@ -1,0 +1,69 @@
+<!--
+  Copyright 2026 IntelliStream AS
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+<!--/*
+  Compact multi-tenant workspace switcher mounted beside the topbar logo. Rendered ONLY when the
+  signed-in user belongs to 2+ Keycloak organizations (hasMultipleTenants == true); single-org
+  users see zero switcher clutter.
+
+  Hover visibility is owned by app.css (.ws-switcher:hover inside @media (hover: hover) with a
+  ::before gap bridge); session-watch.js owns the click/keyboard .is-open pin, Escape/arrow nav,
+  outside-click dismissal, and BroadcastChannel workspace-switch sync on page load.
+*/-->
+<th:block th:fragment="switcher">
+<div class="ws-switcher" id="workspace-switcher"
+     th:if="${hasMultipleTenants == true and availableTenants != null and !availableTenants.isEmpty()}">
+    <button type="button" class="ws-switcher-btn" id="workspace-switcher-btn"
+            aria-haspopup="menu" aria-expanded="false" aria-controls="workspace-switcher-menu"
+            title="Switch workspace" aria-label="Switch workspace">
+        <svg class="icon icon-sm ws-switcher-chevron" aria-hidden="true"><use href="#icon-chevron-down"/></svg>
+    </button>
+    <div class="ws-switcher-menu" id="workspace-switcher-menu" role="menu" aria-label="Switch workspace">
+        <div class="ws-switcher-header">Workspaces</div>
+        <form th:each="t : ${availableTenants}"
+              th:action="@{/workspaces/switch}" method="post"
+              class="ws-switcher-form"
+              th:attr="data-tenant-slug=${t.slug}">
+            <input th:if="${_csrf == null and csrfToken != null}" type="hidden" name="_csrf" th:value="${csrfToken}"/>
+            <input type="hidden" name="tenant" th:value="${t.slug}"/>
+            <button type="submit" class="ws-switcher-item"
+                    role="menuitemradio"
+                    th:classappend="${tenantSlug != null and tenantSlug == t.slug ? 'is-current' : ''}"
+                    th:attr="aria-checked=${tenantSlug != null and tenantSlug == t.slug ? 'true' : 'false'}">
+                <span class="ws-switcher-initial" aria-hidden="true"
+                      th:with="wsLabel=${(t.name != null and !#strings.isEmpty(t.name)) ? t.name : (!#strings.isEmpty(t.slug) ? t.slug : 'W')}"
+                      th:text="${#strings.toUpperCase(#strings.substring(wsLabel, 0, 1))}">W</span>
+                <span class="ws-switcher-info">
+                    <span class="ws-switcher-name" th:text="${t.name}">Workspace</span>
+                    <span class="ws-switcher-meta">
+                        <span class="ws-switcher-slug" th:text="${t.slug}">slug</span>
+                        <span class="ws-switcher-badge" th:if="${t.tenantAdmin}">Admin</span>
+                    </span>
+                </span>
+                <svg class="icon icon-sm ws-switcher-check" aria-hidden="true"><use href="#icon-check"/></svg>
+            </button>
+        </form>
+        <div class="ws-switcher-divider"></div>
+        <a th:href="@{/workspaces}" class="ws-switcher-item ws-switcher-link" role="menuitem">
+            <span class="ws-switcher-name">All workspaces…</span>
+        </a>
+    </div>
+</div>
+</th:block>
+</body>
+</html>

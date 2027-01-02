@@ -1,0 +1,109 @@
+<!--
+  Copyright 2026 IntelliStream AS
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<!doctype html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+    <meta name="theme-color" content="#1e325c"/>
+    <title th:text="${'Workspaces · ' + (appTitle != null ? appTitle : 'IntelliStream Chat')}">Workspaces · IntelliStream Chat</title>
+    <link rel="icon" th:href="${brandingLogoUrl != null ? brandingLogoUrl : (appFaviconUrl != null ? appFaviconUrl : '/img/favicon.svg?v=1')}"/>
+    <link rel="preload" href="/fonts/figtree-latin.woff2?v=1" as="font" type="font/woff2" crossorigin/>
+    <th:block th:replace="~{fragments/assets :: css('app')}"/>
+    <meta name="_csrf" th:if="${_csrf != null or csrfToken != null}"
+          th:content="${_csrf != null ? _csrf.token : csrfToken}"/>
+    <meta name="_csrf_header" th:if="${_csrf != null}" th:content="${_csrf.headerName}"/>
+</head>
+<body class="app workspaces-page" th:attr="data-theme=${me != null ? me.theme : null}">
+
+<th:block th:replace="~{fragments/icon-sprite :: sprite}"/>
+
+<header class="topbar">
+    <div class="topbar-left">
+        <a th:href="@{/workspaces}" class="logo">
+            <th:block th:replace="~{fragments/logo :: mark('logo-mark')}"/>
+            <span class="logo-text" th:text="${appTitle != null ? appTitle : 'IntelliStream Chat'}">IntelliStream Chat</span>
+        </a>
+    </div>
+    <div class="topbar-center"></div>
+    <div class="topbar-right">
+        <a th:if="${tenantSlug != null}" th:href="@{/channels}" class="link-btn">Back to channels</a>
+        <form th:action="@{/logout}" method="post" class="topbar-logout-form">
+            <input th:if="${_csrf == null and csrfToken != null}" type="hidden" name="_csrf" th:value="${csrfToken}"/>
+            <button type="submit" class="link-btn">Sign out</button>
+        </form>
+    </div>
+</header>
+
+<main class="workspaces-content">
+    <div class="workspaces-wrap">
+        <header class="workspaces-header">
+            <h1>
+                <svg class="icon" aria-hidden="true"><use href="#icon-building"/></svg>
+                <span>Choose a workspace</span>
+            </h1>
+            <p class="workspaces-lede">
+                Pick a workspace to open its channels, direct messages, and files.
+            </p>
+        </header>
+
+        <div class="workspace-grid" th:if="${availableTenants != null and !availableTenants.isEmpty()}">
+            <article class="workspace-card"
+                     th:each="t : ${availableTenants}"
+                     th:classappend="${tenantSlug != null and tenantSlug == t.slug ? 'is-current' : ''}">
+                <div class="workspace-card-head">
+                    <span class="workspace-card-icon" aria-hidden="true"
+                          th:with="wsLabel=${(t.name != null and !#strings.isEmpty(t.name)) ? t.name : (!#strings.isEmpty(t.slug) ? t.slug : 'W')}"
+                          th:text="${#strings.toUpperCase(#strings.substring(wsLabel, 0, 1))}">W</span>
+                    <div class="workspace-card-titles">
+                        <h2 class="workspace-card-name" th:text="${t.name}">Workspace Name</h2>
+                        <span class="workspace-card-slug" th:text="${t.slug}">workspace-slug</span>
+                    </div>
+                </div>
+                <div class="workspace-card-badges">
+                    <span class="workspace-role-badge"
+                          th:classappend="${t.tenantAdmin ? 'is-admin' : ''}"
+                          th:text="${t.tenantAdmin ? 'Admin' : 'Member'}">Member</span>
+                    <span class="workspace-current-badge"
+                          th:if="${tenantSlug != null and tenantSlug == t.slug}">Current</span>
+                </div>
+                <form th:action="@{/workspaces/switch}" method="post" class="workspace-card-form"
+                      th:attr="data-tenant-slug=${t.slug}">
+                    <input th:if="${_csrf == null and csrfToken != null}" type="hidden" name="_csrf" th:value="${csrfToken}"/>
+                    <input type="hidden" name="tenant" th:value="${t.slug}"/>
+                    <button type="submit" class="workspace-card-btn"
+                            th:text="${tenantSlug != null and tenantSlug == t.slug ? 'Continue' : 'Open workspace'}">
+                        Open workspace
+                    </button>
+                </form>
+            </article>
+        </div>
+
+        <section class="workspaces-empty" th:if="${availableTenants == null or availableTenants.isEmpty()}">
+            <p>You do not currently belong to any active organization.</p>
+            <div class="workspaces-empty-actions">
+                <a class="btn" th:href="@{/oauth2/authorization/keycloak}">Refresh access</a>
+                <form th:action="@{/logout}" method="post" class="inline-action-form">
+                    <input th:if="${_csrf == null and csrfToken != null}" type="hidden" name="_csrf" th:value="${csrfToken}"/>
+                    <button type="submit" class="btn btn-secondary">Sign out</button>
+                </form>
+            </div>
+        </section>
+    </div>
+</main>
+
+</body>
+</html>

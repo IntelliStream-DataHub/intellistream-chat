@@ -26,10 +26,12 @@ export const meta = (name) =>
 export const csrfToken = meta('_csrf');
 export const csrfHeader = meta('_csrf_header');
 export const activeChannelId = meta('active-channel-id') || null;
+export const tenantSlug = meta('me-tenant-slug');
 
 export const headers = (extra) => {
     const h = Object.assign({ 'Content-Type': 'application/json' }, extra || {});
     if (csrfToken && csrfHeader) h[csrfHeader] = csrfToken;
+    if (tenantSlug && !h['X-Tenant']) h['X-Tenant'] = tenantSlug;
     return h;
 };
 

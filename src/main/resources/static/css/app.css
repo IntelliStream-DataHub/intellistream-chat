@@ -6760,3 +6760,341 @@ body.sidebar-open .sidebar-toggle-bar:nth-child(3) { transform: translateY(-6px)
   grid-column: 2;
   grid-row: 1 / span 2;
 }
+
+/* ===========================================================
+   Multi-tenant workspace switcher, /workspaces picker, and
+   /no-workspace fail-closed landing state
+   =========================================================== */
+
+/* Topbar workspace switcher: CSS :hover inside @media (hover: hover) with a transparent
+   ::before bridge across the 6px gap, plus .is-open click-pin (same pattern as .me-menu). */
+.ws-switcher {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+.ws-switcher-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--sb-text);
+  cursor: pointer;
+  transition: background-color 0.12s, border-color 0.12s;
+}
+.ws-switcher-btn:hover,
+.ws-switcher-btn:focus-visible {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: var(--sb-text);
+  outline: none;
+}
+.ws-switcher-menu {
+  display: none;
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 240px;
+  max-width: min(320px, calc(100vw - 1.5rem));
+  padding: 4px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-3);
+  z-index: 1000;
+}
+.ws-switcher-menu::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  height: 6px;
+}
+.ws-switcher.is-open .ws-switcher-menu { display: block; }
+@media (hover: hover) {
+  .ws-switcher:hover .ws-switcher-menu { display: block; }
+}
+.ws-switcher-header {
+  padding: 4px 8px 6px;
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.ws-switcher-form {
+  margin: 0;
+}
+.ws-switcher-item {
+  display: grid;
+  grid-template-columns: 28px 1fr auto;
+  column-gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px;
+  background: none;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.1s;
+}
+/* Restate color: inherit so global button:hover / a:hover never turn menu rows white-on-white. */
+.ws-switcher-item:hover,
+.ws-switcher-item:focus {
+  background: var(--hover);
+  color: inherit;
+  outline: none;
+}
+.ws-switcher-initial {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--sb-bg);
+  color: var(--sb-text);
+  font-size: var(--fs-sm);
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.ws-switcher-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ws-switcher-name {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws-switcher-item.is-current .ws-switcher-name {
+  font-weight: 700;
+}
+.ws-switcher-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.ws-switcher-slug {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws-switcher-badge {
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.05rem 0.35rem;
+  border-radius: var(--radius-full);
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+}
+.ws-switcher-check {
+  color: var(--accent-fg);
+  visibility: hidden;
+}
+.ws-switcher-item.is-current .ws-switcher-check {
+  visibility: visible;
+}
+.ws-switcher-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
+}
+.ws-switcher-link {
+  grid-template-columns: 1fr;
+}
+
+/* /workspaces picker page */
+.workspaces-page {
+  background: var(--sb-bg);
+}
+.topbar-logout-form,
+.inline-action-form {
+  display: inline;
+  margin: 0;
+}
+.workspaces-content {
+  background: var(--bg);
+  color: var(--text);
+  margin: 0 var(--chrome-gap) var(--chrome-gap);
+  border-radius: var(--radius-lg);
+  overflow-y: auto;
+  padding: 2.5rem 1.5rem;
+}
+.workspaces-wrap {
+  max-width: 820px;
+  margin: 0 auto;
+}
+.workspaces-header h1 {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0 0 0.5rem;
+  font-size: var(--fs-xl);
+}
+.workspaces-lede {
+  margin: 0 0 1.75rem;
+  color: var(--muted);
+  font-size: var(--fs-base);
+  line-height: 1.5;
+}
+.workspace-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 1rem;
+}
+.workspace-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  padding: 1.15rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-1);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.workspace-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-2);
+}
+.workspace-card.is-current {
+  border-color: var(--accent);
+}
+.workspace-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+}
+.workspace-card-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  background: var(--sb-bg);
+  color: var(--sb-text);
+  font-size: var(--fs-lg);
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.workspace-card-titles {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.workspace-card-name {
+  margin: 0;
+  font-size: var(--fs-base);
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.workspace-card-slug {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.workspace-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.workspace-role-badge,
+.workspace-current-badge {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  padding: 0.12rem 0.5rem;
+  border-radius: var(--radius-full);
+}
+.workspace-role-badge {
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.workspace-role-badge.is-admin {
+  background: var(--accent-soft);
+  color: var(--accent-fg);
+}
+.workspace-current-badge {
+  background: var(--panel-3);
+  color: var(--text);
+}
+.workspace-card-form {
+  margin: auto 0 0;
+}
+.workspace-card-btn {
+  width: 100%;
+  padding: 0.5rem 0.9rem;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--accent-on);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.workspace-card-btn:hover {
+  background: var(--accent-2);
+  color: var(--accent-on);
+}
+.workspaces-empty {
+  padding: 2rem 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--panel-2);
+  text-align: center;
+}
+.workspaces-empty-actions {
+  display: flex;
+  gap: 0.75rem;
+  justify-content: center;
+  flex-wrap: wrap;
+  margin-top: 1.25rem;
+}
+.workspaces-empty .btn-secondary {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+}
+.workspaces-empty .btn-secondary:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* /no-workspace fail-closed landing state */
+.no-workspace-detail {
+  max-width: 34rem;
+  margin: 0.85rem auto 0;
+}
+.no-workspace-actions {
+  display: flex;
+  gap: 0.8rem;
+  justify-content: center;
+  flex-wrap: wrap;
+  margin-top: 2rem;
+}
+.no-workspace-actions .btn {
+  padding: 0.7rem 1.4rem;
+  font-size: var(--fs-base);
+}

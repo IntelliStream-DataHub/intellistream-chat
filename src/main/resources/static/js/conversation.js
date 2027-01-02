@@ -31,6 +31,7 @@
   const csrfToken = meta('_csrf');
   const csrfHeader = meta('_csrf_header');
   const myUsername = meta('me-username');
+  const tenantSlug = window.ChatKit?.tenantSlug ? window.ChatKit.tenantSlug() : meta('me-tenant-slug');
   const isAdmin = meta('me-is-admin') === 'true';
   const conversationId = meta('active-conversation-id');
   const lastReadAt = meta('conversation-last-read-at');
@@ -45,6 +46,7 @@
   const headers = () => {
     const h = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
     if (csrfToken && csrfHeader) h[csrfHeader] = csrfToken;
+    if (tenantSlug) h['X-Tenant'] = tenantSlug;
     return h;
   };
 

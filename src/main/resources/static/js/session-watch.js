@@ -43,6 +43,8 @@ window.ChatSession = (function () {
   'use strict';
 
   const POLL_MS = 60 * 1000;
+  const SESSION_CHANNEL = 'ichat-session';
+  const SWITCHER_ITEM_SELECTOR = '[role="menuitem"], [role="menuitemradio"]';
 
   const meta = (name) => document.querySelector('meta[name="' + name + '"]')?.content || '';
 
@@ -50,9 +52,16 @@ window.ChatSession = (function () {
   // an account switch in another tab — is just as stale as no session, and reads as "still signed
   // in" to anything that only checks a boolean.
   const pageUser = meta('me-username');
+  // Which workspace (tenant) this tab was rendered for. Empty in legacy single-tenant Spring Boot
+  // mode, in which case all multi-tenant hooks below stay complete no-ops.
+  const pageTenant = meta('me-tenant-slug');
+  const pageTenantName = meta('me-tenant-name');
+
+  const rawFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
 
   let timer = null;
   let announced = false;
+  let sessionBc = null;
 
   // ---------- The bar ----------
 
@@ -77,7 +86,13 @@ window.ChatSession = (function () {
     const text = document.createElement('p');
     text.className = 'session-lost-text';
     const strong = document.createElement('strong');
-    if (kind === 'switched') {
+    if (kind === 'tenant-switched') {
+      strong.textContent = 'You switched workspaces.';
+      const shown = pageTenantName || pageTenant;
+      text.append(strong, document.createTextNode(
+          ' This tab is still showing ' + (shown ? shown + '’s' : 'another workspace’s')
+          + ' view. Reload to open the active workspace.'));
+    } else if (kind === 'switched') {
       strong.textContent = 'You are signed in as someone else.';
       text.append(strong, document.createTextNode(
           ' This tab is still showing ' + (pageUser ? '@' + pageUser + '’s' : 'another account’s')
@@ -93,7 +108,14 @@ window.ChatSession = (function () {
     button.type = 'button';
     button.className = 'session-lost-reload';
     button.textContent = 'Reload';
-    button.addEventListener('click', () => window.location.reload());
+    button.addEventListener('click', () => {
+      if (kind === 'tenant-switched') {
+        // Navigate to /channels rather than reloading a channel/DM ID that only exists in the old workspace.
+        window.location.assign('/channels');
+      } else {
+        window.location.reload();
+      }
+    });
 
     bar.append(text, button);
     document.body.classList.add('has-session-lost');
@@ -103,6 +125,185 @@ window.ChatSession = (function () {
     button.focus({ preventScroll: true });
   };
 
+  // ---------- Multi-tenant stale-tab guard ----------
+
+  const notifyTenantSwitch = (nextSlug) => {
+    if (typeof BroadcastChannel !== 'function') return;
+    try {
+      const bc = new BroadcastChannel(SESSION_CHANNEL);
+      bc.postMessage({ type: 'tenant-switch', tenantSlug: nextSlug || '' });
+      bc.close();
+    } catch (_) { /* ignore */ }
+  };
+
+  const handleTenantConflict = async (res) => {
+    if (!res || res.status !== 409) return false;
+    try {
+      const body = typeof res.clone === 'function' ? await res.clone().json() : await res.json();
+      if (body && body.code === 'tenant_switched') {
+        announce('tenant-switched');
+        return true;
+      }
+    } catch (_) { /* non-JSON 409 */ }
+    return false;
+  };
+
+  // When a tenant slug is present on the page, attach X-Tenant automatically on every same-origin
+  // /api/** fetch (except /api/session) and surface 409 tenant_switched responses immediately.
+  // Completely skipped when me-tenant-slug is absent (single-tenant Spring Boot).
+  if (pageTenant && rawFetch) {
+    const isTenantApiUrl = (input) => {
+      let rawUrl = '';
+      if (typeof input === 'string') rawUrl = input;
+      else if (input instanceof URL) rawUrl = input.href;
+      else if (input && typeof input.url === 'string') rawUrl = input.url;
+      if (!rawUrl) return false;
+      try {
+        const baseOrigin = (window.location && window.location.origin) ? window.location.origin : '';
+        if (!baseOrigin) return false;
+        const parsed = new URL(rawUrl, baseOrigin);
+        if (parsed.origin !== baseOrigin) return false;
+        if (parsed.pathname === '/api/session') return false;
+        return parsed.pathname === '/api' || parsed.pathname.startsWith('/api/');
+      } catch (_) {
+        return false;
+      }
+    };
+
+    window.fetch = function (input, init) {
+      if (!isTenantApiUrl(input)) {
+        return rawFetch(input, init);
+      }
+      const nextInit = init ? Object.assign({}, init) : {};
+      const baseHeaders = nextInit.headers !== undefined
+          ? nextInit.headers
+          : (typeof Request === 'function' && input instanceof Request ? input.headers : undefined);
+      const hdrs = new Headers(baseHeaders || undefined);
+      if (!hdrs.has('X-Tenant')) {
+        hdrs.set('X-Tenant', pageTenant);
+      }
+      nextInit.headers = hdrs;
+      return rawFetch(input, nextInit).then((res) => {
+        if (res && res.status === 409) {
+          handleTenantConflict(res);
+        }
+        return res;
+      });
+    };
+  }
+
+  if (pageTenant && typeof BroadcastChannel === 'function') {
+    try {
+      sessionBc = new BroadcastChannel(SESSION_CHANNEL);
+      sessionBc.onmessage = (e) => {
+        const data = e && e.data;
+        if (!data || typeof data !== 'object') return;
+        if (data.type === 'tenant-switch' || data.type === 'workspace-switched') {
+          if (!data.tenantSlug || data.tenantSlug !== pageTenant) {
+            // Treat cross-tab broadcasts as a hint and verify against /api/session so a
+            // slow-loading tab from a previous workspace can never lock out the active workspace.
+            check();
+          }
+        }
+      };
+      // Announce the active workspace only after the server has actually rendered a page in it.
+      // Same-tenant tabs ignore this message, while any stale tab still open in a previous
+      // workspace (whether switched via the topbar dropdown or via /workspaces) is notified
+      // without risking false positives from failed switch POSTs.
+      sessionBc.postMessage({ type: 'tenant-switch', tenantSlug: pageTenant });
+    } catch (_) { /* ignore */ }
+  }
+
+  // ---------- Workspace switcher dropdown (click-pin + keyboard + BroadcastChannel) ----------
+
+  const wireWorkspaceSwitcher = () => {
+    const wrap = document.getElementById('workspace-switcher');
+    const btn = document.getElementById('workspace-switcher-btn');
+    const menu = document.getElementById('workspace-switcher-menu');
+    if (!wrap || !btn || !menu || wrap.dataset.wsWired) return;
+    wrap.dataset.wsWired = '1';
+
+    let focusedIdx = -1;
+    const hoverCapable = !window.matchMedia || window.matchMedia('(hover: hover)').matches;
+    const menuItems = () => Array.from(menu.querySelectorAll(SWITCHER_ITEM_SELECTOR));
+    const isShown = () => wrap.classList.contains('is-open') || (hoverCapable && wrap.matches(':hover'));
+
+    const open = (focusFirst) => {
+      wrap.classList.add('is-open');
+      btn.setAttribute('aria-expanded', 'true');
+      if (focusFirst) focusAt(0);
+    };
+
+    const close = (refocusBtn) => {
+      wrap.classList.remove('is-open');
+      btn.setAttribute('aria-expanded', 'false');
+      focusedIdx = -1;
+      if (refocusBtn) btn.focus();
+    };
+
+    const focusAt = (idx) => {
+      const list = menuItems();
+      if (!list.length) return;
+      focusedIdx = (idx + list.length) % list.length;
+      list[focusedIdx].focus();
+    };
+
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (wrap.classList.contains('is-open')) close(false);
+      else open(false);
+    });
+
+    btn.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        open(true);
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (wrap.classList.contains('is-open')) close(false);
+        else open(true);
+      }
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!wrap.classList.contains('is-open')) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target && wrap.contains(target)) return;
+      close(false);
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (!isShown()) return;
+      if (e.key === 'Escape') {
+        const wasPinned = wrap.classList.contains('is-open');
+        if (!wasPinned) return;
+        e.preventDefault();
+        close(true);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        focusAt(focusedIdx + 1);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        focusAt(focusedIdx - 1);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        focusAt(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        focusAt(menuItems().length - 1);
+      }
+    });
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', wireWorkspaceSwitcher);
+  } else {
+    wireWorkspaceSwitcher();
+  }
+
   // ---------- The probe ----------
 
   /**
@@ -110,10 +311,10 @@ window.ChatSession = (function () {
    * could not tell — which is treated as "no news", never as a lost session.
    */
   const check = async () => {
-    if (announced) return false;
+    if (announced || !rawFetch) return false;
     let status;
     try {
-      const res = await fetch('/api/session', {
+      const res = await rawFetch('/api/session', {
         credentials: 'same-origin',
         headers: { Accept: 'application/json' },
         cache: 'no-store',
@@ -132,6 +333,16 @@ window.ChatSession = (function () {
     if (pageUser && status.username && status.username !== pageUser) {
       announce('switched');
       return false;
+    }
+    if (pageTenant) {
+      if (status.hasTenant === false) {
+        announce('tenant-switched');
+        return false;
+      }
+      if (status.tenantSlug && status.tenantSlug !== pageTenant) {
+        announce('tenant-switched');
+        return false;
+      }
     }
     return true;
   };
@@ -166,5 +377,11 @@ window.ChatSession = (function () {
 
   if (document.visibilityState === 'visible') start();
 
-  return { check: check, announce: announce, stop: stop };
+  return {
+    check: check,
+    announce: announce,
+    stop: stop,
+    notifyTenantSwitch: notifyTenantSwitch,
+    handleTenantConflict: handleTenantConflict,
+  };
 })();

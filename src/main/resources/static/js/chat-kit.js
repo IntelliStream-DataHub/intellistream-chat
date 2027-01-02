@@ -82,6 +82,22 @@
     return (u === 0 ? v : v.toFixed(1)) + ' ' + units[u];
   };
 
+  // ---------- Multi-tenant helpers ----------
+  /** Active workspace slug rendered into the page (empty in legacy single-tenant mode). */
+  const tenantSlug = () => document.querySelector('meta[name="me-tenant-slug"]')?.content || '';
+
+  /**
+   * Inspects an HTTP 409 response for `{code: "tenant_switched"}` and triggers the non-dismissible
+   * workspace-switched reload banner via ChatSession. Safe no-op when status !== 409 or single-tenant.
+   */
+  const handleTenantSwitched = (res) => {
+    if (!res || res.status !== 409) return Promise.resolve(false);
+    if (window.ChatSession && typeof window.ChatSession.handleTenantConflict === 'function') {
+      return window.ChatSession.handleTenantConflict(res);
+    }
+    return Promise.resolve(false);
+  };
+
   // ---------- Attachment upload with progress ----------
   // fetch() has no upload-progress event, so a large file used to sit in the composer with no sign
   // that anything was happening. XHR does, so the attachment uploaders on both pages go through
@@ -92,7 +108,13 @@
     const xhr = new XMLHttpRequest();
     const promise = new Promise((resolve, reject) => {
       xhr.open('POST', url);
-      for (const [k, v] of Object.entries(headers || {})) xhr.setRequestHeader(k, v);
+      let hasTenantHeader = false;
+      for (const [k, v] of Object.entries(headers || {})) {
+        if (k.toLowerCase() === 'x-tenant') hasTenantHeader = true;
+        xhr.setRequestHeader(k, v);
+      }
+      const slug = tenantSlug();
+      if (slug && !hasTenantHeader) xhr.setRequestHeader('X-Tenant', slug);
       if (onProgress) {
         xhr.upload.addEventListener('progress', (e) => {
           onProgress(e.loaded, e.lengthComputable ? e.total : file.size);
@@ -100,6 +122,14 @@
       }
       xhr.addEventListener('load', () => {
         const text = xhr.responseText;
+        if (xhr.status === 409) {
+          try {
+            const parsed = JSON.parse(text);
+            if (parsed && parsed.code === 'tenant_switched') {
+              window.ChatSession?.announce?.('tenant-switched');
+            }
+          } catch (_) { /* non-JSON 409 */ }
+        }
         resolve({
           ok: xhr.status >= 200 && xhr.status < 300,
           status: xhr.status,
@@ -444,8 +474,10 @@
   const csrfHeaders = () => {
     const token = document.querySelector('meta[name="_csrf"]')?.content;
     const header = document.querySelector('meta[name="_csrf_header"]')?.content;
+    const slug = tenantSlug();
     const h = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
     if (token && header) h[header] = token;
+    if (slug) h['X-Tenant'] = slug;
     return h;
   };
 
@@ -2513,6 +2545,8 @@
 
   // ---------- Public surface ----------
   window.ChatKit = {
+    tenantSlug,
+    handleTenantSwitched,
     bumpConversationUnread,
     wirePopover,
     buildThreadIndicator,

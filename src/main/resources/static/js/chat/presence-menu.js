@@ -223,8 +223,19 @@ function buildMenu() {
     secretsLink.innerHTML = '<span class="presence-menu-label">Share a secret</span>';
     menu.appendChild(secretsLink);
 
-    // Admin console — only for workspace admins (realm role ichat-admin → ROLE_ADMIN;
-    // the me-is-workspace-admin meta is emitted via sec:authorize on every page).
+    // Switch workspace — offered only when the user belongs to multiple workspaces (i.e. when
+    // the topbar workspace switcher is rendered). Handy on mobile and keyboard nav alike.
+    if (document.getElementById('workspace-switcher')) {
+        const wsLink = document.createElement('a');
+        wsLink.className = 'presence-menu-item presence-menu-link';
+        wsLink.setAttribute('role', 'menuitem');
+        wsLink.href = '/workspaces';
+        wsLink.innerHTML = '<span class="presence-menu-label">Switch workspace</span>';
+        menu.appendChild(wsLink);
+    }
+
+    // Admin console — only for workspace admins (organization admin group in multi-tenant mode,
+    // or realm role ichat-admin in legacy single-tenant mode; emitted as me-is-workspace-admin).
     if (document.querySelector('meta[name="me-is-workspace-admin"]')?.content === 'true') {
         const adminLink = document.createElement('a');
         adminLink.className = 'presence-menu-item presence-menu-link';
