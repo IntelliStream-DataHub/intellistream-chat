@@ -21,6 +21,7 @@ import ai.intellistream.chat.domain.ConversationMember;
 import ai.intellistream.chat.domain.ConversationType;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.AccessDeniedException;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.MarkdownRenderer;
 import ai.intellistream.chat.service.UserService;
@@ -43,7 +44,8 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 
 /**
- * 1:1 WebRTC call signalling, authorisation, timeout teardown, and conversation archive notes.
+ * 1:1 WebRTC call signalling, authorisation, timeout teardown, and conversation archive notes,
+ * routed strictly by tenant-scoped {@code userId} and verified against {@code tenantId}.
  */
 @Singleton
 public class CallService {
@@ -96,44 +98,55 @@ public class CallService {
         if (!properties.isConfigured()) {
             throw new CallsUnavailableException();
         }
+        if (caller.id() == null || caller.tenantId() == null) {
+            throw new CallsUnavailableException();
+        }
         var conversation = conversations.requireById(conversationId);
         var callee = requireCallable(conversation, caller);
 
         Call call;
         try {
-            call = registry.invite(conversationId, caller.username(), callee.username(), media, callerSession);
+            call = registry.invite(caller.tenantId(), conversationId,
+                    caller.id(), caller.username(),
+                    callee.id(), callee.username(),
+                    media, callerSession);
         } catch (CallBusyException e) {
-            send(caller.username(), CallEvent.busy(e.getUsername(), displayName(
-                    e.getUsername().equals(caller.username()) ? caller : callee)));
+            send(caller.id(), CallEvent.busy(e.getUsername(), displayName(
+                    e.getUserId() == caller.id() ? caller : callee)));
             return;
         }
 
-        send(callee.username(), CallEvent.invite(call, displayName(caller)));
-        send(caller.username(), CallEvent.ringing(call, displayName(callee)));
+        send(callee.id(), CallEvent.invite(call, displayName(caller)));
+        send(caller.id(), CallEvent.ringing(call, displayName(callee)));
     }
 
     public void accept(String callId, User callee, @Nullable String calleeSession) {
-        registry.accept(callId, callee.username(), calleeSession).ifPresent(call -> {
-            send(call.caller(), CallEvent.accepted(call));
-            send(call.callee(), CallEvent.accepted(call));
+        if (callee.id() == null || callee.tenantId() == null) return;
+        registry.accept(callee.tenantId(), callId, callee.id(), calleeSession).ifPresent(call -> {
+            send(call.callerUserId(), CallEvent.accepted(call));
+            send(call.calleeUserId(), CallEvent.accepted(call));
         });
     }
 
     public void hangUp(String callId, User actor, CallEndReason reason) {
-        registry.end(callId, actor.username(), reason).ifPresent(this::finish);
+        if (actor.id() == null || actor.tenantId() == null) return;
+        registry.end(actor.tenantId(), callId, actor.id(), reason).ifPresent(this::finish);
     }
 
     public void signal(String callId, User from, String kind, @Nullable JsonNode payload) {
         if (payload == null || exceedsSize(payload, MAX_SIGNAL_CHARS)) {
             throw new IllegalArgumentException("Signal payload missing or too large");
         }
-        var call = registry.find(callId).orElse(null);
-        if (call == null) return;
-        var peer = call.peerOf(from.username());
-        if (peer == null) {
+        if (from.id() == null || from.tenantId() == null) {
             throw new AccessDeniedException("Not a participant in this call");
         }
-        send(peer, CallEvent.signal(callId, from.username(), kind, payload));
+        var call = registry.find(from.tenantId(), callId).orElse(null);
+        if (call == null) return;
+        var peerUserId = call.peerUserIdOf(from.id());
+        if (peerUserId == null) {
+            throw new AccessDeniedException("Not a participant in this call");
+        }
+        send(peerUserId, CallEvent.signal(callId, from.username(), kind, payload));
     }
 
     private static boolean exceedsSize(JsonNode node, int maxChars) {
@@ -196,16 +209,16 @@ public class CallService {
         log.info("Ending {} live call(s) for shutdown", live.size());
         for (var call : live) {
             registry.end(call.id(), null, CallEndReason.DISCONNECTED).ifPresent(ended -> {
-                send(ended.caller(), CallEvent.ended(ended, CallEndReason.DISCONNECTED));
-                send(ended.callee(), CallEvent.ended(ended, CallEndReason.DISCONNECTED));
+                send(ended.callerUserId(), CallEvent.ended(ended, CallEndReason.DISCONNECTED));
+                send(ended.calleeUserId(), CallEvent.ended(ended, CallEndReason.DISCONNECTED));
             });
         }
     }
 
     private void finish(Call call) {
         CallEndReason reason = call.endReason() != null ? call.endReason() : CallEndReason.HANGUP;
-        send(call.caller(), CallEvent.ended(call, reason));
-        send(call.callee(), CallEvent.ended(call, reason));
+        send(call.callerUserId(), CallEvent.ended(call, reason));
+        send(call.calleeUserId(), CallEvent.ended(call, reason));
         try {
             archive(call);
         } catch (RuntimeException e) {
@@ -215,7 +228,7 @@ public class CallService {
 
     private void archive(Call call) {
         var conversation = conversations.requireById(call.conversationId());
-        var author = users.requireByUsername(call.caller());
+        var author = users.requireById(call.callerUserId());
         var body = call.answeredAt() != null
                 ? "_" + label(call.media()) + " · " + humanDuration(call.talkTime()) + "_"
                 : "_Missed " + label(call.media()).toLowerCase(Locale.ROOT) + "_";
@@ -240,6 +253,9 @@ public class CallService {
     }
 
     private User requireCallable(Conversation conversation, User caller) {
+        if (!caller.tenantId().equals(conversation.tenantId())) {
+            throw new ResourceNotFoundException("Conversation not found: " + conversation.id());
+        }
         conversations.requireMember(conversation, caller);
         if (conversation.type() != ConversationType.DIRECT) {
             throw new CallsUnavailableException();
@@ -253,14 +269,14 @@ public class CallService {
         }
         var usersById = users.findByIdMap(memberIds);
         var peer = usersById.get(memberIds.getFirst());
-        if (peer == null) {
+        if (peer == null || peer.id() == null || !caller.tenantId().equals(peer.tenantId())) {
             throw new CallsUnavailableException();
         }
         return peer;
     }
 
-    private void send(String username, CallEvent event) {
-        wsHub.sendToUsername(username, CALLS_USER_QUEUE, event);
+    private void send(long userId, CallEvent event) {
+        wsHub.sendToUser(userId, CALLS_USER_QUEUE, event);
     }
 
     private static String displayName(User user) {

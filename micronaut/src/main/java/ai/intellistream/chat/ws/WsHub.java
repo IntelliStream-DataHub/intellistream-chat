@@ -41,14 +41,28 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 
 /**
- * High-throughput, O(1) Netty WebSocket session and subscription hub replacing Spring's STOMP
- * simple broker, {@code DefaultSubscriptionRegistry}, {@code SimpUserRegistry},
+ * High-throughput, O(1), tenant-isolated Netty WebSocket session and subscription hub replacing
+ * Spring's STOMP simple broker, {@code DefaultSubscriptionRegistry}, {@code SimpUserRegistry},
  * {@code SuspendedSessionEvictor}, and STOMP subscription revokers in a single compact registry.
  *
+ * <p>Tenant isolation invariants:
+ * <ul>
+ *   <li>Every {@link WsClient} is pinned to a single {@code tenantId} and tenant-scoped
+ *       {@code userId}. There is NO global username index.</li>
+ *   <li>Tenant-wide open topics ({@code /topic/presence}, {@code /topic/users}) are internally
+ *       partitioned under {@code tenant:{tenantId}:{dest}} and can ONLY be published via
+ *       {@link #broadcastToTenant(long, String, Object)} — calling unscoped {@link #broadcast} on
+ *       them fails fast.</li>
+ *   <li>All user-queue deliveries route strictly by tenant-scoped {@code userId} via
+ *       {@link #sendToUser}, {@link #sendToUserIds}, and {@link #sendRawJsonToUserIds}, preserving
+ *       zero-copy pooled direct {@link ByteBuf} fan-out.</li>
+ * </ul>
+ *
  * <p>Back-pressure semantics: when a client exceeds Netty's 512 KiB write-buffer watermark on any
- * durable destination (anything other than ephemeral {@code /typing}), the server unregisters and
- * closes the socket with {@link #SLOW_CONSUMER_CLOSE} (1013) so the client detects disconnect,
- * reconnects, and runs its missed-message backfill rather than silently losing messages.
+ * durable destination (anything other than ephemeral {@code /typing} or {@code /topic/presence}),
+ * the server unregisters and closes the socket with {@link #SLOW_CONSUMER_CLOSE} (1013) so the
+ * client detects disconnect, reconnects, and runs its missed-message backfill rather than silently
+ * losing messages.
  */
 @Singleton
 public class WsHub {
@@ -59,6 +73,10 @@ public class WsHub {
     public static final CloseReason IDLE_TIMEOUT_CLOSE = new CloseReason(1001, "Idle timeout");
     static final long READ_IDLE_TIMEOUT_NANOS = Duration.ofSeconds(75).toNanos();
 
+    public static final Set<String> TENANT_SCOPED_OPEN_TOPICS = Set.of(
+            "/topic/presence",
+            "/topic/users");
+
     private final JsonMapper jsonMapper;
     private final @Nullable PresenceTracker presenceTracker;
     private volatile @Nullable Consumer<WsClient> offlineListener;
@@ -66,7 +84,7 @@ public class WsHub {
 
     private final ConcurrentHashMap<String, WsClient> clientsBySessionId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Set<WsClient>> clientsByUserId = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Long> userIdByUsername = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Set<WsClient>> clientsByTenant = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Set<WsClient>> subscribersByDest = new ConcurrentHashMap<>();
     private final AtomicLong revocationVersion = new AtomicLong();
     private final LongAdder droppedSlowConsumerFrames = new LongAdder();
@@ -106,6 +124,13 @@ public class WsHub {
                 return false;
             }
             clientsBySessionId.put(client.sessionId(), client);
+            clientsByTenant.compute(client.tenantId(), (tid, set) -> {
+                if (set == null) {
+                    set = ConcurrentHashMap.newKeySet(4);
+                }
+                set.add(client);
+                return set;
+            });
             if (client.userId() >= 0) {
                 clientsByUserId.compute(client.userId(), (uid, set) -> {
                     if (set == null) {
@@ -114,12 +139,11 @@ public class WsHub {
                     set.add(client);
                     return set;
                 });
-                if (client.username() != null && !client.username().isBlank()) {
-                    userIdByUsername.put(client.username(), client.userId());
-                }
             }
             return presenceTracker != null
-                    && presenceTracker.connect(client.username(), client.sessionId(), client.lastInputAt());
+                    && presenceTracker.connect(
+                            client.tenantId(), client.userId(), client.username(),
+                            client.sessionId(), client.lastInputAt());
         }
     }
 
@@ -134,24 +158,27 @@ public class WsHub {
         boolean wentOffline;
         synchronized (client) {
             removed = clientsBySessionId.remove(client.sessionId(), client);
+            clientsByTenant.computeIfPresent(client.tenantId(), (tid, set) -> {
+                set.remove(client);
+                return set.isEmpty() ? null : set;
+            });
             if (client.userId() >= 0) {
                 clientsByUserId.computeIfPresent(client.userId(), (uid, set) -> {
                     set.remove(client);
-                    if (set.isEmpty()) {
-                        if (client.username() != null) {
-                            userIdByUsername.remove(client.username(), uid);
-                        }
-                        return null;
-                    }
-                    return set;
+                    return set.isEmpty() ? null : set;
                 });
             }
             Set<String> drained = client.markClosedAndDrainDestinations();
             for (String dest : drained) {
                 removeSubscriber(dest, client);
             }
-            wentOffline = presenceTracker != null
-                    && presenceTracker.disconnect(client.username(), client.sessionId());
+            String offlineName = presenceTracker == null ? null
+                    : presenceTracker.disconnectReturningUsername(
+                            client.tenantId(), client.userId(), client.username(), client.sessionId());
+            wentOffline = offlineName != null;
+            if (wentOffline) {
+                client.setOfflineUsername(offlineName);
+            }
         }
         if (removed) {
             var closedListener = sessionClosedListener;
@@ -181,11 +208,13 @@ public class WsHub {
     }
 
     /**
-     * Subscribes {@code client} to {@code internalDest} under {@code subId}, enforcing the
-     * per-session active subscription cap and synchronizing against concurrent close/untrack so
-     * hub state and per-client state can never diverge.
+     * Subscribes {@code client} to {@code dest} under {@code subId}, enforcing the per-session
+     * active subscription cap, automatically partitioning tenant-wide open topics by
+     * {@code client.tenantId()}, and synchronizing against concurrent close/untrack so hub state
+     * and per-client state can never diverge.
      */
-    public WsClient.TrackStatus subscribe(WsClient client, String subId, String internalDest) {
+    public WsClient.TrackStatus subscribe(WsClient client, String subId, String dest) {
+        String internalDest = resolveInternalDest(client, dest);
         synchronized (client) {
             var res = client.trackSubscription(subId, internalDest);
             if (res.status() != WsClient.TrackStatus.OK) {
@@ -207,11 +236,12 @@ public class WsHub {
         }
     }
 
-    public void unsubscribe(WsClient client, @Nullable String subId, @Nullable String internalDest) {
+    public void unsubscribe(WsClient client, @Nullable String subId, @Nullable String dest) {
+        String internalDest = dest == null ? null : resolveInternalDest(client, dest);
         synchronized (client) {
             List<String> dropped = client.untrack(subId, internalDest);
-            for (String dest : dropped) {
-                removeSubscriber(dest, client);
+            for (String d : dropped) {
+                removeSubscriber(d, client);
             }
         }
     }
@@ -226,20 +256,52 @@ public class WsHub {
         }
     }
 
+    /**
+     * Broadcasts a payload to a room-scoped topic ({@code /topic/channels/{id}} or
+     * {@code /topic/conversations/{id}}). Refuses tenant-wide open topics ({@code /topic/presence},
+     * {@code /topic/users}), which MUST use {@link #broadcastToTenant(long, String, Object)}.
+     */
     public int broadcast(String dest, Object payload) {
+        rejectGlobalBroadcastOnTenantTopic(dest);
         Set<WsClient> subs = subscribersByDest.get(dest);
         if (subs == null || subs.isEmpty()) {
             return 0;
         }
-        return fanOut(subs, dest, serializePayload(payload));
+        return fanOut(subs, dest, serializePayload(payload), -1L);
     }
 
     public int broadcastRawJson(String dest, String rawBodyJson) {
+        rejectGlobalBroadcastOnTenantTopic(dest);
         Set<WsClient> subs = subscribersByDest.get(dest);
         if (subs == null || subs.isEmpty()) {
             return 0;
         }
-        return fanOut(subs, dest, rawBodyJson);
+        return fanOut(subs, dest, rawBodyJson, -1L);
+    }
+
+    /**
+     * Broadcasts a payload exclusively to subscribers in {@code tenantId}, keeping the wire
+     * destination unchanged (e.g. {@code /topic/presence} or {@code /topic/users}) while
+     * isolating delivery strictly to that tenant using ONE shared pooled direct {@link ByteBuf}.
+     */
+    public int broadcastToTenant(long tenantId, String dest, Object payload) {
+        Set<WsClient> subs = subscribersByDest.get(lookupKeyForTenant(tenantId, dest));
+        if (subs == null || subs.isEmpty()) {
+            return 0;
+        }
+        return fanOut(subs, dest, serializePayload(payload), tenantId);
+    }
+
+    public int broadcastRawJsonToTenant(long tenantId, String dest, String rawBodyJson) {
+        Set<WsClient> subs = subscribersByDest.get(lookupKeyForTenant(tenantId, dest));
+        if (subs == null || subs.isEmpty()) {
+            return 0;
+        }
+        return fanOut(subs, dest, rawBodyJson, tenantId);
+    }
+
+    private static String lookupKeyForTenant(long tenantId, String wireDest) {
+        return isTenantScopedOpenTopic(wireDest) ? tenantTopicInternalKey(tenantId, wireDest) : wireDest;
     }
 
     public int sendToUser(long userId, String userQueueDest, Object payload) {
@@ -248,7 +310,7 @@ public class WsHub {
         if (subs == null || subs.isEmpty()) {
             return 0;
         }
-        return fanOut(subs, userQueueDest, serializePayload(payload));
+        return fanOut(subs, userQueueDest, serializePayload(payload), -1L);
     }
 
     public int sendRawJsonToUser(long userId, String userQueueDest, String rawBodyJson) {
@@ -257,37 +319,42 @@ public class WsHub {
         if (subs == null || subs.isEmpty()) {
             return 0;
         }
-        return fanOut(subs, userQueueDest, rawBodyJson);
-    }
-
-    public int sendToUsername(String username, String userQueueDest, Object payload) {
-        if (username == null) return 0;
-        Long userId = userIdByUsername.get(username);
-        return userId == null ? 0 : sendToUser(userId, userQueueDest, payload);
-    }
-
-    public int sendRawJsonToUsername(String username, String userQueueDest, String rawBodyJson) {
-        if (username == null) return 0;
-        Long userId = userIdByUsername.get(username);
-        return userId == null ? 0 : sendRawJsonToUser(userId, userQueueDest, rawBodyJson);
+        return fanOut(subs, userQueueDest, rawBodyJson, -1L);
     }
 
     /**
-     * Fans out a single pre-serialized user-queue payload to multiple usernames using ONE shared
-     * pooled direct {@link ByteBuf} (zero-copy {@code retainedDuplicate()} across every online
-     * recipient's socket, and zero allocation if no recipient is subscribed).
+     * Fans out a single payload to multiple tenant-scoped {@code userId}s using ONE shared pooled
+     * direct {@link ByteBuf} (zero serialization and zero allocation if no recipient is subscribed).
      */
-    public int sendRawJsonToUsernames(Collection<String> usernames, String userQueueDest, String rawBodyJson) {
-        if (usernames == null || usernames.isEmpty()) return 0;
+    public int sendToUserIds(Collection<Long> userIds, String userQueueDest, Object payload) {
+        if (userIds == null || userIds.isEmpty()) return 0;
+        boolean anySubscribed = false;
+        for (Long userId : userIds) {
+            if (userId == null) continue;
+            Set<WsClient> subs = subscribersByDest.get(userQueueInternalKey(userId, userQueueDest));
+            if (subs != null && !subs.isEmpty()) {
+                anySubscribed = true;
+                break;
+            }
+        }
+        if (!anySubscribed) return 0;
+        return sendRawJsonToUserIds(userIds, userQueueDest, serializePayload(payload));
+    }
+
+    /**
+     * Fans out a single pre-serialized user-queue payload to multiple tenant-scoped {@code userId}s
+     * using ONE shared pooled direct {@link ByteBuf} (zero-copy {@code retainedDuplicate()} across
+     * every online recipient's socket, and zero allocation if no recipient is subscribed).
+     */
+    public int sendRawJsonToUserIds(Collection<Long> userIds, String userQueueDest, String rawBodyJson) {
+        if (userIds == null || userIds.isEmpty()) return 0;
         boolean ephemeral = isEphemeralDestination(userQueueDest);
         String wireFrame = null;
         ByteBuf sharedBuf = null;
         int delivered = 0;
         List<WsClient> slowClients = null;
         try {
-            for (String username : usernames) {
-                if (username == null) continue;
-                Long userId = userIdByUsername.get(username);
+            for (Long userId : userIds) {
                 if (userId == null) continue;
                 Set<WsClient> subs = subscribersByDest.get(userQueueInternalKey(userId, userQueueDest));
                 if (subs == null || subs.isEmpty()) continue;
@@ -334,6 +401,11 @@ public class WsHub {
         return revokeTopicPrefixForUser("/topic/conversations/" + conversationId, userId);
     }
 
+    /** Closes all live WebSocket sessions for a tenant-scoped {@code userId} (e.g. ban or org revocation). */
+    public void disconnectUser(long userId) {
+        closeAllForUser(userId, SUSPENDED_CLOSE);
+    }
+
     public int closeAllForUser(long userId, @Nullable CloseReason reason) {
         revocationVersion.incrementAndGet();
         Set<WsClient> userClients = clientsByUserId.get(userId);
@@ -354,13 +426,35 @@ public class WsHub {
         return clientsBySessionId.size();
     }
 
+    public int liveSessionCount(long tenantId) {
+        Set<WsClient> set = clientsByTenant.get(tenantId);
+        return set == null ? 0 : set.size();
+    }
+
     public int subscriberCount(String internalDest) {
         Set<WsClient> subs = subscribersByDest.get(internalDest);
         return subs == null ? 0 : subs.size();
     }
 
+    public int subscriberCount(long tenantId, String wireDest) {
+        String key = isTenantScopedOpenTopic(wireDest)
+                ? tenantTopicInternalKey(tenantId, wireDest)
+                : wireDest;
+        return subscriberCount(key);
+    }
+
     public Set<Long> onlineUserIds() {
         return Set.copyOf(clientsByUserId.keySet());
+    }
+
+    public Set<Long> onlineUserIds(long tenantId) {
+        Set<WsClient> set = clientsByTenant.get(tenantId);
+        if (set == null || set.isEmpty()) return Set.of();
+        var ids = new java.util.HashSet<Long>(set.size());
+        for (WsClient c : set) {
+            if (c.userId() >= 0) ids.add(c.userId());
+        }
+        return Set.copyOf(ids);
     }
 
     public long droppedSlowConsumerFrames() {
@@ -371,8 +465,33 @@ public class WsHub {
         return slowConsumerEvictions.sum();
     }
 
+    public static boolean isTenantScopedOpenTopic(@Nullable String dest) {
+        return dest != null && TENANT_SCOPED_OPEN_TOPICS.contains(dest);
+    }
+
+    public static String tenantTopicInternalKey(long tenantId, String topicDest) {
+        return "tenant:" + tenantId + ":" + topicDest;
+    }
+
     public static String userQueueInternalKey(long userId, String userQueueDest) {
         return "user:" + userId + ":" + userQueueDest;
+    }
+
+    public static String resolveInternalDest(WsClient client, String dest) {
+        if (dest.startsWith("/user/queue/")) {
+            return userQueueInternalKey(client.userId(), dest);
+        }
+        if (isTenantScopedOpenTopic(dest)) {
+            return tenantTopicInternalKey(client.tenantId(), dest);
+        }
+        return dest;
+    }
+
+    private static void rejectGlobalBroadcastOnTenantTopic(@Nullable String dest) {
+        if (isTenantScopedOpenTopic(dest)) {
+            throw new IllegalArgumentException(
+                    "Tenant-wide topic '" + dest + "' must be published via broadcastToTenant(tenantId, dest, payload)");
+        }
     }
 
     /**
@@ -453,14 +572,20 @@ public class WsHub {
         });
     }
 
-    private int fanOut(Set<WsClient> subs, String wireDest, String bodyJson) {
+    private int fanOut(Set<WsClient> subs, String wireDest, String bodyJson, long requiredTenantId) {
         boolean ephemeral = isEphemeralDestination(wireDest);
         String wireFrame = buildEventWireFrame(wireDest, bodyJson);
-        ByteBuf sharedBuf = encodeDirectWireFrame(wireFrame);
+        ByteBuf sharedBuf = null;
         int delivered = 0;
         List<WsClient> slowClients = null;
         try {
             for (WsClient client : subs) {
+                if (requiredTenantId >= 0 && client.tenantId() != requiredTenantId) {
+                    continue;
+                }
+                if (sharedBuf == null) {
+                    sharedBuf = encodeDirectWireFrame(wireFrame);
+                }
                 var result = client.writeSharedFrame(sharedBuf, wireFrame);
                 if (result == WsClient.WriteResult.WRITTEN) {
                     delivered++;
@@ -475,7 +600,9 @@ public class WsHub {
                 }
             }
         } finally {
-            sharedBuf.release();
+            if (sharedBuf != null) {
+                sharedBuf.release();
+            }
         }
         evictSlowClients(slowClients, wireDest);
         return delivered;

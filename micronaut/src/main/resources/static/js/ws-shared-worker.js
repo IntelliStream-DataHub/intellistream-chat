@@ -16,8 +16,8 @@
 
 /*
  * SharedWorker native JSON-over-WebSocket multiplexer (zero STOMP dependency): holds ONE
- * WebSocket connection per browser profile (strictly partitioned by username) and fans
- * subscriptions/events out to every open tab.
+ * WebSocket connection per browser profile strictly partitioned by (tenantSlug, username) and
+ * fans subscriptions/events out to every open tab in that same workspace.
  */
 
 const IDLE_GRACE_MS = 3000;
@@ -58,7 +58,7 @@ const destSubs = new Map();
 
 let ws = null;
 let brokerUrl = null;
-let ownerUsername = null;
+let ownerKey = null;
 let isConnected = false;
 let wantActive = false;
 let reconnectDelayMs = 4000;
@@ -202,7 +202,7 @@ function openSocket() {
     const code = evt ? evt.code : 1006;
     const reason = evt ? evt.reason : '';
     broadcastActivated({ type: 'ws-close', code: code, reason: reason });
-    // Do not auto-reconnect on 1008 Policy Violation (suspended / forbidden).
+    // Do not auto-reconnect on 1008 Policy Violation (suspended / forbidden / tenant_required).
     if (wantActive && code !== 1008) {
       scheduleReconnect();
     }
@@ -381,15 +381,18 @@ self.onconnect = (event) => {
       case 'pong':
         break;
       case 'activate': {
-        if (typeof msg.username !== 'string' || !msg.username) {
+        const key = (typeof msg.ownerKey === 'string' && msg.ownerKey)
+          ? msg.ownerKey
+          : (typeof msg.username === 'string' ? msg.username : '');
+        if (!key) {
           removePort(port);
           break;
         }
-        if (ownerUsername !== null && ownerUsername !== msg.username) {
+        if (ownerKey !== null && ownerKey !== key) {
           removePort(port);
           break;
         }
-        ownerUsername = msg.username;
+        ownerKey = key;
         const reportedIdle = Math.max(0, Number(msg.idleMs) || 0);
         const reportedActivityAt = Date.now() - reportedIdle;
         if (reportedActivityAt > lastActivityAtMs) {

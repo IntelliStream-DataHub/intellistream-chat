@@ -19,6 +19,7 @@ package ai.intellistream.chat.ws;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.service.ChannelExtrasHook;
 import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.MarkdownRenderer;
@@ -85,11 +86,14 @@ public class ConversationWsAppHandler implements WsAppHandler {
 
     private void handleSend(WsClient client, long conversationId, @Nullable JsonNode body) {
         User user = client.user();
-        if (!rateLimiter.tryAcquire(user.username(), "ws-conv-send", 30, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(user.rateLimitKey(), "ws-conv-send", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("send rate exceeded");
         }
         String text = ChatWsAppHandler.extractString(body, "body");
         var conversation = conversations.requireByIdCached(conversationId);
+        if (!Long.valueOf(client.tenantId()).equals(conversation.tenantId())) {
+            throw new ResourceNotFoundException("Conversation not found: " + conversationId);
+        }
         var saved = conversations.post(conversation, user, text);
         var dto = ConversationMessageDto.from(saved, user, markdown.renderInConversation(saved.bodyMarkdown()));
         wsHub.broadcast("/topic/conversations/" + conversationId, dto);
@@ -99,10 +103,13 @@ public class ConversationWsAppHandler implements WsAppHandler {
 
     private void handleTyping(WsClient client, long conversationId) {
         User user = client.user();
-        if (!rateLimiter.tryAcquire(user.username(), "ws-conv-typing", 60, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(user.rateLimitKey(), "ws-conv-typing", 60, Duration.ofMinutes(1))) {
             return;
         }
         var conversation = conversations.requireByIdCached(conversationId);
+        if (!Long.valueOf(client.tenantId()).equals(conversation.tenantId())) {
+            throw new ResourceNotFoundException("Conversation not found: " + conversationId);
+        }
         conversations.requireMemberCached(conversation, user);
         wsHub.broadcast("/topic/conversations/" + conversationId + "/typing",
                 new TypingEvent(user.username(), user.displayName()));

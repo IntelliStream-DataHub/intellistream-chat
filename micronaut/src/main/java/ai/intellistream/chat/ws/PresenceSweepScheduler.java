@@ -26,9 +26,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Periodically checks online users every 15 seconds (matching Spring's {@code PresenceAwaySweeper})
- * and publishes BOTH edges — newly idle (AWAY) AND previously-announced AWAY users whose activity
- * refreshed (e.g. connecting a second device) — via the batched {@link PresenceBroadcaster}.
+ * Periodically checks online users per tenant every 15 seconds (matching Spring's
+ * {@code PresenceAwaySweeper}) and publishes BOTH edges — newly idle (AWAY) AND
+ * previously-announced AWAY users whose activity refreshed (e.g. connecting a second device) —
+ * via the tenant-partitioned {@link PresenceBroadcaster}.
  */
 @Singleton
 public class PresenceSweepScheduler {
@@ -36,7 +37,7 @@ public class PresenceSweepScheduler {
     private final PresenceTracker tracker;
     private final PresenceService presenceService;
     private final PresenceBroadcaster broadcaster;
-    private final Set<String> announcedAway = ConcurrentHashMap.newKeySet();
+    private final Set<Long> announcedAwayUserIds = ConcurrentHashMap.newKeySet();
 
     public PresenceSweepScheduler(PresenceTracker tracker,
                                   PresenceService presenceService,
@@ -46,31 +47,37 @@ public class PresenceSweepScheduler {
         this.broadcaster = broadcaster;
     }
 
-    public void clearAnnounced(String username) {
-        if (username != null) {
-            announcedAway.remove(username);
+    public void clearAnnounced(long userId) {
+        if (userId >= 0) {
+            announcedAwayUserIds.remove(userId);
         }
     }
 
     @Scheduled(fixedDelay = "15s")
     public void sweep() {
-        var online = tracker.onlineUsernamesView();
-        if (online.isEmpty()) {
-            announcedAway.clear();
+        var tenantIds = tracker.onlineTenantIds();
+        if (tenantIds.isEmpty()) {
+            announcedAwayUserIds.clear();
             return;
         }
         Instant now = Instant.now();
         var threshold = presenceService.awayThreshold();
-        for (String username : online) {
-            if (tracker.isIdle(username, threshold, now)) {
-                if (announcedAway.add(username)) {
-                    broadcaster.publish(username);
+        for (Long tenantId : tenantIds) {
+            if (tenantId == null) continue;
+            for (Long userId : tracker.onlineUserIdsView(tenantId)) {
+                if (userId == null) continue;
+                String username = tracker.usernameForOnlineUser(userId);
+                if (username == null) continue;
+                if (tracker.isIdle(userId, threshold, now)) {
+                    if (announcedAwayUserIds.add(userId)) {
+                        broadcaster.publish(tenantId, username);
+                    }
+                } else if (announcedAwayUserIds.remove(userId)) {
+                    // Announce return to ACTIVE (e.g. user opened a second device while first was AWAY)
+                    broadcaster.publish(tenantId, username);
                 }
-            } else if (announcedAway.remove(username)) {
-                // Announce return to ACTIVE (e.g. user opened a second device while first was AWAY)
-                broadcaster.publish(username);
             }
         }
-        announcedAway.removeIf(u -> !online.contains(u));
+        announcedAwayUserIds.removeIf(uid -> !tracker.isOnline(uid));
     }
 }

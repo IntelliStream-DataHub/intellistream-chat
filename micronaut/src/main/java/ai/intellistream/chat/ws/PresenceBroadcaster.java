@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.ws;
 
+import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.service.PresenceService;
 import ai.intellistream.chat.web.dto.PresenceDto;
 import io.micronaut.scheduling.annotation.Scheduled;
@@ -29,13 +30,13 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Coalesces {@code /topic/presence} updates over a 500ms window and emits them in JSON array
- * batches of up to {@link #MAX_BATCH_SIZE} (200) DTOs per frame (matching Spring's
- * {@code PresenceBroadcaster} and {@code static/js/presence.js}), preventing quadratic fan-out
- * during reconnect storms.
+ * Coalesces {@code /topic/presence} updates per tenant over a 500ms window and emits them in JSON
+ * array batches of up to {@link #MAX_BATCH_SIZE} (200) DTOs per frame via
+ * {@link WsHub#broadcastToTenant(long, String, Object)}, preventing quadratic fan-out during
+ * reconnect storms and guaranteeing zero cross-tenant presence leakage.
  *
- * <p>Queues usernames and computes fresh {@link PresenceDto} snapshots at flush time so an
- * out-of-order disconnect task can never overwrite a fresher reconnect state.
+ * <p>Queues usernames per tenant and computes fresh {@link PresenceDto} snapshots at flush time so
+ * an out-of-order disconnect task can never overwrite a fresher reconnect state.
  */
 @Singleton
 public class PresenceBroadcaster {
@@ -45,54 +46,77 @@ public class PresenceBroadcaster {
 
     private final WsHub hub;
     private final PresenceService presenceService;
-    private final Set<String> pendingUsernames = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Long, Set<String>> pendingByTenant = new ConcurrentHashMap<>();
 
     public PresenceBroadcaster(WsHub hub, PresenceService presenceService) {
         this.hub = hub;
         this.presenceService = presenceService;
     }
 
-    /** Enqueue {@code username} to have its current presence state flushed in the next 500ms batch. */
-    public void publish(String username) {
+    /** Enqueue {@code username} in {@code tenantId} to flush in the next 500ms batch. */
+    public void publish(long tenantId, String username) {
         if (username == null || username.isBlank()) return;
-        pendingUsernames.add(username);
+        pendingByTenant.compute(tenantId, (tid, set) -> {
+            if (set == null) {
+                set = ConcurrentHashMap.newKeySet();
+            }
+            set.add(username);
+            return set;
+        });
     }
 
     /** Convenience overload accepting a DTO; still refreshes state at flush time to avoid stale races. */
-    public void publish(PresenceDto dto) {
+    public void publish(long tenantId, PresenceDto dto) {
         if (dto != null) {
-            publish(dto.username());
+            publish(tenantId, dto.username());
+        }
+    }
+
+    /** Convenience overload taking a tenant-scoped {@link User}. */
+    public void publish(User user) {
+        if (user != null && user.tenantId() != null) {
+            publish(user.tenantId(), user.username());
         }
     }
 
     @Scheduled(fixedDelay = "500ms")
     public void flush() {
-        if (pendingUsernames.isEmpty()) {
+        if (pendingByTenant.isEmpty()) {
             return;
         }
-        List<String> drained = new ArrayList<>();
-        var it = pendingUsernames.iterator();
-        while (it.hasNext()) {
-            String u = it.next();
-            it.remove();
-            drained.add(u);
-        }
-        if (drained.isEmpty()) {
-            return;
-        }
-        List<PresenceDto> dtos;
-        try {
-            dtos = presenceService.presenceFor(drained);
-        } catch (RuntimeException ex) {
-            // Re-queue on transient DB failure so offline/online transitions are never lost
-            pendingUsernames.addAll(drained);
-            log.warn("Presence flush failed for {} user(s); re-queued for next window: {}",
-                    drained.size(), ex.getMessage());
-            return;
-        }
-        for (int from = 0; from < dtos.size(); from += MAX_BATCH_SIZE) {
-            List<PresenceDto> chunk = dtos.subList(from, Math.min(from + MAX_BATCH_SIZE, dtos.size()));
-            hub.broadcast("/topic/presence", chunk);
+        for (Long tenantId : List.copyOf(pendingByTenant.keySet())) {
+            List<String> drained = new ArrayList<>();
+            pendingByTenant.computeIfPresent(tenantId, (tid, set) -> {
+                var it = set.iterator();
+                while (it.hasNext()) {
+                    drained.add(it.next());
+                    it.remove();
+                }
+                return set.isEmpty() ? null : set;
+            });
+            if (drained.isEmpty()) {
+                continue;
+            }
+            List<PresenceDto> dtos;
+            try {
+                dtos = presenceService.presenceFor(tenantId, drained);
+            } catch (RuntimeException ex) {
+                // Re-queue only this tenant on transient DB failure so other tenants keep flushing.
+                pendingByTenant.compute(tenantId, (tid, set) -> {
+                    if (set == null) {
+                        set = ConcurrentHashMap.newKeySet();
+                    }
+                    set.addAll(drained);
+                    return set;
+                });
+                log.warn("Presence flush failed for tenant={} ({} user(s)); re-queued for next window: {}",
+                        tenantId, drained.size(), ex.getMessage());
+                continue;
+            }
+            for (int from = 0; from < dtos.size(); from += MAX_BATCH_SIZE) {
+                List<PresenceDto> chunk = dtos.subList(from, Math.min(from + MAX_BATCH_SIZE, dtos.size()));
+                hub.broadcastToTenant(tenantId, "/topic/presence", chunk);
+            }
         }
     }
 }

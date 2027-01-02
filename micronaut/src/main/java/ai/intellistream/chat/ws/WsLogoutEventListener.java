@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.ws;
 
+import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.ApiKeyAuthentication;
 import io.micronaut.runtime.event.annotation.EventListener;
@@ -28,13 +29,14 @@ import jakarta.inject.Singleton;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 
 /**
  * Tears down all live WebSocket connections belonging to a signing-out user on {@link LogoutEvent}
- * (matching Spring's {@code SecurityConfig} logout handler). Runs off the Netty event loop and
- * catches {@link RuntimeException} so a transient DB/Hikari error never aborts sign-out or leaves
- * the HTTP session logged in.
+ * across every tenant row associated with the OIDC subject (or the single tenant-scoped user for
+ * personal API keys). Runs off the Netty event loop and catches {@link RuntimeException} so a
+ * transient DB/Hikari error never aborts sign-out or leaves the HTTP session logged in.
  */
 @Singleton
 public class WsLogoutEventListener {
@@ -67,9 +69,10 @@ public class WsLogoutEventListener {
 
     void closeForAuthentication(Authentication auth) {
         try {
-            Long userId = resolveUserId(auth);
-            if (userId != null) {
-                hub.closeAllForUser(userId, CloseReason.NORMAL);
+            for (Long userId : resolveUserIds(auth)) {
+                if (userId != null) {
+                    hub.closeAllForUser(userId, CloseReason.NORMAL);
+                }
             }
         } catch (RuntimeException ex) {
             log.warn("WebSocket logout teardown failed for {} (sign-out unaffected): {}",
@@ -77,14 +80,17 @@ public class WsLogoutEventListener {
         }
     }
 
-    private Long resolveUserId(Authentication auth) {
+    private List<Long> resolveUserIds(Authentication auth) {
         if (auth instanceof ApiKeyAuthentication apiKeyAuth) {
-            return apiKeyAuth.getUserId();
+            return List.of(apiKeyAuth.getUserId());
         }
         Object sub = auth.getAttributes().get("sub");
         if (sub instanceof String s && !s.isBlank()) {
-            return users.findBySubject(s).map(u -> u.id()).orElse(null);
+            return users.findAllBySubject(s).stream()
+                    .map(User::id)
+                    .filter(java.util.Objects::nonNull)
+                    .toList();
         }
-        return null;
+        return List.of();
     }
 }

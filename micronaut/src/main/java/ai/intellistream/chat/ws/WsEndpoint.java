@@ -24,6 +24,7 @@ import ai.intellistream.chat.security.AccessDeniedException;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.security.UnauthenticatedException;
 import ai.intellistream.chat.service.PresenceService;
 import ai.intellistream.chat.service.PresenceTracker;
@@ -60,9 +61,11 @@ import java.util.concurrent.ExecutorService;
  *
  * <p>Security & ordering invariants:
  * <ul>
- *   <li>Requires authenticated upgrade via Micronaut Security ({@code SESSION}, API key, or Bearer JWT).</li>
+ *   <li>Requires authenticated upgrade via Micronaut Security ({@code SESSION}, API key, or Bearer JWT)
+ *       AND an active {@link TenantContext} attached by {@code TenantResolutionFilter} at
+ *       {@link TenantContext#REQUEST_ATTR} (fails closed with 1008 {@code tenant_required} if missing).</li>
  *   <li>Enforces strict same-origin {@code Origin} validation (scheme + host + port) against CSWSH.</li>
- *   <li>Resolves the domain {@link User} once in {@link #onOpen} on virtual threads
+ *   <li>Resolves the tenant-scoped domain {@link User} once in {@link #onOpen} on virtual threads
  *       ({@code @ExecuteOn(TaskExecutors.BLOCKING)}; Micronaut's {@code NettyServerWebSocketHandler}
  *       buffers up to 256 early inbound frames while {@code @OnOpen} completes).</li>
  *   <li>Serializes {@code sub}, {@code unsub}, and blocking {@code send} per client on a bounded
@@ -78,6 +81,8 @@ public class WsEndpoint {
     private static final String PONG_FRAME = "{\"op\":\"pong\"}";
     private static final long MAX_IDLE_MS = 7L * 24 * 60 * 60 * 1000;
     private static final CloseReason ORIGIN_DENIED = new CloseReason(1008, "Origin not allowed");
+    public static final CloseReason TENANT_REQUIRED_CLOSE = new CloseReason(1008, "tenant_required");
+    public static final CloseReason TENANT_MISMATCH_CLOSE = new CloseReason(1008, "tenant_switched");
 
     private final CurrentUser currentUser;
     private final SuspensionRegistry suspensions;
@@ -114,9 +119,13 @@ public class WsEndpoint {
         if (presenceBroadcaster != null) {
             hub.setOfflineListener(client -> {
                 if (presenceSweepScheduler != null) {
-                    presenceSweepScheduler.clearAnnounced(client.username());
+                    presenceSweepScheduler.clearAnnounced(client.userId());
                 }
-                presenceBroadcaster.publish(client.username());
+                String offlineName = client.offlineUsername();
+                presenceBroadcaster.publish(client.tenantId(), offlineName);
+                if (!offlineName.equals(client.username())) {
+                    presenceBroadcaster.publish(client.tenantId(), client.username());
+                }
             });
         }
     }
@@ -139,9 +148,21 @@ public class WsEndpoint {
         }
         Authentication auth = request.getAttribute(SecurityFilter.AUTHENTICATION, Authentication.class)
                 .orElse(null);
+        TenantContext tenant = request.getAttribute(TenantContext.REQUEST_ATTR, TenantContext.class)
+                .orElse(null);
+        if (tenant == null) {
+            session.close(TENANT_REQUIRED_CLOSE);
+            return;
+        }
+        String requestedTenant = request.getParameters().get("tenant");
+        if (requestedTenant != null && !requestedTenant.isBlank()
+                && !requestedTenant.trim().equalsIgnoreCase(tenant.slug())) {
+            session.close(TENANT_MISMATCH_CLOSE);
+            return;
+        }
         User user;
         try {
-            user = currentUser.resolve(auth);
+            user = currentUser.resolve(auth, tenant);
         } catch (AccountSuspendedException ex) {
             session.close(WsHub.SUSPENDED_CLOSE);
             return;
@@ -149,7 +170,11 @@ public class WsEndpoint {
             session.close(new CloseReason(1008, "Authentication required"));
             return;
         }
-        if (user.id() == null || suspensions.isSuspended(user.id())) {
+        if (user.id() == null || user.tenantId() == null || user.tenantId() != tenant.tenantId()) {
+            session.close(TENANT_REQUIRED_CLOSE);
+            return;
+        }
+        if (user.isSuspended() || suspensions.isSuspendedUserId(user.id())) {
             session.close(WsHub.SUSPENDED_CLOSE);
             return;
         }
@@ -161,25 +186,30 @@ public class WsEndpoint {
         }
         Instant lastInputAt = parseIdleInstant(request.getParameters().get("idleMs"));
         Instant now = Instant.now();
+        String previousUsername = presenceTracker != null ? presenceTracker.usernameForOnlineUser(user.id()) : null;
         boolean wasIdle = presenceTracker != null && presenceService != null
-                && presenceTracker.isIdle(user.username(), presenceService.awayThreshold(), now);
-        WsClient client = new WsClient(session, nettyChannel, user, lastInputAt);
+                && presenceTracker.isIdle(user.id(), presenceService.awayThreshold(), now);
+        WsClient client = new WsClient(session, nettyChannel, tenant.tenantId(), tenant.slug(), user, lastInputAt);
         boolean cameOnline = hub.register(client);
         // Guard against a concurrent close that fired onClose before register() completed.
         if (!session.isOpen() || (nettyChannel != null && !nettyChannel.isActive())) {
             hub.unregister(client);
             return;
         }
+        boolean renamedWhileOnline = previousUsername != null && !previousUsername.equals(user.username());
         boolean nowActive = presenceTracker == null || presenceService == null
-                || !presenceTracker.isIdle(user.username(), presenceService.awayThreshold(), now);
-        if ((cameOnline || (wasIdle && nowActive)) && presenceBroadcaster != null) {
+                || !presenceTracker.isIdle(user.id(), presenceService.awayThreshold(), now);
+        if ((cameOnline || renamedWhileOnline || (wasIdle && nowActive)) && presenceBroadcaster != null) {
             if (presenceSweepScheduler != null) {
-                presenceSweepScheduler.clearAnnounced(user.username());
+                presenceSweepScheduler.clearAnnounced(user.id());
             }
-            presenceBroadcaster.publish(user.username());
+            if (renamedWhileOnline) {
+                presenceBroadcaster.publish(tenant.tenantId(), previousUsername);
+            }
+            presenceBroadcaster.publish(tenant.tenantId(), user.username());
         }
-        log.debug("WS session {} opened for user={} on thread={} (virtual={})",
-                session.getId(), user.username(), Thread.currentThread().getName(), Thread.currentThread().isVirtual());
+        log.debug("WS session {} opened for tenant={} user={} on thread={} (virtual={})",
+                session.getId(), tenant.slug(), user.username(), Thread.currentThread().getName(), Thread.currentThread().isVirtual());
     }
 
     @OnMessage(maxPayloadLength = 65536)
@@ -307,7 +337,8 @@ public class WsEndpoint {
         } else if (t instanceof ResourceNotFoundException) {
             hub.sendTextOrEvict(client, WsHub.buildErrorFrame("not_found", t.getMessage()));
         } else {
-            log.warn("Unhandled WebSocket error for user {}: {}", client.username(), t.getMessage());
+            log.warn("Unhandled WebSocket error for tenant={} user={}: {}",
+                    client.tenantId(), client.username(), t.getMessage());
             hub.sendTextOrEvict(client, WsHub.buildErrorFrame("internal_error", "Internal error"));
         }
     }

@@ -36,13 +36,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
  * Delivers lightweight conversation alerts to each online participant's
- * {@code /user/queue/conversation-alerts} queue, honoring per-member effective notification
- * levels ({@code ALL} / {@code MENTIONS} / {@code NONE}).
+ * {@code /user/queue/conversation-alerts} queue strictly by tenant-scoped {@code userId}, honoring
+ * per-member effective notification levels ({@code ALL} / {@code MENTIONS} / {@code NONE}).
  */
 @Singleton
 public class ConversationAlertPublisher {
@@ -77,6 +78,11 @@ public class ConversationAlertPublisher {
     public void alert(Conversation conversation, ConversationMessage message, User author,
                       List<String> threadParticipants) {
         try {
+            if (!Objects.equals(conversation.tenantId(), author.tenantId())) {
+                log.warn("Refusing cross-tenant conversation alert for conversation {} and author {}",
+                        conversation.id(), author.id());
+                return;
+            }
             String preview = preview(message.bodyMarkdown());
             String authorName = author.displayName() != null && !author.displayName().isBlank()
                     ? author.displayName()
@@ -94,7 +100,7 @@ public class ConversationAlertPublisher {
             for (var member : memberList) {
                 if (member.userId().equals(author.id())) continue;
                 User recipient = usersById.get(member.userId());
-                if (recipient == null) continue;
+                if (recipient == null || !Objects.equals(recipient.tenantId(), conversation.tenantId())) continue;
 
                 boolean named = broadcastHandle
                         || handles.contains(recipient.username().toLowerCase(Locale.ROOT))
@@ -125,6 +131,9 @@ public class ConversationAlertPublisher {
 
     public void alertSelf(Conversation conversation, ConversationMessage message, User author) {
         try {
+            if (!Objects.equals(conversation.tenantId(), author.tenantId())) {
+                return;
+            }
             String authorName = author.displayName() != null && !author.displayName().isBlank()
                     ? author.displayName()
                     : author.username();

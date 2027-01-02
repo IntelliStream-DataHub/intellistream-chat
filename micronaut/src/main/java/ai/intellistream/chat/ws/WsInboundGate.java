@@ -21,7 +21,6 @@ import ai.intellistream.chat.moderation.SuspensionRegistry;
 import ai.intellistream.chat.security.AccessDeniedException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
-import ai.intellistream.chat.security.ResourceNotFoundException;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
 
@@ -32,16 +31,18 @@ import java.util.regex.Pattern;
 
 /**
  * Inbound WebSocket authorization and rate-limiting gate preserving every PR #38 invariant from
- * Spring's {@code StompAuthorizationConfig}:
+ * Spring's {@code StompAuthorizationConfig} plus strict multi-tenant isolation:
  * <ul>
  *   <li>Deny-by-default destination allow-list (exact {@link #OPEN_DESTINATIONS} + numeric
  *       channel/conversation topics; wildcards, arbitrary {@code /queue/**}, oversized
  *       subscription strings, and non-{@code /app/} sends are always rejected).</li>
- *   <li>Lock-free {@link SuspensionRegistry} check on every {@code sub} and {@code send}, closing
- *       suspended sockets immediately with 1008 Policy Violation.</li>
+ *   <li>Partitions tenant-wide open topics ({@code /topic/presence}, {@code /topic/users}) under
+ *       {@code tenant:{tenantId}:{dest}} and user queues under {@code user:{userId}:{dest}}.</li>
+ *   <li>Lock-free {@link SuspensionRegistry} check by tenant-scoped {@code userId} on every
+ *       {@code sub} and {@code send}, closing suspended sockets immediately with 1008 Policy Violation.</li>
  *   <li>Per-session subscribe budget ({@code 2000/min}, inline on {@link WsClient}) AND
- *       cross-session per-user subscribe budget ({@code 4000/min}, {@code uid:}/{@code name:}
- *       namespaced in {@link RateLimiter}).</li>
+ *       cross-session tenant-scoped per-user subscribe budget ({@code 4000/min}, keyed by
+ *       {@code user.rateLimitKey()} in {@link RateLimiter}).</li>
  *   <li>Per-session active subscription cap ({@code 512}) properly decremented on {@code unsub}
  *       and server-side revocation.</li>
  *   <li>Revocation-race guard: captures {@link WsHub#revocationVersion()} before membership
@@ -119,9 +120,7 @@ public class WsInboundGate {
         long revVersionBeforeAuth = hub.revocationVersion();
 
         if (OPEN_DESTINATIONS.contains(dest)) {
-            internalDest = dest.startsWith("/user/queue/")
-                    ? WsHub.userQueueInternalKey(client.userId(), dest)
-                    : dest;
+            internalDest = WsHub.resolveInternalDest(client, dest);
         } else {
             isChannel = dest.startsWith("/topic/channels/");
             boolean isConversation = !isChannel && dest.startsWith("/topic/conversations/");
@@ -174,9 +173,7 @@ public class WsInboundGate {
 
     public void handleUnsubscribe(WsClient client, WsFrame frame) {
         String dest = frame.dest();
-        String internalDest = (dest != null && dest.startsWith("/user/queue/"))
-                ? WsHub.userQueueInternalKey(client.userId(), dest)
-                : dest;
+        String internalDest = dest == null ? null : WsHub.resolveInternalDest(client, dest);
         hub.unsubscribe(client, frame.id(), internalDest);
     }
 
@@ -208,13 +205,13 @@ public class WsInboundGate {
         if (!suspensions.anySuspended()) {
             return;
         }
-        if (suspensions.isSuspended(client.userId())) {
+        if (suspensions.isSuspendedUserId(client.userId())) {
             hub.closeAllForUser(client.userId(), WsHub.SUSPENDED_CLOSE);
             throw new AccountSuspendedException(client.username());
         }
     }
 
     static String userRateLimitKey(WsClient client) {
-        return client.userId() >= 0 ? "uid:" + client.userId() : "name:" + client.username();
+        return client.user().rateLimitKey();
     }
 }

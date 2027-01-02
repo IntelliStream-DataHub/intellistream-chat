@@ -18,11 +18,17 @@ package ai.intellistream.chat.calls;
 
 public class CallBusyException extends RuntimeException {
 
+    private final long userId;
     private final String username;
 
-    public CallBusyException(String username) {
+    public CallBusyException(long userId, String username) {
         super(username + " is already in a call");
+        this.userId = userId;
         this.username = username;
+    }
+
+    public long getUserId() {
+        return userId;
     }
 
     public String getUsername() {
