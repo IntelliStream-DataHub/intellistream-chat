@@ -30,6 +30,8 @@ import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.analysis.util.CharTokenizer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
@@ -94,6 +96,7 @@ public class MessageIndexService {
     private static final Logger log = LoggerFactory.getLogger(MessageIndexService.class);
 
     static final String F_ID = "id";
+    static final String F_TENANT = "tenant_id";
     static final String F_CHANNEL = "channelId";
     static final String F_CONVERSATION = "conversationId";
     static final String F_BODY = "body";
@@ -106,7 +109,7 @@ public class MessageIndexService {
 
     private static final String[] SEARCHED_FIELDS = {F_BODY, F_FILENAME};
 
-    static final int SCHEMA_VERSION = 3;
+    static final int SCHEMA_VERSION = 4;
     static final String COMMIT_KEY_SCHEMA = "ichat.index.schema";
     static final double DEFAULT_RAM_BUFFER_MB = 32;
     private static final SimpleHTMLFormatter HIGHLIGHT_FORMATTER = new SimpleHTMLFormatter("<mark>", "</mark>");
@@ -218,11 +221,11 @@ public class MessageIndexService {
         }
     }
 
-    public void index(Long messageId, Long channelId, String author, String body,
+    public void index(Long messageId, long tenantId, Long channelId, String author, String body,
                       Collection<String> filenames) {
         try {
             writer.updateDocument(new Term(F_ID, messageId.toString()),
-                    toDoc(new IndexedMessage(messageId, channelId, author, body, List.copyOf(filenames))));
+                    toDoc(new IndexedMessage(messageId, tenantId, channelId, author, body, List.copyOf(filenames))));
             afterWrite();
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to index message " + messageId, e);
@@ -254,10 +257,10 @@ public class MessageIndexService {
         }
     }
 
-    public void indexNewConversationMessage(Long messageId, Long conversationId, String author,
+    public void indexNewConversationMessage(Long messageId, long tenantId, Long conversationId, String author,
                                             String body, Collection<String> filenames) {
         try {
-            writer.addDocument(toConversationDoc(new IndexedConversationMessage(messageId, conversationId,
+            writer.addDocument(toConversationDoc(new IndexedConversationMessage(messageId, tenantId, conversationId,
                     author, body, List.copyOf(filenames))));
             afterWrite();
         } catch (IOException e) {
@@ -265,11 +268,11 @@ public class MessageIndexService {
         }
     }
 
-    public void indexConversationMessage(Long messageId, Long conversationId, String author,
+    public void indexConversationMessage(Long messageId, long tenantId, Long conversationId, String author,
                                          String body, Collection<String> filenames) {
         try {
             writer.updateDocument(conversationTerm(messageId),
-                    toConversationDoc(new IndexedConversationMessage(messageId, conversationId,
+                    toConversationDoc(new IndexedConversationMessage(messageId, tenantId, conversationId,
                             author, body, List.copyOf(filenames))));
             afterWrite();
         } catch (IOException e) {
@@ -334,31 +337,33 @@ public class MessageIndexService {
         }
     }
 
-    public Page searchInChannelPage(Long channelId, @Nullable String query,
+    public Page searchInChannelPage(long tenantId, Long channelId, @Nullable String query,
                                     Collection<String> authors, Collection<String> mentions,
                                     int offset, int limit) {
         var main = mainQuery(query, authors, mentions);
         if (main == null) return Page.EMPTY;
         var scoped = new BooleanQuery.Builder()
                 .add(main, BooleanClause.Occur.MUST)
+                .add(LongPoint.newExactQuery(F_TENANT, tenantId), BooleanClause.Occur.FILTER)
                 .add(new TermQuery(new Term(F_CHANNEL, channelId.toString())), BooleanClause.Occur.FILTER)
                 .build();
         return runSearch(scoped, offset, limit);
     }
 
-    public Page searchInConversationPage(Long conversationId, @Nullable String query,
+    public Page searchInConversationPage(long tenantId, Long conversationId, @Nullable String query,
                                          Collection<String> authors, Collection<String> mentions,
                                          int offset, int limit) {
         var main = mainQuery(query, authors, mentions);
         if (main == null) return Page.EMPTY;
         var scoped = new BooleanQuery.Builder()
                 .add(main, BooleanClause.Occur.MUST)
+                .add(LongPoint.newExactQuery(F_TENANT, tenantId), BooleanClause.Occur.FILTER)
                 .add(new TermQuery(new Term(F_CONVERSATION, conversationId.toString())), BooleanClause.Occur.FILTER)
                 .build();
         return runSearch(scoped, offset, limit);
     }
 
-    public Page searchAccessiblePage(Collection<Long> channelIds, Collection<Long> conversationIds,
+    public Page searchAccessiblePage(long tenantId, Collection<Long> channelIds, Collection<Long> conversationIds,
                                      @Nullable String query, Collection<String> authors,
                                      Collection<String> mentions, int offset, int limit) {
         if (channelIds.isEmpty() && conversationIds.isEmpty()) return Page.EMPTY;
@@ -374,17 +379,19 @@ public class MessageIndexService {
         acl.setMinimumNumberShouldMatch(1);
         var scoped = new BooleanQuery.Builder()
                 .add(main, BooleanClause.Occur.MUST)
+                .add(LongPoint.newExactQuery(F_TENANT, tenantId), BooleanClause.Occur.FILTER)
                 .add(acl.build(), BooleanClause.Occur.FILTER)
                 .build();
         return runSearch(scoped, offset, limit);
     }
 
-    public Page searchEverywherePage(@Nullable String query, Collection<String> authors,
+    public Page searchEverywherePage(long tenantId, @Nullable String query, Collection<String> authors,
                                      Collection<String> mentions, int offset, int limit) {
         var main = mainQuery(query, authors, mentions);
         if (main == null) return Page.EMPTY;
         var channelsOnly = new BooleanQuery.Builder()
                 .add(main, BooleanClause.Occur.MUST)
+                .add(LongPoint.newExactQuery(F_TENANT, tenantId), BooleanClause.Occur.FILTER)
                 .add(new TermQuery(new Term(F_KIND, K_CONVERSATION)), BooleanClause.Occur.MUST_NOT)
                 .build();
         return runSearch(channelsOnly, offset, limit);
@@ -553,6 +560,8 @@ public class MessageIndexService {
     private Document toDoc(IndexedMessage row) {
         var doc = new Document();
         doc.add(new StringField(F_ID, row.id().toString(), Field.Store.YES));
+        doc.add(new LongPoint(F_TENANT, row.tenantId()));
+        doc.add(new StoredField(F_TENANT, row.tenantId()));
         doc.add(new StringField(F_CHANNEL, row.channelId().toString(), Field.Store.NO));
         doc.add(new StringField(F_AUTHOR, lowerTerm(row.author()), Field.Store.NO));
         addMentions(doc, row.body());
@@ -564,6 +573,8 @@ public class MessageIndexService {
     private Document toConversationDoc(IndexedConversationMessage row) {
         var doc = new Document();
         doc.add(new StringField(F_ID, conversationKey(row.id()), Field.Store.YES));
+        doc.add(new LongPoint(F_TENANT, row.tenantId()));
+        doc.add(new StoredField(F_TENANT, row.tenantId()));
         doc.add(new StringField(F_CONVERSATION, row.conversationId().toString(), Field.Store.NO));
         doc.add(new StringField(F_KIND, K_CONVERSATION, Field.Store.NO));
         doc.add(new StringField(F_AUTHOR, lowerTerm(row.author()), Field.Store.NO));
@@ -774,26 +785,26 @@ public class MessageIndexService {
         return byMessage;
     }
 
-    public record IndexedMessage(Long id, Long channelId, String author, String body,
+    public record IndexedMessage(Long id, long tenantId, Long channelId, String author, String body,
                                  List<String> filenames) {
         public static List<IndexedMessage> fromRows(List<MessageIndexRow> rows,
                                                     Map<Long, List<String>> filenamesByMessage) {
             var docs = new ArrayList<IndexedMessage>(rows.size());
             for (var r : rows) {
-                docs.add(new IndexedMessage(r.id(), r.containerId(), r.author(), r.bodyMarkdown(),
+                docs.add(new IndexedMessage(r.id(), r.tenantId(), r.containerId(), r.author(), r.bodyMarkdown(),
                         filenamesByMessage.getOrDefault(r.id(), List.of())));
             }
             return docs;
         }
     }
 
-    public record IndexedConversationMessage(Long id, Long conversationId, String author,
+    public record IndexedConversationMessage(Long id, long tenantId, Long conversationId, String author,
                                              String body, List<String> filenames) {
         public static List<IndexedConversationMessage> fromRows(List<MessageIndexRow> rows,
                                                                 Map<Long, List<String>> filenamesByMessage) {
             var docs = new ArrayList<IndexedConversationMessage>(rows.size());
             for (var r : rows) {
-                docs.add(new IndexedConversationMessage(r.id(), r.containerId(), r.author(), r.bodyMarkdown(),
+                docs.add(new IndexedConversationMessage(r.id(), r.tenantId(), r.containerId(), r.author(), r.bodyMarkdown(),
                         filenamesByMessage.getOrDefault(r.id(), List.of())));
             }
             return docs;

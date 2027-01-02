@@ -96,8 +96,12 @@ public class AvatarService {
             var rawBytes = readAllCapped(buffered, MAX_BYTES);
             var storedBytes = maybeResize(rawBytes, resolvedType);
 
-            var newKey = UUID.randomUUID().toString();
-            var target = storageRoot.resolve(newKey);
+            var newKey = user.tenantId() + "/" + UUID.randomUUID();
+            var target = storageRoot.resolve(newKey).normalize();
+            if (!target.startsWith(storageRoot)) {
+                throw new IllegalStateException("Avatar path escaped storage root");
+            }
+            Files.createDirectories(target.getParent());
             AttachmentBytes.streamToFile(new ByteArrayInputStream(storedBytes), target, MAX_BYTES);
 
             try {

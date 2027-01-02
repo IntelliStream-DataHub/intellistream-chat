@@ -17,6 +17,7 @@
 package ai.intellistream.chat.service;
 
 import ai.intellistream.chat.domain.ApiKey;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.ApiKeyRepository;
 import ai.intellistream.chat.repository.UserRepository;
@@ -35,13 +36,14 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * Personal API keys ({@code ichat_} prefix, 256 bits CSPRNG entropy, stored only as SHA-256 hex).
- * Creation locks the owning {@code users} row {@code FOR UPDATE} so concurrent requests cannot
- * bypass {@code maxActivePerUser}.
+ * Per-tenant personal API keys ({@code ichat_} prefix, 256 bits CSPRNG entropy, stored only as
+ * SHA-256 hex). Each key is bound strictly to one {@code (tenantId, userId)} pair; verification
+ * checks active tenant status, key-to-owner tenant equality, and account suspension.
  */
 @Singleton
 public class ApiKeyService {
@@ -60,22 +62,25 @@ public class ApiKeyService {
     public record CreatedKey(ApiKey key, String rawToken) {}
 
     public sealed interface VerifyResult {
-        record Valid(ApiKey key, User owner) implements VerifyResult {}
+        record Valid(ApiKey key, User owner, Tenant tenant) implements VerifyResult {}
         record Suspended(User owner) implements VerifyResult {}
         enum Invalid implements VerifyResult { INSTANCE }
     }
 
     private final ApiKeyRepository keys;
     private final UserRepository users;
+    private final TenantService tenants;
     private final boolean enabled;
     private final int maxActivePerUser;
 
     public ApiKeyService(ApiKeyRepository keys,
                          UserRepository users,
+                         TenantService tenants,
                          @Value("${ichat.api-keys.enabled:true}") boolean enabled,
                          @Value("${ichat.api-keys.max-active-per-user:10}") int maxActivePerUser) {
         this.keys = keys;
         this.users = users;
+        this.tenants = tenants;
         this.enabled = enabled;
         this.maxActivePerUser = maxActivePerUser;
     }
@@ -89,7 +94,13 @@ public class ApiKeyService {
     }
 
     @Transactional
-    public CreatedKey create(Long userId, String rawName, int lifetimeDays) {
+    public CreatedKey create(User owner, String rawName, int lifetimeDays) {
+        Objects.requireNonNull(owner, "owner");
+        return create(owner.tenantId(), owner.id(), rawName, lifetimeDays);
+    }
+
+    @Transactional
+    public CreatedKey create(long tenantId, Long userId, String rawName, int lifetimeDays) {
         if (!enabled) {
             throw new PublicBadRequestException("Personal API keys are disabled");
         }
@@ -100,10 +111,10 @@ public class ApiKeyService {
         if (!ALLOWED_DAYS.contains(lifetimeDays)) {
             throw new PublicBadRequestException("API key lifetime must be 1, 7, or 30 days");
         }
-        users.findByIdForUpdate(userId)
+        users.findByIdAndTenantIdForUpdate(userId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
         Instant now = Instant.now();
-        if (keys.countActiveByUserId(userId, now) >= maxActivePerUser) {
+        if (keys.countActiveByTenantIdAndUserId(tenantId, userId, now) >= maxActivePerUser) {
             throw new PublicBadRequestException("Maximum active API keys reached (" + maxActivePerUser + ")");
         }
         byte[] entropy = new byte[ENTROPY_BYTES];
@@ -111,7 +122,8 @@ public class ApiKeyService {
         String token = TOKEN_PREFIX + B64_URL.encodeToString(entropy);
         String prefix = token.substring(0, Math.min(PREFIX_LEN, token.length()));
         String hash = sha256Hex(token);
-        var saved = keys.save(ApiKey.createNew(userId, name, prefix, hash, now.plus(Duration.ofDays(lifetimeDays))));
+        var saved = keys.save(ApiKey.createNew(tenantId, userId, name, prefix, hash,
+                now.plus(Duration.ofDays(lifetimeDays))));
         return new CreatedKey(saved, token);
     }
 
@@ -130,7 +142,11 @@ public class ApiKeyService {
             return VerifyResult.Invalid.INSTANCE;
         }
         var owner = users.findById(key.userId()).orElse(null);
-        if (owner == null) {
+        if (owner == null || !Objects.equals(owner.tenantId(), key.tenantId())) {
+            return VerifyResult.Invalid.INSTANCE;
+        }
+        var tenant = tenants.findById(key.tenantId()).orElse(null);
+        if (tenant == null || !tenant.active()) {
             return VerifyResult.Invalid.INSTANCE;
         }
         if (owner.isSuspended()) {
@@ -139,7 +155,11 @@ public class ApiKeyService {
         if (key.lastUsedAt() == null || key.lastUsedAt().isBefore(now.minusSeconds(60))) {
             keys.touchLastUsed(key.id(), now);
         }
-        return new VerifyResult.Valid(key, owner);
+        return new VerifyResult.Valid(key, owner, tenant);
+    }
+
+    public List<ApiKey> listForUser(long tenantId, Long userId) {
+        return keys.findByTenantIdAndUserIdOrderByCreatedAtDesc(tenantId, userId);
     }
 
     public List<ApiKey> listForUser(Long userId) {
@@ -147,10 +167,22 @@ public class ApiKeyService {
     }
 
     @Transactional
+    public void revoke(long tenantId, Long userId, Long keyId) {
+        if (keys.revokeForTenant(keyId, tenantId, userId, Instant.now()) == 0) {
+            throw new ResourceNotFoundException("API key not found: " + keyId);
+        }
+    }
+
+    @Transactional
     public void revoke(Long userId, Long keyId) {
         if (keys.revoke(keyId, userId, Instant.now()) == 0) {
             throw new ResourceNotFoundException("API key not found: " + keyId);
         }
+    }
+
+    @Transactional
+    public long revokeAllForUser(long tenantId, long userId) {
+        return keys.revokeAllForTenantUser(tenantId, userId, Instant.now());
     }
 
     @Transactional

@@ -23,6 +23,7 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.domain.UserStorage;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.repository.UserStorageRepository;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.security.StorageQuotaExceededException;
 import ai.intellistream.chat.security.StorageUnavailableException;
 import io.micronaut.context.annotation.Value;
@@ -42,12 +43,13 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * Per-account attachment quotas and volume free-space headroom enforcement.
+ * Per-tenant, per-account attachment quotas and volume free-space headroom enforcement.
  */
 @Singleton
 public class StorageQuotaService {
@@ -100,14 +102,14 @@ public class StorageQuotaService {
 
     @Transactional
     public void recordUpload(@Nullable User uploader, long bytes) {
-        if (uploader == null || uploader.id() == null || bytes <= 0) return;
-        storage.addBytes(uploader.id(), bytes, Instant.now());
+        if (uploader == null || uploader.id() == null || uploader.tenantId() == null || bytes <= 0) return;
+        storage.addBytes(uploader.tenantId(), uploader.id(), bytes, Instant.now());
     }
 
     @Transactional
     public void release(long userId, long bytes) {
         if (bytes <= 0) return;
-        storage.addBytes(userId, -bytes, Instant.now());
+        storage.releaseBytes(userId, bytes, Instant.now());
     }
 
     @Transactional
@@ -124,7 +126,7 @@ public class StorageQuotaService {
         bytesByUserId.entrySet().stream()
                 .filter(e -> e.getKey() != null && e.getValue() != null && e.getValue() > 0)
                 .sorted(Map.Entry.comparingByKey())
-                .forEach(e -> storage.addBytes(e.getKey(), -e.getValue(), now));
+                .forEach(e -> storage.releaseBytes(e.getKey(), e.getValue(), now));
     }
 
     public void requireHeadroom(@Nullable Path attachmentsDir) {
@@ -167,8 +169,8 @@ public class StorageQuotaService {
     }
 
     @ReadOnly
-    public long totalBytesUsed() {
-        return storage.totalBytesUsed();
+    public long totalBytesUsed(long tenantId) {
+        return storage.totalBytesUsed(tenantId);
     }
 
     @ReadOnly
@@ -178,6 +180,15 @@ public class StorageQuotaService {
         return new Usage(user.id(), user.username(), user.displayName(),
                 row.map(UserStorage::bytesUsed).orElse(0L),
                 quota, quota == null ? defaultQuotaBytes : quota);
+    }
+
+    @ReadOnly
+    public Map<Long, Usage> usageForAll(long tenantId, @Nullable Collection<User> userList) {
+        if (userList == null || userList.isEmpty()) return Map.of();
+        var scoped = userList.stream()
+                .filter(u -> u != null && Objects.equals(u.tenantId(), tenantId))
+                .toList();
+        return usageForAll(scoped);
     }
 
     @ReadOnly
@@ -200,11 +211,11 @@ public class StorageQuotaService {
     }
 
     @ReadOnly
-    public List<Usage> topUsers(int limit) {
-        var rows = storage.findTopUsers(Math.clamp(limit, 1, MAX_TOP_USERS));
+    public List<Usage> topUsers(long tenantId, int limit) {
+        var rows = storage.findTopUsers(tenantId, Math.clamp(limit, 1, MAX_TOP_USERS));
         if (rows.isEmpty()) return List.of();
         var ids = rows.stream().map(UserStorage::userId).toList();
-        var byId = users.findByIdIn(ids).stream()
+        var byId = users.findByTenantIdAndIdIn(tenantId, ids).stream()
                 .collect(Collectors.toMap(User::id, Function.identity()));
         return rows.stream()
                 .map(row -> {
@@ -220,9 +231,12 @@ public class StorageQuotaService {
 
     @Transactional
     public void setQuota(User actor, User target, @Nullable Long quotaBytes) {
+        if (!Objects.equals(actor.tenantId(), target.tenantId())) {
+            throw new ResourceNotFoundException("User not found");
+        }
         var normalised = quotaBytes == null ? null : (quotaBytes < 0 ? -1L : quotaBytes);
         var previous = storage.findByUserId(target.id()).map(UserStorage::quotaBytes).orElse(null);
-        storage.upsertQuota(target.id(), normalised, Instant.now());
+        storage.upsertQuota(target.tenantId(), target.id(), normalised, Instant.now());
         audit.recordOnUser(actor, AdminAudit.QUOTA_SET, target,
                 "quota " + describe(previous) + " -> " + describe(normalised));
     }

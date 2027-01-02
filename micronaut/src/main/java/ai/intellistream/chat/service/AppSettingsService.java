@@ -24,14 +24,17 @@ import io.micronaut.transaction.SynchronousTransactionManager;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.Instant;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.UnaryOperator;
 
 /**
- * Reads/writes the singleton {@link AppSettings} row (branding, channel creation policy, email
- * exposure, public secret links). Serves reads from an immutable volatile snapshot refreshed
- * strictly after write transactions commit.
+ * Reads and writes per-tenant {@link AppSettings} rows (branding, channel creation policy, email
+ * exposure, public secret links). Serves reads from a version-guarded {@link ConcurrentHashMap}
+ * keyed by {@code tenantId}, invalidated strictly after write transactions commit.
  */
 @Singleton
 public class AppSettingsService {
@@ -40,7 +43,7 @@ public class AppSettingsService {
 
     private final AppSettingsRepository repo;
     private final SynchronousTransactionManager<Connection> txManager;
-    private volatile @Nullable AppSettings cached;
+    private final ConcurrentHashMap<Long, AppSettings> cacheByTenant = new ConcurrentHashMap<>();
     private final AtomicLong writeVersion = new AtomicLong();
     private final Object cacheWriteLock = new Object();
 
@@ -50,22 +53,30 @@ public class AppSettingsService {
         this.txManager = txManager;
     }
 
-    public AppSettings current() {
-        var snapshot = cached;
+    public AppSettings current(long tenantId) {
+        var snapshot = cacheByTenant.get(tenantId);
         if (snapshot != null) {
             return snapshot;
         }
         long ver = writeVersion.get();
-        var loaded = txManager.executeRead(status -> loadRow());
+        var loaded = txManager.executeRead(status -> repo.findById(tenantId)).orElse(null);
+        if (loaded == null) {
+            // Auto-provision default settings row if a tenant exists without one yet.
+            loaded = txManager.executeWrite(status -> {
+                repo.insertIgnore(tenantId, AppSettings.DEFAULT_TITLE, Instant.now());
+                return repo.findById(tenantId)
+                        .orElseThrow(() -> new IllegalStateException("app_settings row missing for tenant " + tenantId));
+            });
+        }
         synchronized (cacheWriteLock) {
             if (writeVersion.get() == ver) {
-                cached = loaded;
+                cacheByTenant.put(tenantId, loaded);
             }
         }
         return loaded;
     }
 
-    public AppSettings updateTitle(String title) {
+    public AppSettings updateTitle(long tenantId, String title) {
         String trimmed = title == null ? "" : title.trim();
         if (trimmed.isEmpty()) {
             throw new PublicBadRequestException("Title cannot be empty");
@@ -73,86 +84,130 @@ public class AppSettingsService {
         if (trimmed.length() > MAX_TITLE_LEN) {
             throw new PublicBadRequestException("Title too long (max " + MAX_TITLE_LEN + " chars)");
         }
-        return mutate(s -> new AppSettings(s.id(), trimmed, s.logoPath(), s.logoContentType(),
+        return mutate(tenantId, s -> new AppSettings(s.tenantId(), trimmed, s.logoPath(), s.logoContentType(),
                 s.logoUpdatedAt(), s.exposeUserEmails(), s.channelCreation(),
                 s.allowPublicSecrets(), Instant.now()));
     }
 
-    public AppSettings setLogo(String filename, String contentType) {
-        return setLogoReturningPrevious(filename, contentType).settings();
+    public AppSettings setLogo(long tenantId, String relativePath, String contentType) {
+        return setLogoReturningPrevious(tenantId, relativePath, contentType).settings();
+    }
+
+    public AppSettings updateLogo(long tenantId, String relativePath, String contentType) {
+        return setLogo(tenantId, relativePath, contentType);
     }
 
     public record LogoChange(AppSettings settings, @Nullable String previousLogoPath) {}
 
-    public LogoChange setLogoReturningPrevious(String filename, String contentType) {
+    public LogoChange setLogoReturningPrevious(long tenantId, String relativePath, String contentType) {
         Instant now = Instant.now();
         var prev = new String[1];
-        AppSettings saved = mutate(s -> {
+        AppSettings saved = mutate(tenantId, s -> {
             prev[0] = s.logoPath();
-            return new AppSettings(s.id(), s.title(), filename, contentType, now,
+            return new AppSettings(s.tenantId(), s.title(), relativePath, contentType, now,
                     s.exposeUserEmails(), s.channelCreation(), s.allowPublicSecrets(), now);
         });
         return new LogoChange(saved, prev[0]);
     }
 
-    public AppSettings clearLogo() {
-        return clearLogoReturningPrevious().settings();
+    public AppSettings clearLogo(long tenantId) {
+        return clearLogoReturningPrevious(tenantId).settings();
     }
 
-    public LogoChange clearLogoReturningPrevious() {
+    public LogoChange clearLogoReturningPrevious(long tenantId) {
         var prev = new String[1];
-        AppSettings saved = mutate(s -> {
+        AppSettings saved = mutate(tenantId, s -> {
             prev[0] = s.logoPath();
-            return new AppSettings(s.id(), s.title(), null, null, null,
+            return new AppSettings(s.tenantId(), s.title(), null, null, null,
                     s.exposeUserEmails(), s.channelCreation(), s.allowPublicSecrets(), Instant.now());
         });
         return new LogoChange(saved, prev[0]);
     }
 
-    public AppSettings setExposeUserEmails(boolean expose) {
-        return mutate(s -> new AppSettings(s.id(), s.title(), s.logoPath(), s.logoContentType(),
+    public AppSettings setExposeUserEmails(long tenantId, boolean expose) {
+        return mutate(tenantId, s -> new AppSettings(s.tenantId(), s.title(), s.logoPath(), s.logoContentType(),
                 s.logoUpdatedAt(), expose, s.channelCreation(), s.allowPublicSecrets(), Instant.now()));
     }
 
-    public boolean publicSecretsAllowed() {
-        return current().allowPublicSecrets();
+    public boolean publicSecretsAllowed(long tenantId) {
+        return current(tenantId).allowPublicSecrets();
     }
 
-    public AppSettings setAllowPublicSecrets(boolean allow) {
-        return mutate(s -> new AppSettings(s.id(), s.title(), s.logoPath(), s.logoContentType(),
+    public AppSettings setAllowPublicSecrets(long tenantId, boolean allow) {
+        return mutate(tenantId, s -> new AppSettings(s.tenantId(), s.title(), s.logoPath(), s.logoContentType(),
                 s.logoUpdatedAt(), s.exposeUserEmails(), s.channelCreation(), allow, Instant.now()));
     }
 
-    public ChannelCreationPolicy channelCreationPolicy() {
-        return current().channelCreation();
+    public ChannelCreationPolicy channelCreationPolicy(long tenantId) {
+        return current(tenantId).channelCreation();
     }
 
-    public ChannelCreationPolicy setChannelCreationPolicy(@Nullable ChannelCreationPolicy policy) {
+    public ChannelCreationPolicy setChannelCreationPolicy(long tenantId, @Nullable ChannelCreationPolicy policy) {
         var resolved = policy != null ? policy : ChannelCreationPolicy.EVERYONE;
-        return mutate(s -> new AppSettings(s.id(), s.title(), s.logoPath(), s.logoContentType(),
+        return mutate(tenantId, s -> new AppSettings(s.tenantId(), s.title(), s.logoPath(), s.logoContentType(),
                 s.logoUpdatedAt(), s.exposeUserEmails(), resolved, s.allowPublicSecrets(), Instant.now()))
                 .channelCreation();
     }
 
-    private AppSettings mutate(java.util.function.UnaryOperator<AppSettings> fn) {
+    public ChannelCreationPolicy setChannelCreation(long tenantId, @Nullable ChannelCreationPolicy policy) {
+        return setChannelCreationPolicy(tenantId, policy);
+    }
+
+    public void evictCache(long tenantId) {
+        synchronized (cacheWriteLock) {
+            writeVersion.incrementAndGet();
+            cacheByTenant.remove(tenantId);
+        }
+    }
+
+    /**
+     * Builds the tenant-scoped relative branding logo path ({@code "{tenantId}/{filename}"}).
+     */
+    public static String tenantLogoRelativePath(long tenantId, String filename) {
+        if (tenantId <= 0) {
+            throw new IllegalArgumentException("Invalid tenantId: " + tenantId);
+        }
+        if (filename == null || filename.isBlank() || filename.contains("/") || filename.contains("\\") || filename.contains("..")) {
+            throw new IllegalArgumentException("Invalid logo filename");
+        }
+        return tenantId + "/" + filename;
+    }
+
+    /**
+     * Resolves a stored {@code logoPath} under {@code brandingRoot} with strict path-containment
+     * validation, supporting both new {@code "{tenantId}/logo-..."} paths and legacy flat V21 keys.
+     */
+    public static @Nullable Path resolveLogoPath(Path brandingRoot, @Nullable String logoPath) {
+        if (logoPath == null || logoPath.isBlank()) {
+            return null;
+        }
+        Path root = brandingRoot.toAbsolutePath().normalize();
+        Path resolved = root.resolve(logoPath).normalize();
+        if (!resolved.startsWith(root) || resolved.equals(root)) {
+            return null;
+        }
+        return resolved;
+    }
+
+    private AppSettings mutate(long tenantId, UnaryOperator<AppSettings> fn) {
         writeVersion.incrementAndGet();
         return txManager.executeWrite(status -> {
-            AppSettings current = repo.findByIdForUpdate(AppSettings.SINGLETON_ID)
-                    .orElseThrow(() -> new IllegalStateException("app_settings singleton row missing"));
+            var existing = repo.findByTenantIdForUpdate(tenantId);
+            if (existing.isEmpty()) {
+                repo.insertIgnore(tenantId, AppSettings.DEFAULT_TITLE, Instant.now());
+                existing = repo.findByTenantIdForUpdate(tenantId);
+            }
+            AppSettings current = existing.orElseThrow(
+                    () -> new IllegalStateException("app_settings row missing for tenant " + tenantId));
             AppSettings next = fn.apply(current);
             AppSettings saved = repo.update(next);
             TxCallbacks.afterCommit(status, () -> {
                 synchronized (cacheWriteLock) {
                     writeVersion.incrementAndGet();
-                    cached = null;
+                    cacheByTenant.remove(tenantId);
                 }
             });
             return saved;
         });
-    }
-
-    private AppSettings loadRow() {
-        return repo.findById(AppSettings.SINGLETON_ID)
-                .orElseThrow(() -> new IllegalStateException("app_settings singleton row missing"));
     }
 }

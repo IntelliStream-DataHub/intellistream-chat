@@ -45,12 +45,17 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
 /**
- * Channel lifecycle, membership, access control ({@link #requireMember} read tier vs
+ * Per-tenant channel lifecycle, membership, access control ({@link #requireMember} read tier vs
  * {@link #requireWriteAccess} write tier), caching, and real-time subscription revocation.
+ *
+ * <p>Every read and write check verifies {@code channel.tenantId().equals(user.tenantId())} BEFORE
+ * applying the {@link ChannelType#PUBLIC} short-circuit, returning 404 on cross-tenant IDs to
+ * prevent resource enumeration.
  */
 @Singleton
 public class ChannelService {
@@ -97,22 +102,25 @@ public class ChannelService {
         String trimmedName = name == null ? "" : name.trim();
         String slug = slugify(trimmedName);
         String trimmedDescription = description == null || description.isBlank() ? null : description.trim();
+        long tenantId = creator.tenantId();
         return txManager.executeWrite(status -> {
-            if (channelRepository.findBySlug(slug).isPresent()) {
+            if (channelRepository.findByTenantIdAndSlug(tenantId, slug).isPresent()) {
                 throw new IllegalStateException("Channel slug already exists: " + slug);
             }
-            var channel = channelRepository.save(Channel.createNew(slug, trimmedName, trimmedDescription, type, creator.id()));
-            memberRepository.save(ChannelMember.createNew(channel.id(), creator.id(), ChannelRole.ADMIN));
+            var channel = channelRepository.save(
+                    Channel.createNew(tenantId, slug, trimmedName, trimmedDescription, type, creator.id()));
+            memberRepository.save(ChannelMember.createNew(tenantId, channel.id(), creator.id(), ChannelRole.ADMIN));
             return channel;
         });
     }
 
     private void requireMayCreateChannel(User creator, boolean workspaceAdmin) {
-        if (appSettings.channelCreationPolicy() == ChannelCreationPolicy.ADMINS_ONLY && !workspaceAdmin) {
+        if (appSettings.channelCreationPolicy(creator.tenantId()) == ChannelCreationPolicy.ADMINS_ONLY
+                && !workspaceAdmin) {
             throw new AccessDeniedException(
                     "Only workspace administrators may create channels in this workspace.");
         }
-        if (!rateLimiter.tryAcquire(creator.username(), "channel-create", 10, Duration.ofHours(1))) {
+        if (!rateLimiter.tryAcquire(creator, "channel-create", 10, Duration.ofHours(1))) {
             throw new RateLimitExceededException(
                     "Too many channels created recently. Try again later.");
         }
@@ -124,6 +132,12 @@ public class ChannelService {
                 .orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + id));
     }
 
+    @ReadOnly
+    public Channel requireById(long tenantId, long id) {
+        return channelRepository.findByIdAndTenantId(id, tenantId)
+                .orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + id));
+    }
+
     /** Cached channel lookup for messaging hot paths (WebSocket send / typing). */
     public Channel requireByIdForMessaging(Long id) {
         return accessCache.channel(id, channelId -> txManager.executeRead(status ->
@@ -131,7 +145,16 @@ public class ChannelService {
                         .orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + channelId))));
     }
 
+    public Channel requireByIdForMessaging(long tenantId, long id) {
+        var channel = requireByIdForMessaging(id);
+        if (!Objects.equals(channel.tenantId(), tenantId)) {
+            throw new ResourceNotFoundException("Channel not found: " + id);
+        }
+        return channel;
+    }
+
     public void requireWriteAccessCached(Channel channel, User user) {
+        requireSameTenant(channel, user);
         requireNotArchived(channel);
         if (channel.id() != null && user.id() != null
                 && accessCache.hasWriteAccess(channel.id(), user.id())) {
@@ -149,6 +172,7 @@ public class ChannelService {
     }
 
     public void requireMemberCached(Channel channel, User user) {
+        requireSameTenant(channel, user);
         if (channel.type() == ChannelType.PUBLIC) {
             return;
         }
@@ -167,14 +191,14 @@ public class ChannelService {
     }
 
     @ReadOnly
-    public Channel requireBySlug(String slug) {
-        return channelRepository.findBySlug(slug)
+    public Channel requireBySlug(long tenantId, String slug) {
+        return channelRepository.findByTenantIdAndSlug(tenantId, slug)
                 .orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + slug));
     }
 
     @ReadOnly
-    public List<Channel> listPublic() {
-        return channelRepository.findAllLiveByTypeOrderByNameAsc(ChannelType.PUBLIC);
+    public List<Channel> listPublic(long tenantId) {
+        return channelRepository.findAllLiveByTenantIdAndTypeOrderByNameAsc(tenantId, ChannelType.PUBLIC);
     }
 
     @ReadOnly
@@ -189,6 +213,9 @@ public class ChannelService {
 
     @ReadOnly
     public Optional<ChannelMember> membership(Channel channel, User user) {
+        if (!Objects.equals(channel.tenantId(), user.tenantId())) {
+            return Optional.empty();
+        }
         return memberRepository.findByChannelIdAndUserId(channel.id(), user.id());
     }
 
@@ -203,12 +230,13 @@ public class ChannelService {
     }
 
     public ChannelMember join(Channel channel, User user) {
+        requireSameTenant(channel, user);
         if (channel.type() != ChannelType.PUBLIC) {
             throw new AccessDeniedException("Channel is private; ask an admin to invite you.");
         }
         requireNotArchived(channel);
         return txManager.executeWrite(status -> {
-            memberRepository.insertMemberIgnore(channel.id(), user.id(), Instant.now());
+            memberRepository.insertMemberIgnore(channel.tenantId(), channel.id(), user.id(), Instant.now());
             var membership = memberRepository.findByChannelIdAndUserId(channel.id(), user.id()).orElseThrow();
             if (memberRepository.findByChannelIdAndRoleForUpdate(channel.id(), ChannelRole.ADMIN).isEmpty()) {
                 memberRepository.updateRole(membership.id(), ChannelRole.ADMIN);
@@ -221,10 +249,13 @@ public class ChannelService {
     }
 
     public void leave(Channel channel, User user) {
+        requireSameTenant(channel, user);
         removeMembership(channel, user);
     }
 
     public void removeMember(Channel channel, User target, User actor) {
+        requireSameTenant(channel, actor);
+        requireSameTenant(channel, target);
         if (actor.id().equals(target.id())) {
             removeMembership(channel, actor);
             return;
@@ -264,7 +295,7 @@ public class ChannelService {
         String slug = slugify(trimmedName);
         String trimmedDescription = description == null || description.isBlank() ? null : description.trim();
         return txManager.executeWrite(status -> {
-            if (channelRepository.existsBySlugAndIdNot(slug, channel.id())) {
+            if (channelRepository.existsByTenantIdAndSlugAndIdNot(channel.tenantId(), slug, channel.id())) {
                 throw new IllegalStateException("Channel slug already exists: " + slug);
             }
             channelRepository.renameById(channel.id(), slug, trimmedName, trimmedDescription);
@@ -277,8 +308,9 @@ public class ChannelService {
 
     public ChannelMember invite(Channel channel, User invitee, User actor) {
         requireWriteAccess(channel, actor);
+        requireSameTenant(channel, invitee);
         return txManager.executeWrite(status -> {
-            memberRepository.insertMemberIgnore(channel.id(), invitee.id(), Instant.now());
+            memberRepository.insertMemberIgnore(channel.tenantId(), channel.id(), invitee.id(), Instant.now());
             Long channelId = channel.id();
             TxCallbacks.afterCommit(status, () -> accessCache.evictMemberUsernames(channelId));
             return memberRepository.findByChannelIdAndUserId(channelId, invitee.id()).orElseThrow();
@@ -286,6 +318,7 @@ public class ChannelService {
     }
 
     public boolean setFavourite(Channel channel, User user, boolean favourite) {
+        requireSameTenant(channel, user);
         return txManager.executeWrite(status -> {
             var membership = memberRepository.findByChannelIdAndUserId(channel.id(), user.id())
                     .orElseThrow(() -> new AccessDeniedException(
@@ -297,6 +330,7 @@ public class ChannelService {
 
     public void promote(Channel channel, User target, User actor) {
         requireAdmin(channel, actor);
+        requireSameTenant(channel, target);
         txManager.executeWrite(status -> {
             var membership = memberRepository.findByChannelIdAndUserId(channel.id(), target.id())
                     .orElseThrow(() -> new IllegalArgumentException("User is not a member"));
@@ -307,6 +341,7 @@ public class ChannelService {
 
     public void demote(Channel channel, User target, User actor) {
         requireAdmin(channel, actor);
+        requireSameTenant(channel, target);
         txManager.executeWrite(status -> {
             var membership = memberRepository.findByChannelIdAndUserId(channel.id(), target.id())
                     .orElseThrow(() -> new IllegalArgumentException("User is not a member"));
@@ -354,8 +389,8 @@ public class ChannelService {
     }
 
     @ReadOnly
-    public List<Channel> listArchived() {
-        return channelRepository.findAllArchivedOrderByArchivedAtDesc();
+    public List<Channel> listArchived(long tenantId) {
+        return channelRepository.findAllArchivedByTenantIdOrderByArchivedAtDesc(tenantId);
     }
 
     public void requireCanDestroy(boolean workspaceAdmin) {
@@ -366,9 +401,10 @@ public class ChannelService {
     }
 
     public void destroy(Channel channel, User actor, boolean workspaceAdmin) {
+        requireSameTenant(channel, actor);
         requireCanDestroy(workspaceAdmin);
         txManager.executeWrite(status -> {
-            long channelId = channelRepository.lockById(channel.id())
+            long channelId = channelRepository.lockByIdAndTenantId(channel.id(), actor.tenantId())
                     .orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + channel.id()));
             var messageIds = messageRepository.lockIdsByChannel(channelId);
             attachmentRepository.lockByChannel(channelId);
@@ -392,6 +428,9 @@ public class ChannelService {
     }
 
     public boolean isMember(Channel channel, User user) {
+        if (!Objects.equals(channel.tenantId(), user.tenantId())) {
+            return false;
+        }
         return txManager.executeRead(status ->
                 memberRepository.existsByChannelIdAndUserId(channel.id(), user.id()));
     }
@@ -403,6 +442,9 @@ public class ChannelService {
     }
 
     public boolean isAdmin(Channel channel, User user) {
+        if (!Objects.equals(channel.tenantId(), user.tenantId())) {
+            return false;
+        }
         return txManager.executeRead(status ->
                 memberRepository.findByChannelIdAndUserId(channel.id(), user.id())
                         .map(m -> m.role() == ChannelRole.ADMIN)
@@ -410,6 +452,7 @@ public class ChannelService {
     }
 
     public void requireMember(Channel channel, User user) {
+        requireSameTenant(channel, user);
         if (channel.type() == ChannelType.PUBLIC) {
             return;
         }
@@ -419,6 +462,7 @@ public class ChannelService {
     }
 
     public void requireWriteAccess(Channel channel, User user) {
+        requireSameTenant(channel, user);
         requireNotArchived(channel);
         if (!isMember(channel, user)) {
             throw new AccessDeniedException("Join the channel before posting.");
@@ -426,16 +470,24 @@ public class ChannelService {
     }
 
     public void requireAdmin(Channel channel, User user) {
+        requireSameTenant(channel, user);
         if (!isAdmin(channel, user)) {
             throw new AccessDeniedException("Channel admin role required.");
         }
     }
 
     private void requireChannelOrWorkspaceAdmin(Channel channel, User user, boolean workspaceAdmin) {
+        requireSameTenant(channel, user);
         if (workspaceAdmin || isAdmin(channel, user)) {
             return;
         }
         throw new AccessDeniedException("Channel admin or workspace admin role required.");
+    }
+
+    private static void requireSameTenant(Channel channel, User user) {
+        if (channel == null || user == null || !Objects.equals(channel.tenantId(), user.tenantId())) {
+            throw new ResourceNotFoundException("Channel not found: " + (channel == null ? null : channel.id()));
+        }
     }
 
     private static void requireNotArchived(Channel channel) {

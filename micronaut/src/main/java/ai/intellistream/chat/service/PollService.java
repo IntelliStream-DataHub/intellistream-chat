@@ -62,7 +62,7 @@ public class PollService {
     public Poll create(Message message, String question, List<String> labels) {
         var trimmedQuestion = validateQuestion(question);
         var cleaned = normaliseLabels(labels);
-        var poll = pollRepo.save(Poll.createNew(message.id(), trimmedQuestion));
+        var poll = pollRepo.save(Poll.createNew(message.tenantId(), message.id(), trimmedQuestion));
         for (int i = 0; i < cleaned.size(); i++) {
             optionRepo.save(PollOption.createNew(poll.id(), i, cleaned.get(i)));
         }
@@ -98,7 +98,7 @@ public class PollService {
 
     @Transactional
     public PollDto castVote(Long pollId, Long optionId, User voter) {
-        var poll = pollRepo.findByIdForUpdate(pollId)
+        var poll = pollRepo.findByIdAndTenantIdForUpdate(pollId, voter.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("Poll not found: " + pollId));
         var options = optionRepo.findByPollIdOrderByPositionAsc(pollId);
         var option = options.stream()
@@ -119,7 +119,7 @@ public class PollService {
 
     @Transactional
     public PollDto removeVote(Long pollId, User voter) {
-        var poll = pollRepo.findById(pollId)
+        var poll = pollRepo.findByIdAndTenantId(pollId, voter.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("Poll not found: " + pollId));
         var options = optionRepo.findByPollIdOrderByPositionAsc(pollId);
         voteRepo.deleteByPollIdAndVoterId(pollId, voter.id());

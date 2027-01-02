@@ -27,15 +27,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongFunction;
+import java.util.function.Supplier;
 
 /**
- * Hot-path cache for channel metadata, positive write-access decisions, and channel member
- * username sets. Coalesces concurrent misses off-lock and guards writes with a monotonic
- * invalidation version so a racing pre-eviction load can never repopulate stale access data.
- *
- * <p>Positive write-access entries are indexed two-level ({@code channelId -> (userId -> expiry)})
- * so hot-path {@link #hasWriteAccess(long, long)} lookups allocate zero composite keys and
- * {@link #evictChannel(long)} runs in O(1) instead of scanning the entire cache under lock.
+ * Hot-path cache for channel metadata, positive write-access decisions, and channel member sets
+ * (keyed both by {@code userId} for tenant-safe alert routing and by username). Coalesces
+ * concurrent misses off-lock and guards writes with a monotonic invalidation version so a racing
+ * pre-eviction load can never repopulate stale access data.
  */
 @Singleton
 public class ChannelAccessCache {
@@ -45,8 +43,10 @@ public class ChannelAccessCache {
             new ConcurrentHashMap<>();
     private final AtomicInteger writeAccessCount = new AtomicInteger();
     private final ConcurrentHashMap<Long, Entry<Set<String>>> memberUsernames = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Entry<Set<Long>>> memberUserIds = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, CompletableFuture<Channel>> inFlightChannels = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, CompletableFuture<Set<String>>> inFlightMembers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, CompletableFuture<Set<Long>>> inFlightMemberIds = new ConcurrentHashMap<>();
     private final AtomicLong invalidationVersion = new AtomicLong();
     private final Object cacheWriteLock = new Object();
 
@@ -85,7 +85,7 @@ public class ChannelAccessCache {
                 if (invalidationVersion.get() == ver) {
                     long t = System.nanoTime();
                     if (channels.size() >= maxEntries) {
-                        evictChannels(t);
+                        evictMapOverflow(channels, t);
                     }
                     channels.put(channelId, new Entry<>(loaded, t + ttlNanos));
                 }
@@ -127,6 +127,44 @@ public class ChannelAccessCache {
         }
     }
 
+    public Set<Long> memberUserIds(long channelId, Supplier<Set<Long>> loader) {
+        return memberUserIds(channelId, ignored -> loader.get());
+    }
+
+    public Set<Long> memberUserIds(long channelId, LongFunction<Set<Long>> loader) {
+        long now = System.nanoTime();
+        var hit = memberUserIds.get(channelId);
+        if (hit != null && hit.expiresAt - now > 0) {
+            return hit.value;
+        }
+        var ours = new CompletableFuture<Set<Long>>();
+        var existing = inFlightMemberIds.putIfAbsent(channelId, ours);
+        if (existing != null) {
+            return joinUnwrapped(existing);
+        }
+        long ver = invalidationVersion.get();
+        try {
+            var loaded = loader.apply(channelId);
+            var safe = loaded == null ? Set.<Long>of() : Set.copyOf(loaded);
+            synchronized (cacheWriteLock) {
+                if (invalidationVersion.get() == ver) {
+                    long t = System.nanoTime();
+                    if (memberUserIds.size() >= maxEntries) {
+                        evictMapOverflow(memberUserIds, t);
+                    }
+                    memberUserIds.put(channelId, new Entry<>(safe, t + ttlNanos));
+                }
+            }
+            ours.complete(safe);
+            return safe;
+        } catch (Throwable ex) {
+            ours.completeExceptionally(ex);
+            throw ex;
+        } finally {
+            inFlightMemberIds.remove(channelId, ours);
+        }
+    }
+
     public Set<String> memberUsernames(long channelId, LongFunction<Set<String>> loader) {
         long now = System.nanoTime();
         var hit = memberUsernames.get(channelId);
@@ -146,7 +184,7 @@ public class ChannelAccessCache {
                 if (invalidationVersion.get() == ver) {
                     long t = System.nanoTime();
                     if (memberUsernames.size() >= maxEntries) {
-                        evictMemberUsernamesOverflow(t);
+                        evictMapOverflow(memberUsernames, t);
                     }
                     memberUsernames.put(channelId, new Entry<>(safe, t + ttlNanos));
                 }
@@ -165,8 +203,14 @@ public class ChannelAccessCache {
         synchronized (cacheWriteLock) {
             invalidationVersion.incrementAndGet();
             inFlightMembers.remove(channelId);
+            inFlightMemberIds.remove(channelId);
             memberUsernames.remove(channelId);
+            memberUserIds.remove(channelId);
         }
+    }
+
+    public void evictMemberUserIds(long channelId) {
+        evictMemberUsernames(channelId);
     }
 
     public void evictChannel(long channelId) {
@@ -174,8 +218,10 @@ public class ChannelAccessCache {
             invalidationVersion.incrementAndGet();
             inFlightChannels.remove(channelId);
             inFlightMembers.remove(channelId);
+            inFlightMemberIds.remove(channelId);
             channels.remove(channelId);
             memberUsernames.remove(channelId);
+            memberUserIds.remove(channelId);
             var removed = writeAccessByChannel.remove(channelId);
             if (removed != null) {
                 writeAccessCount.addAndGet(-removed.size());
@@ -187,6 +233,7 @@ public class ChannelAccessCache {
         synchronized (cacheWriteLock) {
             invalidationVersion.incrementAndGet();
             inFlightMembers.remove(channelId);
+            inFlightMemberIds.remove(channelId);
             var perChannel = writeAccessByChannel.get(channelId);
             if (perChannel != null) {
                 if (perChannel.remove(userId) != null) {
@@ -197,6 +244,7 @@ public class ChannelAccessCache {
                 }
             }
             memberUsernames.remove(channelId);
+            memberUserIds.remove(channelId);
         }
     }
 
@@ -205,18 +253,20 @@ public class ChannelAccessCache {
             invalidationVersion.incrementAndGet();
             inFlightChannels.clear();
             inFlightMembers.clear();
+            inFlightMemberIds.clear();
             channels.clear();
             memberUsernames.clear();
+            memberUserIds.clear();
             writeAccessByChannel.clear();
             writeAccessCount.set(0);
         }
     }
 
-    private void evictChannels(long now) {
-        channels.entrySet().removeIf(e -> e.getValue().expiresAt - now <= 0);
-        if (channels.size() >= maxEntries) {
+    private <T> void evictMapOverflow(ConcurrentHashMap<Long, Entry<T>> map, long now) {
+        map.entrySet().removeIf(e -> e.getValue().expiresAt - now <= 0);
+        if (map.size() >= maxEntries) {
             int drop = Math.max(1, maxEntries / 4);
-            var it = channels.keySet().iterator();
+            var it = map.keySet().iterator();
             while (it.hasNext() && drop-- > 0) {
                 it.next();
                 it.remove();
@@ -261,18 +311,6 @@ public class ChannelAccessCache {
                 }
             }
             writeAccessCount.set(Math.max(0, live));
-        }
-    }
-
-    private void evictMemberUsernamesOverflow(long now) {
-        memberUsernames.entrySet().removeIf(e -> e.getValue().expiresAt - now <= 0);
-        if (memberUsernames.size() >= maxEntries) {
-            int drop = Math.max(1, maxEntries / 4);
-            var it = memberUsernames.keySet().iterator();
-            while (it.hasNext() && drop-- > 0) {
-                it.next();
-                it.remove();
-            }
         }
     }
 

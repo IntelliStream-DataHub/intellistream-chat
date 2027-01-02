@@ -58,8 +58,8 @@ public class ReactionService {
 
     @Transactional
     public Message addReaction(Long messageId, User actor, String emoji) {
-        var message = requireLiveMessage(messageId);
-        var channel = channelService.requireById(message.channelId());
+        var message = requireLiveMessage(actor.tenantId(), messageId);
+        var channel = channelService.requireById(actor.tenantId(), message.channelId());
         channelService.requireWriteAccess(channel, actor);
         var trimmed = sanitize(emoji);
         reactionRepository.insertReactionIgnore(message.id(), actor.id(), trimmed, Instant.now());
@@ -68,8 +68,8 @@ public class ReactionService {
 
     @Transactional
     public Message removeReaction(Long messageId, User actor, String emoji) {
-        var message = requireLiveMessage(messageId);
-        var channel = channelService.requireById(message.channelId());
+        var message = requireLiveMessage(actor.tenantId(), messageId);
+        var channel = channelService.requireById(actor.tenantId(), message.channelId());
         channelService.requireWriteAccess(channel, actor);
         var trimmed = sanitize(emoji);
         reactionRepository.deleteByMessageIdAndUserIdAndEmoji(message.id(), actor.id(), trimmed);
@@ -118,8 +118,8 @@ public class ReactionService {
         return out;
     }
 
-    private Message requireLiveMessage(Long messageId) {
-        return messageRepository.findLiveById(messageId)
+    private Message requireLiveMessage(long tenantId, Long messageId) {
+        return messageRepository.findLiveByIdAndTenantId(messageId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + messageId));
     }
 

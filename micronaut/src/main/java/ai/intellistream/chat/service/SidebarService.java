@@ -36,7 +36,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Builds the left-sidebar channel list, directory browse view, and channel search results.
+ * Builds the tenant-scoped left-sidebar channel list, directory browse view, and channel search.
  */
 @Singleton
 public class SidebarService {
@@ -62,13 +62,13 @@ public class SidebarService {
         var notifyDmDefault = notifyDmDefault(user);
         var memberships = memberRepository.findLiveMembershipsForUser(user.id());
         if (memberships.isEmpty()) {
-            return new SidebarView(List.of(), largestPublic(Set.of(), SUGGESTION_COUNT),
+            return new SidebarView(List.of(), largestPublic(user.tenantId(), Set.of(), SUGGESTION_COUNT),
                     notifyDefault, notifyDmDefault);
         }
 
         var ids = memberships.stream().map(m -> m.channelId()).toList();
         var channelById = new HashMap<Long, Channel>(ids.size());
-        for (var c : channelRepository.findByIdIn(ids)) {
+        for (var c : channelRepository.findByTenantIdAndIdIn(user.tenantId(), ids)) {
             channelById.put(c.id(), c);
         }
 
@@ -91,11 +91,11 @@ public class SidebarService {
     @ReadOnly
     public List<ChannelBrowseDto> browse(User user) {
         var joined = new HashSet<Long>(memberRepository.findChannelIdsForUser(user.id()));
-        return largestPublic(joined, BROWSE_LIMIT);
+        return largestPublic(user.tenantId(), joined, BROWSE_LIMIT);
     }
 
-    private List<ChannelBrowseDto> largestPublic(Set<Long> joinedIds, int limit) {
-        var rows = channelRepository.findLargestPublic(limit);
+    private List<ChannelBrowseDto> largestPublic(long tenantId, Set<Long> joinedIds, int limit) {
+        var rows = channelRepository.findLargestPublic(tenantId, limit);
         var out = new ArrayList<ChannelBrowseDto>(rows.size());
         for (var r : rows) {
             out.add(new ChannelBrowseDto(r.id(), r.slug(), r.name(), r.description(),
@@ -122,7 +122,7 @@ public class SidebarService {
         }
         int capped = Math.min(Math.max(limit, 1), 50);
         String pattern = UserService.containsPattern(trimmed);
-        var matches = channelRepository.searchVisibleTo(pattern, user.id(), capped);
+        var matches = channelRepository.searchVisibleTo(user.tenantId(), pattern, user.id(), capped);
         if (matches.isEmpty()) {
             return List.of();
         }
@@ -143,6 +143,11 @@ public class SidebarService {
     @ReadOnly
     public boolean isAdminForAny(User user) {
         return memberRepository.existsByUserIdAndRole(user.id(), ChannelRole.ADMIN);
+    }
+
+    @ReadOnly
+    public @Nullable Channel resolve(long tenantId, Long id) {
+        return channelRepository.findByIdAndTenantId(id, tenantId).orElse(null);
     }
 
     @ReadOnly

@@ -91,7 +91,7 @@ public class RemindCommand implements SlashCommand {
         channelService.requireWriteAccess(channel, author);
         var parsed = parse(args, author);
         reminderRepo.save(Reminder.createNew(
-                channel.id(), author.id(),
+                channel.tenantId(), channel.id(), author.id(),
                 parsed.target() == null ? null : parsed.target().id(),
                 parsed.fireAt(), parsed.body()));
         var zone = zoneFor(author);
@@ -120,7 +120,7 @@ public class RemindCommand implements SlashCommand {
             input = input.substring(m.end()).stripLeading();
             if (!raw.equalsIgnoreCase("me")) {
                 var username = raw.substring(1);
-                target = userService.requireByUsername(username);
+                target = userService.requireByUsername(caller.tenantId(), username);
                 targetSelf = target.id().equals(caller.id());
             }
         }

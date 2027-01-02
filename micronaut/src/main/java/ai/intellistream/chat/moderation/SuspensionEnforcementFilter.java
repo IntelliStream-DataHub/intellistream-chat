@@ -17,6 +17,7 @@
 package ai.intellistream.chat.moderation;
 
 import ai.intellistream.chat.security.ApiKeyAuthentication;
+import ai.intellistream.chat.security.TenantContext;
 import io.micronaut.core.order.Ordered;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpRequest;
@@ -34,17 +35,12 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Blocks suspended accounts at the HTTP boundary using {@link SuspensionRegistry}'s lock-free
- * memory check immediately after Micronaut's {@link SecurityFilter} populates authentication.
+ * per-tenant memory check immediately after {@code TenantResolutionFilter} attaches
+ * {@link TenantContext}.
  *
- * <p>Matches Spring's {@code SuspensionEnforcementFilter}:
- * <ul>
- *   <li>Always allows static assets, {@code /branding/}, {@code /actuator/health}, and auth routes
- *       ({@code /login}, {@code /logout}, {@code /oauth2/}) so suspended users can sign out.</li>
- *   <li>Sets {@code Cache-Control: no-store} on every 403 so a cached denial cannot outlive
- *       unsuspension.</li>
- *   <li>Returns structured JSON {@code {code, message, error}} on programmatic paths
- *       ({@code /api}, {@code /mcp}, {@code /ws}) and a self-contained HTML page on browser routes.</li>
- * </ul>
+ * <p>Always allows static assets, {@code /branding/}, {@code /actuator/health}, auth routes,
+ * {@code /workspaces}, and {@code /no-workspace} so a user suspended in Tenant A can still sign
+ * out or switch to Tenant B where they remain active.
  */
 @ServerFilter("/**")
 public final class SuspensionEnforcementFilter implements Ordered {
@@ -52,11 +48,15 @@ public final class SuspensionEnforcementFilter implements Ordered {
     private static final Logger log = LoggerFactory.getLogger(SuspensionEnforcementFilter.class);
 
     public static final String SUSPENDED_MESSAGE =
-            "Your account has been suspended. Contact an administrator if you think this is a mistake.";
+            "Your account has been suspended in this workspace. Contact an administrator if you think this is a mistake.";
 
-    private static final String[] ALWAYS_ALLOWED = {
+    private static final String[] ALWAYS_ALLOWED_PREFIXES = {
             "/css/", "/js/", "/img/", "/fonts/", "/webjars/", "/branding/",
             "/oauth2/", "/login", "/logout", "/actuator/health", "/error"
+    };
+
+    private static final String[] ALWAYS_ALLOWED_EXACT_OR_SUBPATH = {
+            "/workspaces", "/no-workspace"
     };
 
     public static final String JSON_BODY = """
@@ -73,8 +73,10 @@ public final class SuspensionEnforcementFilter implements Ordered {
                      padding: 0 1.5rem; line-height: 1.6; }
               h1 { font-size: 1.5rem; margin-bottom: .5rem; }
               p { color: #444; }
+              a { color: #2563eb; }
             </style></head>
-            <body><h1>Account suspended</h1><p>%s</p></body></html>
+            <body><h1>Account suspended</h1><p>%s</p>
+            <p><a href="/workspaces">Switch workspace</a></p></body></html>
             """.formatted(SUSPENDED_MESSAGE);
 
     private final SuspensionRegistry registry;
@@ -85,6 +87,7 @@ public final class SuspensionEnforcementFilter implements Ordered {
 
     @Override
     public int getOrder() {
+        // Strictly after TenantResolutionFilter (SECURITY.after() - 5) so TenantContext is present.
         return ServerFilterPhase.SECURITY.after();
     }
 
@@ -103,12 +106,18 @@ public final class SuspensionEnforcementFilter implements Ordered {
         }
         var auth = authOpt.get();
         boolean blocked = false;
-        if (auth instanceof ApiKeyAuthentication apiKeyAuth && registry.isSuspended(apiKeyAuth.getUserId())) {
-            blocked = true;
+        if (auth instanceof ApiKeyAuthentication apiKeyAuth) {
+            blocked = registry.isSuspendedUserId(apiKeyAuth.getUserId());
         } else {
-            Object sub = auth.getAttributes().get("sub");
-            if (sub instanceof String s && registry.isSuspendedSubject(s)) {
-                blocked = true;
+            var tenantOpt = request.getAttribute(TenantContext.REQUEST_ATTR, TenantContext.class);
+            if (tenantOpt.isPresent()) {
+                Object sub = auth.getAttributes().get("sub");
+                if (sub instanceof String s && registry.isSuspended(tenantOpt.get().tenantId(), s)) {
+                    blocked = true;
+                }
+            } else {
+                log.debug("SuspensionEnforcementFilter saw authenticated request to {} without TenantContext; "
+                        + "relying on CurrentUser DB backstop", path);
             }
         }
         if (!blocked) {
@@ -133,8 +142,11 @@ public final class SuspensionEnforcementFilter implements Ordered {
 
     static boolean isAlwaysAllowed(@Nullable String path) {
         if (path == null) return false;
-        for (String prefix : ALWAYS_ALLOWED) {
+        for (String prefix : ALWAYS_ALLOWED_PREFIXES) {
             if (path.startsWith(prefix)) return true;
+        }
+        for (String root : ALWAYS_ALLOWED_EXACT_OR_SUBPATH) {
+            if (path.equals(root) || path.startsWith(root + "/")) return true;
         }
         return false;
     }

@@ -102,8 +102,13 @@ public class ConversationAttachmentService {
                 throw new IllegalArgumentException("Caption too long (max 8000 chars)");
             }
 
-            var storageKey = UUID.randomUUID().toString();
-            var target = storageRoot.resolve(storageKey);
+            long tenantId = conversation.tenantId();
+            var storageKey = tenantId + "/" + UUID.randomUUID();
+            var target = storageRoot.resolve(storageKey).normalize();
+            if (!target.startsWith(storageRoot)) {
+                throw new IllegalStateException("Attachment path escaped storage root");
+            }
+            Files.createDirectories(target.getParent());
 
             var buffered = new BufferedInputStream(in, 64 * 1024);
             var resolvedType = AttachmentBytes.sniffContentType(buffered, safeType, safeName);
@@ -115,10 +120,10 @@ public class ConversationAttachmentService {
                     TxCallbacks.afterRollback(status, () -> deleteQuietly(target));
 
                     ConversationMessage savedMessage = captionText.isEmpty()
-                            ? messages.save(ConversationMessage.createNew(conversation.id(), uploader.id(), "", null))
+                            ? messages.save(ConversationMessage.createNew(tenantId, conversation.id(), uploader.id(), "", null))
                             : conversations.post(conversation, uploader, captionText);
                     var saved = repo.save(ConversationAttachment.createNew(
-                            savedMessage.id(), safeName, resolvedType, bytesWritten, storageKey));
+                            tenantId, savedMessage.id(), safeName, resolvedType, bytesWritten, storageKey));
                     conversations.reindexAfterAttachmentChange(savedMessage, uploader.username(), status);
                     quotas.recordUpload(uploader, bytesWritten);
                     return new UploadResult(saved, savedMessage);
@@ -132,16 +137,17 @@ public class ConversationAttachmentService {
 
     @ReadOnly
     public ConversationAttachment requireForDownload(Long conversationId, Long attachmentId, User viewer) {
-        var attachment = repo.findById(attachmentId).orElseThrow(NoSuchElementException::new);
+        var attachment = repo.findByIdAndTenantId(attachmentId, viewer.tenantId())
+                .orElseThrow(NoSuchElementException::new);
         if (attachment.isDeleted()) {
             throw new NoSuchElementException();
         }
-        var message = messages.findById(attachment.conversationMessageId())
+        var message = messages.findByIdAndTenantId(attachment.conversationMessageId(), viewer.tenantId())
                 .orElseThrow(NoSuchElementException::new);
         if (!conversationId.equals(message.conversationId())) {
             throw new NoSuchElementException();
         }
-        var conv = conversations.requireById(conversationId);
+        var conv = conversations.requireById(viewer.tenantId(), conversationId);
         if (!conversations.isMember(conv, viewer)) {
             throw new NoSuchElementException();
         }

@@ -189,19 +189,19 @@ public class SavedMessageService {
 
         Map<Long, Channel> channelMap = new HashMap<>();
         if (!channelIdsToLoad.isEmpty()) {
-            for (var ch : channels.findByIdIn(channelIdsToLoad)) {
+            for (var ch : channels.findByTenantIdAndIdIn(viewer.tenantId(), channelIdsToLoad)) {
                 channelMap.put(ch.id(), ch);
             }
         }
 
         Map<Long, Conversation> convMap = new HashMap<>();
         if (!convIdsToLoad.isEmpty()) {
-            for (var c : conversations.findByIdIn(convIdsToLoad)) {
+            for (var c : conversations.findByTenantIdAndIdIn(viewer.tenantId(), convIdsToLoad)) {
                 convMap.put(c.id(), c);
             }
         }
 
-        Map<Long, User> authorMap = userService.findByIdMap(authorIdsToLoad);
+        Map<Long, User> authorMap = userService.findByIdMapInTenant(viewer.tenantId(), authorIdsToLoad);
         var directLabels = directConversationLabels(viewer, convMap, memberConversationIds);
 
         var readableBodies = new ArrayList<String>(rows.size());
@@ -220,7 +220,7 @@ public class SavedMessageService {
                 }
             }
         }
-        var knownMentions = markdown.resolveMentionUsernames(readableBodies);
+        var knownMentions = markdown.resolveMentionUsernames(viewer.tenantId(), readableBodies);
 
         var out = new ArrayList<SavedMessageDto>(rows.size());
         for (var save : rows) {

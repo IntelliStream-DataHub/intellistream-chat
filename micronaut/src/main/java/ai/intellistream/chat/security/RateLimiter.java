@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.security;
 
+import ai.intellistream.chat.domain.User;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.scheduling.annotation.Scheduled;
 import jakarta.inject.Inject;
@@ -130,6 +131,10 @@ public class RateLimiter {
 
     public int bucketCount() {
         return windows.size();
+    }
+
+    public boolean tryAcquire(User user, String action, int limit, Duration window) {
+        return tryAcquire(user.rateLimitKey(), action, limit, window);
     }
 
     public boolean tryAcquire(String key, String action, int limit, Duration window) {

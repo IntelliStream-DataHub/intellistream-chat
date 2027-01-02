@@ -61,23 +61,47 @@ public interface ChannelExtrasHook {
         return Map.of();
     }
 
+    default List<MessageDto> decorateChannelMessages(long tenantId, List<MessageDto> messages) {
+        return decorateChannelMessages(messages);
+    }
+
     default List<MessageDto> decorateChannelMessages(List<MessageDto> messages) {
         return messages;
+    }
+
+    default MessageDto decorateChannelMessage(long tenantId, MessageDto message) {
+        return decorateChannelMessage(message);
     }
 
     default MessageDto decorateChannelMessage(MessageDto message) {
         return message;
     }
 
+    default List<ConversationMessageDto> decorateConversationMessages(long tenantId, List<ConversationMessageDto> messages) {
+        return decorateConversationMessages(messages);
+    }
+
     default List<ConversationMessageDto> decorateConversationMessages(List<ConversationMessageDto> messages) {
         return messages;
+    }
+
+    default ConversationMessageDto decorateConversationMessage(long tenantId, ConversationMessageDto message) {
+        return decorateConversationMessage(message);
     }
 
     default ConversationMessageDto decorateConversationMessage(ConversationMessageDto message) {
         return message;
     }
 
+    default void unfurlChannelMessage(long tenantId, MessageDto dto) {
+        unfurlChannelMessage(dto);
+    }
+
     default void unfurlChannelMessage(MessageDto dto) {}
+
+    default void unfurlConversationMessage(long tenantId, ConversationMessageDto dto) {
+        unfurlConversationMessage(dto);
+    }
 
     default void unfurlConversationMessage(ConversationMessageDto dto) {}
 

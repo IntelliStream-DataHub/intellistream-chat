@@ -45,9 +45,9 @@ public class DefaultMessageIndexHook implements MessageIndexHook {
     }
 
     @Override
-    public void indexChannelMessage(long messageId, long channelId, String authorUsername,
-                                    String bodyMarkdown, List<String> filenames) {
-        index.index(messageId, channelId, authorUsername, bodyMarkdown, filenames);
+    public void indexChannelMessage(long messageId, long tenantId, long channelId,
+                                    String authorUsername, String bodyMarkdown, List<String> filenames) {
+        index.index(messageId, tenantId, channelId, authorUsername, bodyMarkdown, filenames);
     }
 
     @Override
@@ -55,7 +55,7 @@ public class DefaultMessageIndexHook implements MessageIndexHook {
         if (batch.isEmpty()) return;
         var mapped = batch.stream()
                 .map(r -> new MessageIndexService.IndexedMessage(
-                        r.id(), r.channelId(), r.authorUsername(), r.bodyMarkdown(), r.filenames()))
+                        r.id(), r.tenantId(), r.channelId(), r.authorUsername(), r.bodyMarkdown(), r.filenames()))
                 .toList();
         index.indexNew(mapped);
     }
@@ -67,15 +67,15 @@ public class DefaultMessageIndexHook implements MessageIndexHook {
     }
 
     @Override
-    public void indexConversationMessage(long messageId, long conversationId, String authorUsername,
-                                         String bodyMarkdown, List<String> filenames) {
-        index.indexConversationMessage(messageId, conversationId, authorUsername, bodyMarkdown, filenames);
+    public void indexConversationMessage(long messageId, long tenantId, long conversationId,
+                                         String authorUsername, String bodyMarkdown, List<String> filenames) {
+        index.indexConversationMessage(messageId, tenantId, conversationId, authorUsername, bodyMarkdown, filenames);
     }
 
     @Override
-    public void indexNewConversationMessage(long messageId, long conversationId, String authorUsername,
-                                            String bodyMarkdown, List<String> filenames) {
-        index.indexNewConversationMessage(messageId, conversationId, authorUsername, bodyMarkdown, filenames);
+    public void indexNewConversationMessage(long messageId, long tenantId, long conversationId,
+                                            String authorUsername, String bodyMarkdown, List<String> filenames) {
+        index.indexNewConversationMessage(messageId, tenantId, conversationId, authorUsername, bodyMarkdown, filenames);
     }
 
     @Override

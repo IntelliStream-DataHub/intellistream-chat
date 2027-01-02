@@ -101,9 +101,9 @@ public class MessageForwardService {
     }
 
     private Message requireReadableSource(Long sourceMessageId, User actor) {
-        var source = messages.findLiveById(sourceMessageId)
+        var source = messages.findLiveByIdAndTenantId(sourceMessageId, actor.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + sourceMessageId));
-        var channel = channelService.requireById(source.channelId());
+        var channel = channelService.requireById(actor.tenantId(), source.channelId());
         channelService.requireMember(channel, actor);
         return source;
     }
