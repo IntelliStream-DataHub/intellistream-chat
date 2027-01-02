@@ -2160,6 +2160,23 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
         </td>
       </tr>
       <tr>
+        <td><code>ichat.proxy.trusted-cidrs</code></td><td><code>ICHAT_PROXY_TRUSTED_CIDRS</code></td>
+        <td><code>127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, ::1/128, fe80::/10, fc00::/7</code></td>
+        <td>
+          Comma-separated IP/CIDR allowlist of reverse proxies permitted to supply
+          <code>X-Forwarded-{For,Host,Proto,Port}</code> (checked by
+          <code>TrustedProxyPolicy</code>). Narrow this to your exact ingress/proxy CIDR(s) in
+          shared VPC or Kubernetes networks, or set <code>none</code> to disable proxy header trust
+          completely when exposed directly without a reverse proxy. Invalid entries are rejected
+          with <code>IllegalArgumentException</code>. <code>X-Forwarded-Proto</code>, <code>X-Forwarded-Host</code>, and
+          <code>X-Forwarded-Port</code> resolve from the <b>rightmost</b> comma-separated hop
+          across all header lines so client-injected leftmost values cannot spoof scheme or host;
+          in multi-proxy chains, the final trusted proxy must therefore overwrite or forward the
+          client-facing scheme, host, and port. <code>X-Forwarded-For</code> is walked
+          right-to-left past trusted proxy CIDRs and ignored completely for untrusted peers.
+        </td>
+      </tr>
+      <tr>
         <td>WebSocket <code>Origin</code> check</td><td>(same-origin)</td><td>resolved request host/scheme</td>
         <td>
           Micronaut's <code>WsEndpoint</code> enforces strict same-origin on WebSocket handshakes
@@ -2185,19 +2202,28 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
   </table>
   </div>
   <p>
-    <code>micronaut.server.host-resolution</code> reads <code>X-Forwarded-Proto</code>,
-    <code>X-Forwarded-Host</code>, and <code>X-Forwarded-Port</code> only when the peer is a
-    trusted proxy (loopback, RFC 1918 private networks, link-local, CGNAT, or IPv6 ULA). A request
-    arriving from a trusted proxy with <code>X-Forwarded-Proto: https</code> is treated as secure,
-    so session and CSRF cookies get their <code>Secure</code> flag automatically.
+    <code>TrustedProxyHttpHostResolver</code> (backing <code>micronaut.server.host-resolution</code>)
+    honours <code>X-Forwarded-Proto</code>, <code>X-Forwarded-Host</code>, and
+    <code>X-Forwarded-Port</code> only when the immediate socket peer matches
+    <code>ichat.proxy.trusted-cidrs</code> (defaulting to loopback, RFC 1918 private networks,
+    link-local, CGNAT, and IPv6 ULA; set to your exact proxy CIDR(s) or <code>none</code> to
+    disable). All three headers use the <b>rightmost</b> hop across all header lines; in
+    multi-proxy chains, ensure the final trusted proxy overwrites or forwards the client-facing
+    scheme, host, and port. <code>SecurityHeadersFilter</code>,
+    <code>ProxyAwareCookieSessionStrategy</code>, and <code>CsrfProtectionFilter</code> check the
+    rightmost <code>X-Forwarded-Proto</code> via <code>TrustedProxyPolicy</code> so HTTPS requests
+    from a trusted proxy receive HSTS and <code>Secure</code> session/CSRF cookies automatically.
   </p>
   <p>
-    Have your reverse proxy <em>overwrite</em> <code>X-Forwarded-For</code> rather than appending
+    For client IP resolution (anonymous <a href="#secrets">one-time secret</a> opens and
+    per-address rate limits), <code>TrustedProxyPolicy</code> walks <code>X-Forwarded-For</code>
+    right-to-left across all header lines past trusted proxy CIDRs, ignoring the header completely
+    when the socket peer is untrusted or <code>ICHAT_PROXY_TRUSTED_CIDRS=none</code>. Still have
+    your edge reverse proxy <em>overwrite</em> <code>X-Forwarded-For</code> rather than appending
     blindly to client-supplied values (e.g.
     <code>proxy_set_header X-Forwarded-For $remote_addr;</code> in nginx,
-    <code>http-request set-header X-Forwarded-For %[src]</code> in haproxy), so clients cannot
-    spoof the address recorded for anonymous <a href="#secrets">one-time secret</a> opens or
-    per-address rate limits. The configurations in <code>frontend.md</code> do.
+    <code>http-request set-header X-Forwarded-For %[src]</code> in haproxy), as the configurations
+    in <code>frontend.md</code> do.
   </p>
 </section>
 
@@ -2274,23 +2300,29 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
       <tr>
         <td><code>ichat.tenancy.default-org-id</code></td><td><code>ICHAT_DEFAULT_ORG_ID</code></td><td><code>default</code></td>
         <td>
-          Keycloak organization UUID to bind to the seeded tenant #1 row when upgrading a legacy
-          single-tenant V21 database into multi-tenant Micronaut. Set explicitly to your target
-          organization UUID during migration; otherwise leave at its default.
+          Immutable Keycloak organization UUID to bind to the seeded tenant #1 row when upgrading a
+          legacy single-tenant V21 database into multi-tenant Micronaut. Relinking matches the
+          organization UUID only (never mutable aliases/slugs, and the unconfigured
+          <code>default</code> value never auto-relinks an org aliased <code>default</code>). Set
+          explicitly to your target organization UUID during migration; otherwise leave at its
+          default.
         </td>
       </tr>
       <tr>
-        <td><code>ichat.identity.link-by-verified-email</code></td><td><code>ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL</code></td><td><code>true</code></td>
+        <td><code>ichat.identity.link-by-verified-email</code></td><td><code>ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL</code></td><td><code>false</code></td>
         <td>
           Accounts are keyed on <code>(tenant_id, subject)</code>, which an identity provider
-          promises not to change for a person per realm. When migrating a realm so existing users
-          arrive with a new subject and their old email, enabling this re-keys a single matching
-          same-tenant account when the email is <b>verified</b> instead of creating a duplicate
-          account. Unverified emails never link, and neither does an email two accounts already
-          share. Set <code>ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL=false</code> in deployments where
-          email addresses can be reassigned to a different person (or outside planned realm
-          migrations). Brokered accounts count as verified only if the identity provider in Keycloak
-          has <b>Trust Email</b> enabled or the realm verifies email itself.
+          promises not to change for a person per realm. <b>Off by default</b> so recycled
+          corporate email addresses cannot take over a prior user's account; enable strictly as an
+          explicit one-time opt-in during a planned realm migration (where existing users arrive
+          with a new subject and their old email) and turn back off afterwards. When enabled, a
+          never-seen subject with a <b>verified</b> email held by exactly one existing account in
+          the same tenant re-keys that account instead of creating a duplicate &mdash; revoking
+          existing personal API keys, closing live WebSocket sessions, and recording a
+          <code>user.identity.relink</code> entry in the workspace audit log. Unverified emails
+          never link, and neither does an email two accounts already share. Brokered accounts count
+          as verified only if the identity provider in Keycloak has <b>Trust Email</b> enabled or
+          the realm verifies email itself.
         </td>
       </tr>
     </tbody>
@@ -2621,6 +2653,13 @@ ICHAT_TURN_SECRET=&lt;something unguessable&gt; \
     </tbody>
   </table>
   </div>
+  <p>
+    Legacy realm-wide Keycloak moderation write-through
+    (<code>ichat.moderation.keycloak-writethrough.enabled=true</code>) is removed in multi-tenant
+    mode and fails startup fast: disabling a user realm-wide would lock them out of unrelated
+    customer workspaces. Use tenant-local suspension in <code>/admin</code> or remove the user from
+    their Keycloak organization instead.
+  </p>
 </section>
 
 <section class="doc" id="config-cleanup">
@@ -2725,11 +2764,13 @@ ICHAT_TURN_SECRET=&lt;something unguessable&gt; \
   </table>
   </div>
   <p>
-    Two things about the proxy matter here. The address recorded for an anonymous opener is the
-    leftmost <code>X-Forwarded-For</code> entry, so the proxy must <em>set</em> that header rather
-    than append to it (see <a href="#config-http">HTTP and the proxy</a>). And Web Crypto only exists
-    over HTTPS (or on <code>localhost</code>), so sharing and opening secrets doesn't work on a
-    plain-HTTP address.
+    Two things about the proxy matter here. The address recorded for an anonymous opener is
+    resolved by walking <code>X-Forwarded-For</code> right-to-left past trusted proxies configured
+    in <code>ichat.proxy.trusted-cidrs</code> (ignoring the header completely when the direct peer
+    is untrusted or proxy trust is set to <code>none</code>); your edge proxy should still
+    <em>set</em> rather than append to <code>X-Forwarded-For</code> (see
+    <a href="#config-http">HTTP and the proxy</a>). And Web Crypto only exists over HTTPS (or on
+    <code>localhost</code>), so sharing and opening secrets doesn't work on a plain-HTTP address.
   </p>
 </section>
 
@@ -3003,7 +3044,8 @@ mail.default-repeat-delay-minutes  -&gt; ichat.mail.default-repeat-delay-minutes
     Past the redirect it is Keycloak's ordinary first-broker-login: the account is created in
     <code>ichat-realm</code> and added to the organisation. Enable <b>Trust Email</b> on the
     provider if you rely on verified emails during a planned realm migration
-    (<code>ichat.identity.link-by-verified-email</code>). Once at least one organisation exists,
+    (<code>ichat.identity.link-by-verified-email=true</code>, off by default; turn back off after
+    the migration). Once at least one organisation exists,
     the login page becomes <i>identity-first</i> (email first, then password or IdP redirect). The
     bundled login theme handles that without changes because it inherits every template from the
     base theme (<a href="#config-login-theme">next section</a>); a <b>custom browser flow</b>, if

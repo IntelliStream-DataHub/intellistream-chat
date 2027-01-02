@@ -33,15 +33,18 @@ single-tenant data into a default workspace.
   Existing flat V21 files continue to be read seamlessly; new multi-tenant files are stored under
   `{dir}/{tenantId}/...`, and Lucene automatically rebuilds on first boot (`SCHEMA_VERSION` 3 → 4)
   to index `tenant_id`.
-- **Environment variables:** All existing `SERVER_*`, `ICHAT_*`, and `KEYCLOAK_*` environment
-  variables continue to work, including:
+- **Environment variables:** Existing `SERVER_*`, `ICHAT_*`, and `KEYCLOAK_*` environment
+  variables continue to work — with the exceptions noted under
+  [Notable operational differences](#notable-operational-differences) below (in particular,
+  `ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL` now defaults to `false`, and
+  `ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_ENABLED=true` fails startup fast) — including:
   - Database & optional read replica (`ICHAT_DB_URL`, `ICHAT_DB_USERNAME`, `ICHAT_DB_PASSWORD`, `ICHAT_DB_POOL_SIZE`, `ICHAT_DB_REPLICA_*`)
   - Optional Vault / OpenBao KV-v2 backend (`ICHAT_VAULT_*`, token or AppRole + `-file` credentials, all 23 recognised KV-v2 keys)
   - Keycloak OIDC (`KEYCLOAK_ISSUER_URI`, `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET`, `ICHAT_JWT_ACCEPTED_CLIENTS`)
   - Multi-tenancy (`ICHAT_DEFAULT_ORG_ID`, `ICHAT_ORG_ADMIN_GROUP`, `ICHAT_OIDC_ORG_REFRESH_INTERVAL` — see [Keycloak Organizations setup](#configuring-keycloak-268-organizations--organization-groups) below)
   - SMTP email notifications (`ICHAT_MAIL_*`), WebRTC calls (`ICHAT_CALLS_*`, `ICHAT_TURN_*`), secrets (`ICHAT_SECRETS_*`), moderation/retention (`ICHAT_RETENTION_*`, `ICHAT_PURGE_*`), cleanup (`ICHAT_CLEANUP_*`), MCP (`ICHAT_MCP_ENABLED`), and API docs (`ICHAT_API_DOCS_ENABLED`)
 - **Keycloak client URLs:** Same redirect URI (`/login/oauth2/code/keycloak`), same login URL (`/login` / `/oauth2/authorization/keycloak`), same RP-initiated logout (`POST /logout`), same registration link (`/oauth2/authorization/keycloak?action=register`). Multi-tenancy uses a **single realm** with Keycloak 26.8+ Organizations and Organization Groups (configured below).
-- **Reverse proxy (nginx / HAProxy):** Same HTTP + WebSocket (`/ws`) proxy config and `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Port` headers. Only trusted local/private proxies are honoured.
+- **Reverse proxy (nginx / HAProxy):** Same HTTP + WebSocket (`/ws`) proxy config and `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Port` headers. Trusted proxy peers are controlled by `ICHAT_PROXY_TRUSTED_CIDRS` (`ichat.proxy.trusted-cidrs`, defaulting to loopback, RFC 1918, link-local, CGNAT, and IPv6 ULA; narrow to your exact proxy CIDR(s) or set `none` to disable). `X-Forwarded-{Proto,Host,Port}` use the **rightmost** hop across all header lines (so in multi-proxy chains the final trusted hop must overwrite/forward client-facing scheme, host, and port), and `X-Forwarded-For` is walked right-to-left past trusted proxies.
 
 ## Configuring Keycloak 26.8+ Organizations & Organization Groups
 
@@ -97,11 +100,13 @@ Before cutting over an existing realm (or when building a new production realm b
      `keycloak_org_id='default'` row created by `V22__multi_tenant.sql`). On the first login for
      that organization, Micronaut atomically relinks tenant `id=1` from `'default'` to that UUID.
      Verify the UUID in Keycloak (**Organizations → `<org>` → URL / API**) **before** starting the
-     app for the first time: if you omit `ICHAT_DEFAULT_ORG_ID` (and the org alias is not
-     `default`), the first login creates a new empty tenant row (`id=2`, etc.) leaving users in an
-     empty workspace, and setting the variable afterwards will not relink automatically because
-     relinking runs only when no row exists for that `keycloak_org_id` (requiring manual database
-     cleanup to fix).
+     app for the first time: `TenantService` strictly matches the immutable Keycloak organization
+     UUID only (mutable aliases/slugs are never matched, and the unconfigured default `default`
+     never auto-relinks an organization aliased `default`). If you omit `ICHAT_DEFAULT_ORG_ID` or
+     set it to an alias instead of the UUID, the first login creates a new empty tenant row (`id=2`,
+     etc.) leaving users in an empty workspace, and setting the variable afterwards will not relink
+     automatically because relinking runs only when no row exists for that `keycloak_org_id`
+     (requiring manual database cleanup to fix).
    - **`ICHAT_ORG_ADMIN_GROUP`** (`ichat.security.keycloak.org-admin-group`, default
      `/workspace-admins`): Organization group path whose members receive workspace `/admin` access
      in that tenant.
@@ -128,7 +133,9 @@ Before cutting over an existing realm (or when building a new production realm b
    - `SPRING_DATASOURCE_USERNAME` → `ICHAT_DB_USERNAME`
    - `SPRING_DATASOURCE_PASSWORD` → `ICHAT_DB_PASSWORD`
    - `SPRING_PROFILES_ACTIVE=dev` → `MICRONAUT_ENVIRONMENTS=dev`
-   - `SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES`: no equivalent override is needed for proxies on loopback, RFC 1918 private, link-local, CGNAT (`100.64.0.0/10`), or IPv6 ULA (`fc00::/7`) addresses, which are always trusted by `SecurityHeadersFilter.isTrustedProxy`; if your reverse proxy connects from a public IP outside those ranges, terminate TLS on a local/private hop instead.
+   - `SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES` → `ICHAT_PROXY_TRUSTED_CIDRS` (`ichat.proxy.trusted-cidrs`, backed by `TrustedProxyPolicy`): defaults to loopback, RFC 1918 private, link-local, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) (`127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,::1/128,fe80::/10,fc00::/7`). Narrow to your exact ingress/proxy CIDR(s) in shared VPC/Kubernetes networks (or include a dedicated proxy CIDR if outside those ranges), or set `ICHAT_PROXY_TRUSTED_CIDRS=none` to disable proxy header trust completely; invalid CIDRs are rejected with `IllegalArgumentException`. `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-Port` use the **rightmost** hop across all header lines to prevent client-injected spoofing, so in multi-proxy chains the final trusted hop must overwrite/forward the client-facing scheme, host, and port; `X-Forwarded-For` is walked right-to-left past trusted proxies.
+5. **Verified-email account linking defaults to `false`:** `ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL` (`ichat.identity.link-by-verified-email`) now defaults to **`false`** (was `true` in Spring Boot) so recycled corporate email addresses cannot hijack an existing user's history. Enable it strictly as an explicit one-time opt-in during a realm migration and set it back to `false` afterwards. When a same-tenant verified-email relink triggers, Micronaut revokes existing personal API keys, closes live WebSocket sessions, and records a `user.identity.relink` `AdminAudit` entry.
+6. **Keycloak moderation write-through removed (fails startup fast):** `ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_*` is unsupported in multi-tenant Keycloak Organizations mode because disabling a user realm-wide would lock them out of unrelated customer workspaces. Setting `ichat.moderation.keycloak-writethrough.enabled=true` (`ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_ENABLED=true`) **fails startup fast** with `IllegalStateException`. Remove those variables before starting Micronaut and use tenant-local suspension in `/admin` (or remove the user from their Keycloak organization).
 
 ## Build & upgrade steps
 
@@ -160,7 +167,10 @@ Before cutting over an existing realm (or when building a new production realm b
    back to a pre-V22 Spring Boot build requires restoring them.
 4. **Update `/etc/intellistream-chat/env`, replace the JAR, and start Micronaut:**
    Add `ICHAT_DEFAULT_ORG_ID=<keycloak-org-uuid>` (plus `ICHAT_ORG_ADMIN_GROUP` /
-   `ICHAT_OIDC_ORG_REFRESH_INTERVAL` if overriding defaults) to `/etc/intellistream-chat/env`, then:
+   `ICHAT_OIDC_ORG_REFRESH_INTERVAL` if overriding defaults), remove any legacy
+   `ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_*` entries, and apply any proxy/email-linking overrides
+   from [Notable operational differences](#notable-operational-differences) (items 4–6) to
+   `/etc/intellistream-chat/env`, then:
    ```bash
    sudo cp micronaut/build/libs/intellistream-chat-micronaut-*-all.jar /opt/intellistream-chat/intellistream-chat.jar
    sudo systemctl start intellistream-chat
