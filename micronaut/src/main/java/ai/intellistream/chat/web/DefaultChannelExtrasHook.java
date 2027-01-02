@@ -87,32 +87,33 @@ public class DefaultChannelExtrasHook implements ChannelExtrasHook {
     }
 
     @Override
-    public List<MessageDto> decorateChannelMessages(List<MessageDto> messages) {
-        return linkPreviews.decorate(messages);
+    public List<MessageDto> decorateChannelMessages(long tenantId, List<MessageDto> messages) {
+        return linkPreviews.decorate(tenantId, messages);
     }
 
     @Override
-    public MessageDto decorateChannelMessage(MessageDto message) {
-        return linkPreviews.decorate(message);
+    public MessageDto decorateChannelMessage(long tenantId, MessageDto message) {
+        return linkPreviews.decorate(tenantId, message);
     }
 
     @Override
-    public List<ConversationMessageDto> decorateConversationMessages(List<ConversationMessageDto> messages) {
-        return linkPreviews.decorateConversation(messages);
+    public List<ConversationMessageDto> decorateConversationMessages(long tenantId,
+                                                                     List<ConversationMessageDto> messages) {
+        return linkPreviews.decorateConversation(tenantId, messages);
     }
 
     @Override
-    public ConversationMessageDto decorateConversationMessage(ConversationMessageDto message) {
-        return linkPreviews.decorate(message);
+    public ConversationMessageDto decorateConversationMessage(long tenantId, ConversationMessageDto message) {
+        return linkPreviews.decorate(tenantId, message);
     }
 
     @Override
-    public void unfurlChannelMessage(MessageDto dto) {
-        linkPreviews.unfurl(dto);
+    public void unfurlChannelMessage(long tenantId, MessageDto dto) {
+        linkPreviews.unfurl(tenantId, dto);
     }
 
     @Override
-    public void unfurlConversationMessage(ConversationMessageDto dto) {
-        linkPreviews.unfurl(dto);
+    public void unfurlConversationMessage(long tenantId, ConversationMessageDto dto) {
+        linkPreviews.unfurl(tenantId, dto);
     }
 }

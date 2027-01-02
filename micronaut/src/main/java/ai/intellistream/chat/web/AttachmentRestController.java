@@ -20,6 +20,7 @@ import ai.intellistream.chat.domain.Attachment;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.AttachmentService;
 import ai.intellistream.chat.service.ChannelExtrasHook;
 import ai.intellistream.chat.service.ChannelService;
@@ -88,13 +89,14 @@ public class AttachmentRestController {
     @Consumes(MediaType.ALL)
     public MessageDto upload(@PathVariable Long channelId,
                              ServerHttpRequest<?> request,
-                             Authentication auth) throws IOException {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "attachment-upload", 10, Duration.ofMinutes(1))) {
+                             Authentication auth,
+                             TenantContext tenant) throws IOException {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "attachment-upload", 10, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("upload rate exceeded");
         }
-        var channel = channelService.requireById(channelId);
-        var maxBytes = currentUser.uploadCapBytes(auth);
+        var channel = channelService.requireById(me.tenantId(), channelId);
+        var maxBytes = currentUser.uploadCapBytes(auth, tenant);
         AttachmentService.UploadResult result;
         try (var upload = RawUpload.from(request, true)) {
             result = attachmentService.upload(
@@ -104,32 +106,36 @@ public class AttachmentRestController {
 
         var message = result.message();
         var dto = MessageDto.from(message, me,
-                markdown.render(message.bodyMarkdown()),
+                markdown.render(me.tenantId(), message.bodyMarkdown()),
                 List.of(AttachmentDto.from(result.attachment())),
                 List.of(), 0L, result.mentionedUsernames(), null, null);
         wsHub.broadcast("/topic/channels/" + channelId, MessageEvent.created(dto));
-        channelAlerts.alertMessage(dto);
-        extras.unfurlChannelMessage(dto);
+        channelAlerts.alertMessage(me.tenantId(), me.id(), dto);
+        extras.unfurlChannelMessage(me.tenantId(), dto);
         return dto;
     }
 
     @Get("/api/attachments/{id}/markdown")
-    public MarkdownPreviewDto markdownPreview(@PathVariable Long id, Authentication auth) throws IOException {
-        var attachment = requireForPreview(id, auth);
+    public MarkdownPreviewDto markdownPreview(@PathVariable Long id,
+                                              Authentication auth,
+                                              TenantContext tenant) throws IOException {
+        var attachment = requireForPreview(id, auth, tenant);
         return AttachmentPreviews.markdown(attachment.filename(), attachment.contentType(),
                 attachmentService.resolve(attachment), markdown);
     }
 
     @Get("/api/attachments/{id}/html")
-    public HtmlPreviewDto htmlPreview(@PathVariable Long id, Authentication auth) throws IOException {
-        var attachment = requireForPreview(id, auth);
+    public HtmlPreviewDto htmlPreview(@PathVariable Long id,
+                                      Authentication auth,
+                                      TenantContext tenant) throws IOException {
+        var attachment = requireForPreview(id, auth, tenant);
         return AttachmentPreviews.html(attachment.filename(), attachment.contentType(),
                 attachmentService.resolve(attachment));
     }
 
-    private Attachment requireForPreview(Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "attachment-preview", 30, Duration.ofMinutes(1))) {
+    private Attachment requireForPreview(Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "attachment-preview", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("attachment preview rate exceeded");
         }
         return attachmentService.requireForDownload(id, me);
@@ -139,9 +145,10 @@ public class AttachmentRestController {
     public HttpResponse<?> download(@PathVariable Long id,
                                     @Nullable @QueryValue("disposition") String dispositionParam,
                                     HttpRequest<?> request,
-                                    Authentication auth) throws IOException {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "attachment-download", 200, Duration.ofMinutes(1))) {
+                                    Authentication auth,
+                                    TenantContext tenant) throws IOException {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "attachment-download", 200, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("attachment download rate exceeded");
         }
         var attachment = attachmentService.requireForDownload(id, me);

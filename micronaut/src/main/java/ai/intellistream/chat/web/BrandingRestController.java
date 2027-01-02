@@ -16,7 +16,14 @@
 
 package ai.intellistream.chat.web;
 
+import ai.intellistream.chat.domain.Tenant;
+import ai.intellistream.chat.security.ApiKeyAuthentication;
+import ai.intellistream.chat.security.KeycloakOpenIdAuthenticationMapper;
+import ai.intellistream.chat.security.KeycloakOrgClaimsParser;
+import ai.intellistream.chat.security.TenantContext;
+import ai.intellistream.chat.security.TenantSummary;
 import ai.intellistream.chat.service.AppSettingsService;
+import ai.intellistream.chat.service.TenantService;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpRequest;
@@ -24,11 +31,14 @@ import io.micronaut.http.HttpResponse;
 import io.micronaut.http.HttpStatus;
 import io.micronaut.http.annotation.Controller;
 import io.micronaut.http.annotation.Get;
+import io.micronaut.http.annotation.PathVariable;
 import io.micronaut.http.annotation.QueryValue;
+import io.micronaut.http.server.HttpServerConfiguration;
 import io.micronaut.http.server.types.files.SystemFile;
 import io.micronaut.scheduling.TaskExecutors;
 import io.micronaut.scheduling.annotation.ExecuteOn;
 import io.micronaut.security.annotation.Secured;
+import io.micronaut.security.authentication.Authentication;
 import io.micronaut.security.rules.SecurityRule;
 import org.jspecify.annotations.Nullable;
 
@@ -44,33 +54,85 @@ import java.util.Locale;
 public class BrandingRestController {
 
     private final AppSettingsService settings;
+    private final TenantService tenantService;
+    private final KeycloakOrgClaimsParser orgClaimsParser;
+    private final HttpServerConfiguration serverConfiguration;
     private final Path brandingDir;
 
     public BrandingRestController(AppSettingsService settings,
+                                  TenantService tenantService,
+                                  KeycloakOrgClaimsParser orgClaimsParser,
+                                  HttpServerConfiguration serverConfiguration,
                                   @Value("${ichat.branding.dir:./data/branding}") String brandingDirPath) {
         this.settings = settings;
+        this.tenantService = tenantService;
+        this.orgClaimsParser = orgClaimsParser;
+        this.serverConfiguration = serverConfiguration;
         this.brandingDir = Path.of(brandingDirPath).toAbsolutePath().normalize();
+    }
+
+    /**
+     * Serves a tenant-scoped custom logo only to callers authorized for {@code tenantSlug} (active
+     * workspace, accessible workspace in their OIDC/JWT memberships, or matching custom-domain
+     * {@code Host}). Never emits {@code public} caching so shared proxies cannot cache across
+     * tenants.
+     */
+    @Get("/branding/logo/{tenantSlug}")
+    public HttpResponse<?> tenantLogo(@PathVariable String tenantSlug,
+                                      @Nullable @QueryValue("v") Long versionParam,
+                                      @Nullable Authentication auth,
+                                      @Nullable TenantContext tenant,
+                                      HttpRequest<?> request) throws IOException {
+        Long authorizedTenantId = resolveAuthorizedTenantId(tenantSlug, auth, tenant, request);
+        if (authorizedTenantId == null) {
+            return HttpResponse.status(HttpStatus.FORBIDDEN)
+                    .header(HttpHeaders.CACHE_CONTROL, "private, no-store");
+        }
+        return serveLogo(authorizedTenantId, versionParam, request, true);
     }
 
     @Get("/branding/logo")
     public HttpResponse<?> logo(@Nullable @QueryValue("v") Long versionParam,
+                                @Nullable TenantContext tenant,
                                 HttpRequest<?> request) throws IOException {
-        var s = settings.current();
+        Long targetTenantId = tenant != null
+                ? tenant.tenantId()
+                : CommonViewModelDecorator.resolveTenantByHost(request, serverConfiguration, tenantService)
+                        .map(Tenant::id).orElse(null);
+        if (targetTenantId == null) {
+            return HttpResponse.temporaryRedirect(URI.create("/img/logo.svg"))
+                    .status(HttpStatus.FOUND)
+                    .header(HttpHeaders.CACHE_CONTROL, "private, no-store");
+        }
+        return serveLogo(targetTenantId, versionParam, request, false);
+    }
+
+    private HttpResponse<?> serveLogo(long tenantId,
+                                      @Nullable Long versionParam,
+                                      HttpRequest<?> request,
+                                      boolean slugKeyed) throws IOException {
+        var s = settings.current(tenantId);
         if (!s.hasCustomLogo()) {
             return HttpResponse.temporaryRedirect(URI.create("/img/logo.svg"))
                     .status(HttpStatus.FOUND)
-                    .header(HttpHeaders.CACHE_CONTROL, "no-cache");
+                    .header(HttpHeaders.CACHE_CONTROL, slugKeyed ? "private, no-cache" : "private, no-store");
         }
-        var path = brandingDir.resolve(s.logoPath()).normalize();
-        if (!path.startsWith(brandingDir) || !Files.isRegularFile(path)) {
-            return HttpResponse.notFound();
+        var path = AppSettingsService.resolveLogoPath(brandingDir, s.logoPath());
+        if (path == null || !Files.isRegularFile(path)) {
+            return HttpResponse.notFound()
+                    .header(HttpHeaders.CACHE_CONTROL, "private, no-store");
         }
         var version = s.logoVersion();
-        var etag = "\"" + s.logoPath() + "-" + version + "\"";
-        var cacheControl = (versionParam != null && version > 0 && versionParam.longValue() == version)
-                ? "public, max-age=31536000, immutable"
-                : "public, max-age=86400";
-        if (UploadParts.etagMatches(request, etag)) {
+        var etag = "\"" + tenantId + "-" + s.logoPath() + "-" + version + "\"";
+        String cacheControl;
+        if (slugKeyed) {
+            cacheControl = (versionParam != null && version > 0 && versionParam.longValue() == version)
+                    ? "private, max-age=31536000, immutable"
+                    : "private, max-age=86400";
+        } else {
+            cacheControl = "private, no-store";
+        }
+        if (slugKeyed && UploadParts.etagMatches(request, etag)) {
             return HttpResponse.status(HttpStatus.NOT_MODIFIED)
                     .header(HttpHeaders.ETAG, etag)
                     .header(HttpHeaders.CACHE_CONTROL, cacheControl);
@@ -90,5 +152,39 @@ public class BrandingRestController {
             resp.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"logo.svg\"");
         }
         return resp;
+    }
+
+    private @Nullable Long resolveAuthorizedTenantId(String tenantSlug,
+                                                     @Nullable Authentication auth,
+                                                     @Nullable TenantContext tenant,
+                                                     HttpRequest<?> request) {
+        if (tenantSlug == null || tenantSlug.isBlank()) {
+            return null;
+        }
+        String needle = tenantSlug.trim();
+        if (tenant != null) {
+            if (tenant.slug().equalsIgnoreCase(needle)) {
+                return tenant.tenantId();
+            }
+            for (TenantSummary available : tenant.availableTenants()) {
+                if (available.slug().equalsIgnoreCase(needle)) {
+                    return available.tenantId();
+                }
+            }
+        } else if (auth != null && !(auth instanceof ApiKeyAuthentication)) {
+            var orgs = KeycloakOpenIdAuthenticationMapper.organizationsOf(auth, orgClaimsParser);
+            for (TenantSummary available : tenantService.resolveAvailableTenants(orgs, orgClaimsParser)) {
+                if (available.slug().equalsIgnoreCase(needle)) {
+                    return available.tenantId();
+                }
+            }
+        }
+        var domainTenant = CommonViewModelDecorator.resolveTenantByHost(request, serverConfiguration, tenantService);
+        if (domainTenant.isPresent()
+                && domainTenant.get().id() != null
+                && domainTenant.get().slug().equalsIgnoreCase(needle)) {
+            return domainTenant.get().id();
+        }
+        return null;
     }
 }

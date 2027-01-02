@@ -27,6 +27,7 @@ import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.AttachmentHook;
 import ai.intellistream.chat.service.ChannelExtrasHook;
 import ai.intellistream.chat.service.ConversationAttachmentService;
@@ -123,8 +124,8 @@ public class ConversationRestController {
     }
 
     @Get
-    public List<ConversationDto> list(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public List<ConversationDto> list(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         var convs = conversations.listForUser(me);
         var directIds = convs.stream()
                 .filter(c -> c.type() == ConversationType.DIRECT)
@@ -137,17 +138,21 @@ public class ConversationRestController {
     }
 
     @Post("/direct")
-    public ConversationDto startDirect(@Body @Valid StartDirectRequest request, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public ConversationDto startDirect(@Body @Valid StartDirectRequest request,
+                                       Authentication auth,
+                                       TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "user-lookup", 20);
-        var other = userService.requireByUsername(request.username());
+        var other = userService.requireByUsername(me.tenantId(), request.username());
         var conv = conversations.directBetween(me, other);
         return ConversationDto.of(conv, other);
     }
 
     @Post("/group")
-    public ConversationDto createGroup(@Body @Valid CreateGroupRequest request, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public ConversationDto createGroup(@Body @Valid CreateGroupRequest request,
+                                       Authentication auth,
+                                       TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "user-lookup", 20);
         var memberNames = request.members().stream()
                 .filter(u -> u != null && !u.isBlank())
@@ -165,7 +170,7 @@ public class ConversationRestController {
                 .map(n -> n.toLowerCase(Locale.ROOT))
                 .distinct()
                 .toList();
-        var seed = userService.findAllByUsernamesIgnoreCase(distinctLower);
+        var seed = userService.findAllByUsernamesIgnoreCase(me.tenantId(), distinctLower);
         if (seed.size() != distinctLower.size()) {
             throw new PublicBadRequestException("One or more of those members could not be found.");
         }
@@ -174,12 +179,15 @@ public class ConversationRestController {
     }
 
     @Get("/{id}/members")
-    public List<ConversationMemberDto> members(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var conv = conversations.requireById(id);
+    public List<ConversationMemberDto> members(@PathVariable Long id,
+                                               Authentication auth,
+                                               TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var conv = conversations.requireById(me.tenantId(), id);
         conversations.requireMember(conv, me);
         var memberRows = conversations.members(conv);
-        var usersById = userService.findByIdMap(memberRows.stream().map(m -> m.userId()).toList());
+        var usersById = userService.findByIdMapInTenant(me.tenantId(),
+                memberRows.stream().map(m -> m.userId()).toList());
         return memberRows.stream()
                 .filter(m -> usersById.containsKey(m.userId()))
                 .map(m -> ConversationMemberDto.from(m, usersById.get(m.userId())))
@@ -189,13 +197,14 @@ public class ConversationRestController {
     @Post("/{id}/members")
     public ConversationMemberDto addMember(@PathVariable Long id,
                                            @Body @Valid AddGroupMemberRequest request,
-                                           Authentication auth) {
-        var me = currentUser.resolve(auth);
+                                           Authentication auth,
+                                           TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "user-lookup", 20);
-        var conv = conversations.requireById(id);
+        var conv = conversations.requireById(me.tenantId(), id);
         // Authorize BEFORE resolving username so non-members cannot use this as a username oracle.
         conversations.requireMember(conv, me);
-        var invitee = userService.requireByUsername(request.username());
+        var invitee = userService.requireByUsername(me.tenantId(), request.username());
         var membership = conversations.addToGroup(conv, invitee, me);
         wsHub.broadcast("/topic/conversations/" + id,
                 ConversationEvent.memberAdded(id, invitee.username()));
@@ -203,9 +212,9 @@ public class ConversationRestController {
     }
 
     @Post("/{id}/leave")
-    public HttpResponse<Void> leave(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var conv = conversations.requireById(id);
+    public HttpResponse<Void> leave(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var conv = conversations.requireById(me.tenantId(), id);
         conversations.leave(conv, me);
         wsHub.broadcast("/topic/conversations/" + id, ConversationEvent.memberLeft(id, me.username()));
         return HttpResponse.noContent();
@@ -214,19 +223,25 @@ public class ConversationRestController {
     @Get("/{id}/messages")
     public List<ConversationMessageDto> messages(@PathVariable Long id,
                                                  @Nullable @QueryValue Instant after,
-                                                 Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var conv = conversations.requireById(id);
+                                                 Authentication auth,
+                                                 TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var conv = conversations.requireById(me.tenantId(), id);
         var rows = after != null ? conversations.after(conv, me, after, 50)
                 : conversations.recent(conv, me, 50);
         return renderAll(id, rows, me, null);
     }
 
     @Get("/messages/{messageId}/thread")
-    public ConversationThreadDto thread(@PathVariable Long messageId, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public ConversationThreadDto thread(@PathVariable Long messageId,
+                                        Authentication auth,
+                                        TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         var parent = conversations.requireMessageById(messageId);
-        var conv = conversations.requireById(parent.conversationId());
+        if (!java.util.Objects.equals(parent.tenantId(), me.tenantId())) {
+            throw new ResourceNotFoundException("Message not found: " + messageId);
+        }
+        var conv = conversations.requireById(me.tenantId(), parent.conversationId());
         conversations.requireMember(conv, me);
         var replies = conversations.threadReplies(messageId, me);
         var all = new ArrayList<ConversationMessage>(1 + replies.size());
@@ -242,24 +257,26 @@ public class ConversationRestController {
     @Post("/messages/{messageId}/replies")
     public ConversationMessageDto reply(@PathVariable Long messageId,
                                         @Body @Valid SendMessageRequest body,
-                                        Authentication auth) {
-        var me = currentUser.resolve(auth);
+                                        Authentication auth,
+                                        TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "dm-reply", 30);
         var saved = conversations.replyInThread(messageId, me, body.body());
-        var conv = conversations.requireById(saved.conversationId());
+        var conv = conversations.requireById(me.tenantId(), saved.conversationId());
         var participants = conversations.threadParticipants(messageId, me);
-        var dto = ConversationMessageDto.from(saved, me, markdown.renderInConversation(saved.bodyMarkdown()),
+        var dto = ConversationMessageDto.from(saved, me,
+                markdown.renderInConversation(me.tenantId(), saved.bodyMarkdown()),
                 List.of(), List.of(), 0L, participants);
         wsHub.broadcast("/topic/conversations/" + dto.conversationId(), dto);
-        extras.unfurlConversationMessage(dto);
+        extras.unfurlConversationMessage(me.tenantId(), dto);
         alerts.alert(conv, saved, me, participants);
         return dto;
     }
 
     @Post("/{id}/read")
-    public HttpResponse<Void> markRead(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var conv = conversations.requireById(id);
+    public HttpResponse<Void> markRead(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var conv = conversations.requireById(me.tenantId(), id);
         if (conversations.isMember(conv, me)) {
             conversations.markRead(conv, me);
         }
@@ -269,22 +286,25 @@ public class ConversationRestController {
     @Patch("/messages/{messageId}")
     public ConversationMessageDto editMessage(@PathVariable Long messageId,
                                               @Body @Valid EditMessageRequest body,
-                                              Authentication auth) {
-        var me = currentUser.resolve(auth);
+                                              Authentication auth,
+                                              TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "dm-msg-edit", 30);
         var updated = conversations.editMessage(messageId, me, body.body());
         var dto = broadcastUpdate(updated, me);
         if (dto.linkPreview() == null) {
-            extras.unfurlConversationMessage(dto);
+            extras.unfurlConversationMessage(me.tenantId(), dto);
         }
         return dto;
     }
 
     @Delete("/messages/{messageId}")
-    public HttpResponse<Void> deleteMessage(@PathVariable Long messageId, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public HttpResponse<Void> deleteMessage(@PathVariable Long messageId,
+                                            Authentication auth,
+                                            TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "dm-msg-delete", 30);
-        var deleted = conversations.deleteMessage(messageId, me, CurrentUser.isWorkspaceAdmin(auth));
+        var deleted = conversations.deleteMessage(messageId, me, CurrentUser.isWorkspaceAdmin(auth, tenant));
         wsHub.broadcast("/topic/conversations/" + deleted.conversationId(),
                 ConversationEvent.messageDeleted(deleted.conversationId(), deleted.id(), deleted.parentId()));
         return HttpResponse.noContent();
@@ -293,8 +313,9 @@ public class ConversationRestController {
     @Post("/messages/{messageId}/reactions")
     public ConversationMessageDto addReaction(@PathVariable Long messageId,
                                               @Body @Valid ReactionRequest body,
-                                              Authentication auth) {
-        var me = currentUser.resolve(auth);
+                                              Authentication auth,
+                                              TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "dm-reaction-toggle", 60);
         var message = reactions.addReaction(messageId, me, body.emoji());
         return broadcastUpdate(message, me);
@@ -303,8 +324,9 @@ public class ConversationRestController {
     @Delete("/messages/{messageId}/reactions/{emoji}")
     public HttpResponse<Void> removeReaction(@PathVariable Long messageId,
                                              @PathVariable String emoji,
-                                             Authentication auth) {
-        var me = currentUser.resolve(auth);
+                                             Authentication auth,
+                                             TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "dm-reaction-toggle", 60);
         var message = reactions.removeReaction(messageId, me, emoji);
         broadcastUpdate(message, me);
@@ -314,14 +336,16 @@ public class ConversationRestController {
     @Post("/{id}/messages")
     public ConversationMessageDto sendMessage(@PathVariable Long id,
                                               @Body @Valid SendMessageRequest body,
-                                              Authentication auth) {
-        var me = currentUser.resolve(auth);
+                                              Authentication auth,
+                                              TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "dm-http-send", 30);
-        var conv = conversations.requireById(id);
+        var conv = conversations.requireById(me.tenantId(), id);
         var saved = conversations.post(conv, me, body.body());
-        var dto = ConversationMessageDto.from(saved, me, markdown.renderInConversation(saved.bodyMarkdown()));
+        var dto = ConversationMessageDto.from(saved, me,
+                markdown.renderInConversation(me.tenantId(), saved.bodyMarkdown()));
         wsHub.broadcast("/topic/conversations/" + id, dto);
-        extras.unfurlConversationMessage(dto);
+        extras.unfurlConversationMessage(me.tenantId(), dto);
         alerts.alert(conv, saved, me);
         return dto;
     }
@@ -330,11 +354,12 @@ public class ConversationRestController {
     @Consumes(MediaType.ALL)
     public ConversationMessageDto uploadAttachment(@PathVariable Long conversationId,
                                                    ServerHttpRequest<?> request,
-                                                   Authentication auth) throws IOException {
-        var me = currentUser.resolve(auth);
+                                                   Authentication auth,
+                                                   TenantContext tenant) throws IOException {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "dm-attachment-upload", 10);
-        var conv = conversations.requireById(conversationId);
-        var maxBytes = currentUser.uploadCapBytes(auth);
+        var conv = conversations.requireById(me.tenantId(), conversationId);
+        var maxBytes = currentUser.uploadCapBytes(auth, tenant);
         ConversationAttachmentService.UploadResult result;
         try (var upload = RawUpload.from(request, true)) {
             result = attachments.upload(conv, me, upload.filename(), upload.contentType(),
@@ -342,11 +367,11 @@ public class ConversationRestController {
         }
         var message = result.message();
         var dto = ConversationMessageDto.from(message, me,
-                markdown.renderInConversation(message.bodyMarkdown()),
+                markdown.renderInConversation(me.tenantId(), message.bodyMarkdown()),
                 List.of(ConversationAttachmentDto.from(conversationId, result.attachment())),
                 List.of(), 0L, List.of());
         wsHub.broadcast("/topic/conversations/" + conversationId, dto);
-        extras.unfurlConversationMessage(dto);
+        extras.unfurlConversationMessage(me.tenantId(), dto);
         alerts.alert(conv, message, me);
         return dto;
     }
@@ -354,8 +379,9 @@ public class ConversationRestController {
     @Get("/{conversationId}/attachments/{attachmentId}/markdown")
     public MarkdownPreviewDto markdownPreview(@PathVariable Long conversationId,
                                               @PathVariable Long attachmentId,
-                                              Authentication auth) throws IOException {
-        var attachment = requireForPreview(conversationId, attachmentId, auth);
+                                              Authentication auth,
+                                              TenantContext tenant) throws IOException {
+        var attachment = requireForPreview(conversationId, attachmentId, auth, tenant);
         return AttachmentPreviews.markdown(attachment.filename(), attachment.contentType(),
                 attachments.resolve(attachment), markdown);
     }
@@ -363,14 +389,18 @@ public class ConversationRestController {
     @Get("/{conversationId}/attachments/{attachmentId}/html")
     public HtmlPreviewDto htmlPreview(@PathVariable Long conversationId,
                                       @PathVariable Long attachmentId,
-                                      Authentication auth) throws IOException {
-        var attachment = requireForPreview(conversationId, attachmentId, auth);
+                                      Authentication auth,
+                                      TenantContext tenant) throws IOException {
+        var attachment = requireForPreview(conversationId, attachmentId, auth, tenant);
         return AttachmentPreviews.html(attachment.filename(), attachment.contentType(),
                 attachments.resolve(attachment));
     }
 
-    private ConversationAttachment requireForPreview(Long conversationId, Long attachmentId, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    private ConversationAttachment requireForPreview(Long conversationId,
+                                                     Long attachmentId,
+                                                     Authentication auth,
+                                                     TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "dm-attachment-preview", 30);
         try {
             return attachments.requireForDownload(conversationId, attachmentId, me);
@@ -384,8 +414,9 @@ public class ConversationRestController {
                                               @PathVariable Long attachmentId,
                                               @Nullable @QueryValue("disposition") String dispositionParam,
                                               HttpRequest<?> request,
-                                              Authentication auth) throws IOException {
-        var me = currentUser.resolve(auth);
+                                              Authentication auth,
+                                              TenantContext tenant) throws IOException {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me, "dm-attachment-download", 200);
         ConversationAttachment attachment;
         try {
@@ -407,13 +438,14 @@ public class ConversationRestController {
         var msgIds = rows.stream().map(ConversationMessage::id).toList();
         var authorIds = new HashSet<Long>();
         for (var m : rows) authorIds.add(m.authorId());
-        var usersById = userService.findByIdMap(authorIds);
+        var usersById = userService.findByIdMapInTenant(viewer.tenantId(), authorIds);
         var attachmentMap = attachmentHook.findForConversationMessages(conversationId, msgIds);
         var reactionMap = reactions.groupingsFor(msgIds, viewer);
         var replyCounts = knownFirstReplyCount != null
                 ? Map.of(rows.getFirst().id(), knownFirstReplyCount)
                 : conversations.threadReplyCounts(msgIds);
-        var knownMentions = markdown.resolveMentionUsernames(rows.stream().map(ConversationMessage::bodyMarkdown).toList());
+        var knownMentions = markdown.resolveMentionUsernames(viewer.tenantId(),
+                rows.stream().map(ConversationMessage::bodyMarkdown).toList());
         var dtos = rows.stream()
                 .filter(m -> usersById.containsKey(m.authorId()))
                 .map(m -> ConversationMessageDto.from(
@@ -425,15 +457,15 @@ public class ConversationRestController {
                         replyCounts.getOrDefault(m.id(), 0L),
                         List.of()))
                 .toList();
-        return extras.decorateConversationMessages(dtos);
+        return extras.decorateConversationMessages(viewer.tenantId(), dtos);
     }
 
     private ConversationMessageDto broadcastUpdate(ConversationMessage message, User viewer) {
-        var author = userService.requireById(message.authorId());
+        var author = userService.requireByIdInTenant(viewer.tenantId(), message.authorId());
         var atts = attachmentHook.findForConversationMessage(message.conversationId(), message.id());
         var rs = reactions.groupingsFor(message.id(), viewer);
-        var dto = extras.decorateConversationMessage(ConversationMessageDto.from(
-                message, author, markdown.renderInConversation(message.bodyMarkdown()),
+        var dto = extras.decorateConversationMessage(viewer.tenantId(), ConversationMessageDto.from(
+                message, author, markdown.renderInConversation(viewer.tenantId(), message.bodyMarkdown()),
                 atts, rs, conversations.threadReplyCount(message.id()), List.of()));
         wsHub.broadcast("/topic/conversations/" + dto.conversationId(),
                 ConversationEvent.messageUpdated(dto));
@@ -456,7 +488,7 @@ public class ConversationRestController {
     }
 
     private void requireRate(User me, String action, int perMinute) {
-        if (!rateLimiter.tryAcquire(me.username(), action, perMinute, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(me, action, perMinute, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException(action + " rate exceeded");
         }
     }

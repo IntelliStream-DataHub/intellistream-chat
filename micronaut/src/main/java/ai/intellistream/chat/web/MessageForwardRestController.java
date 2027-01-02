@@ -20,6 +20,7 @@ import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ChannelExtrasHook;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationService;
@@ -89,9 +90,10 @@ public class MessageForwardRestController {
     @Post("/{id}/forward")
     public Map<String, Object> forward(@PathVariable Long id,
                                        @Body @Valid ForwardMessageRequest body,
-                                       Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "http-send", 30, Duration.ofMinutes(1))) {
+                                       Authentication auth,
+                                       TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "http-send", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("forward rate exceeded");
         }
         boolean toChannel = body.channelId() != null;
@@ -102,26 +104,27 @@ public class MessageForwardRestController {
         }
 
         if (toChannel) {
-            var target = channelService.requireById(body.channelId());
+            var target = channelService.requireById(me.tenantId(), body.channelId());
             var posted = forwards.forwardToChannel(id, target, body.comment(),
                     body.acknowledgeDisclosure(), me);
             var saved = posted.message();
-            var dto = MessageDto.from(saved, me, markdown.render(saved.bodyMarkdown()),
+            var dto = MessageDto.from(saved, me, markdown.render(me.tenantId(), saved.bodyMarkdown()),
                     List.of(), List.of(), 0L, posted.mentionedUsernames(), null, null);
             posted.whenDurable(() -> {
                 wsHub.broadcast("/topic/channels/" + target.id(), MessageEvent.created(dto));
-                channelAlerts.alertMessage(dto);
-                extras.unfurlChannelMessage(dto);
+                channelAlerts.alertMessage(me.tenantId(), me.id(), dto);
+                extras.unfurlChannelMessage(me.tenantId(), dto);
             });
             return Map.of("kind", "channel", "channelId", target.id(), "message", dto);
         }
 
-        var target = conversationService.requireById(body.conversationId());
+        var target = conversationService.requireById(me.tenantId(), body.conversationId());
         var saved = forwards.forwardToConversation(id, target, body.comment(),
                 body.acknowledgeDisclosure(), me);
-        var dto = ConversationMessageDto.from(saved, me, markdown.renderInConversation(saved.bodyMarkdown()));
+        var dto = ConversationMessageDto.from(saved, me,
+                markdown.renderInConversation(me.tenantId(), saved.bodyMarkdown()));
         wsHub.broadcast("/topic/conversations/" + target.id(), dto);
-        extras.unfurlConversationMessage(dto);
+        extras.unfurlConversationMessage(me.tenantId(), dto);
         conversationAlerts.alert(target, saved, me);
         return Map.of("kind", "conversation", "conversationId", target.id(), "message", dto);
     }

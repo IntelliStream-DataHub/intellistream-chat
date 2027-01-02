@@ -28,10 +28,12 @@ import ai.intellistream.chat.repository.ChannelMemberRepository;
 import ai.intellistream.chat.repository.ChannelRepository;
 import ai.intellistream.chat.repository.MessageRepository;
 import ai.intellistream.chat.repository.UserRepository;
+import ai.intellistream.chat.security.AccessDeniedException;
+import ai.intellistream.chat.security.ApiKeyAuthentication;
 import ai.intellistream.chat.security.CurrentUser;
-import ai.intellistream.chat.security.KeycloakRolesFinder;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.AppSettingsService;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.UserService;
@@ -39,8 +41,10 @@ import ai.intellistream.chat.web.dto.ChannelEvent;
 import ai.intellistream.chat.ws.ChannelAlertPublisher;
 import ai.intellistream.chat.ws.WsHub;
 import io.micronaut.context.annotation.Value;
+import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.http.HttpResponse;
+import io.micronaut.http.HttpStatus;
 import io.micronaut.http.MediaType;
 import io.micronaut.http.annotation.Consumes;
 import io.micronaut.http.annotation.Controller;
@@ -54,6 +58,7 @@ import io.micronaut.scheduling.TaskExecutors;
 import io.micronaut.scheduling.annotation.ExecuteOn;
 import io.micronaut.security.annotation.Secured;
 import io.micronaut.security.authentication.Authentication;
+import io.micronaut.security.rules.SecurityRule;
 import io.micronaut.session.Session;
 import io.micronaut.transaction.SynchronousTransactionManager;
 import io.micronaut.views.ModelAndView;
@@ -74,11 +79,12 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Admin-only console gated on {@code ROLE_ADMIN} (granted exclusively by Keycloak's
- * {@code ichat-admin} realm role; never granted by personal API keys).
+ * Per-workspace admin console gated on active-organization admin membership (enforced by
+ * {@code TenantResolutionFilter} and defensively re-checked here; never granted to personal API
+ * keys).
  */
 @Controller("/admin")
-@Secured(KeycloakRolesFinder.ROLE_ADMIN)
+@Secured(SecurityRule.IS_AUTHENTICATED)
 @ExecuteOn(TaskExecutors.BLOCKING)
 public class AdminController {
 
@@ -139,7 +145,7 @@ public class AdminController {
         this.members = members;
         this.messages = messages;
         this.currentUser = currentUser;
-        this.brandingDir = Path.of(brandingDirPath);
+        this.brandingDir = Path.of(brandingDirPath).toAbsolutePath().normalize();
         this.banService = banService;
         this.messageModeration = messageModeration;
         this.storageQuotas = storageQuotas;
@@ -154,33 +160,36 @@ public class AdminController {
 
     @Get
     @Produces(MediaType.TEXT_HTML)
-    public ModelAndView<Map<String, Object>> index(Authentication auth, HttpRequest<?> request) {
+    public ModelAndView<Map<String, Object>> index(Authentication auth,
+                                                   TenantContext tenant,
+                                                   HttpRequest<?> request) {
+        requireWorkspaceAdmin(auth, tenant);
         // Resolve the admin BEFORE starting a read-only transaction so first-login provisioning
         // or OIDC claim/zone updates can write to Postgres without hitting READ ONLY mode.
-        var me = currentUser.resolve(auth);
+        var me = currentUser.resolve(auth, tenant);
         var model = new HashMap<String, Object>();
         timeFormats.into(model, me, request);
         txManager.executeRead(status -> {
-            populateDashboardModel(me, model);
+            populateDashboardModel(me, tenant.tenantId(), model);
             return null;
         });
         return new ModelAndView<>("admin", model);
     }
 
-    private void populateDashboardModel(User me, Map<String, Object> model) {
-        var s = settings.current();
+    private void populateDashboardModel(User me, long tenantId, Map<String, Object> model) {
+        var s = settings.current(tenantId);
 
         var memberCounts = new HashMap<Long, Long>();
-        for (var r : members.countMembersPerChannel()) {
+        for (var r : members.countMembersPerChannel(tenantId)) {
             memberCounts.put(r.id(), r.count());
         }
         var messageCounts = new HashMap<Long, Long>();
-        for (var r : messages.countTopLevelLivePerChannel()) {
+        for (var r : messages.countTopLevelLivePerChannel(tenantId)) {
             messageCounts.put(r.id(), r.count());
         }
 
         var channelRows = new ArrayList<Map<String, Object>>();
-        for (var c : channels.findAll()) {
+        for (var c : channels.findByTenantIdOrderByNameAsc(tenantId)) {
             var row = new HashMap<String, Object>();
             row.put("id", c.id());
             row.put("name", c.name());
@@ -195,9 +204,8 @@ public class AdminController {
         }
 
         boolean exposeEmails = s.exposeUserEmails();
-        var allUsers = new ArrayList<User>();
-        for (var u : users.findAll()) allUsers.add(u);
-        var usageByUser = storageQuotas.usageForAll(allUsers);
+        var allUsers = new ArrayList<>(users.findByTenantIdOrderByCreatedAtAsc(tenantId));
+        var usageByUser = storageQuotas.usageForAll(tenantId, allUsers);
         var userRows = new ArrayList<Map<String, Object>>(allUsers.size());
         for (var u : allUsers) {
             var row = new HashMap<String, Object>();
@@ -219,13 +227,13 @@ public class AdminController {
             userRows.add(row);
         }
 
-        var rawAudits = auditService.recent(50, 0);
+        var rawAudits = auditService.recent(tenantId, 50, 0);
         var auditUserIds = new HashSet<Long>();
         for (var a : rawAudits) {
             if (a.actorId() != null) auditUserIds.add(a.actorId());
             if (a.targetUser() != null) auditUserIds.add(a.targetUser());
         }
-        var auditUsers = userService.findByIdMap(auditUserIds);
+        var auditUsers = userService.findByIdMapInTenant(tenantId, auditUserIds);
         var auditRows = rawAudits.stream()
                 .map(a -> new AuditRow(
                         a.createdAt(),
@@ -241,16 +249,24 @@ public class AdminController {
         model.put("channelRows", channelRows);
         model.put("userRows", userRows);
         model.put("channelCreation", s.channelCreation().name());
-        model.put("totalStorageBytes", storageQuotas.totalBytesUsed());
+        model.put("totalStorageBytes", storageQuotas.totalBytesUsed(tenantId));
         model.put("defaultQuotaBytes", storageQuotas.defaultQuotaBytes());
         model.put("auditRows", auditRows);
     }
 
     @Post("/title")
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    public HttpResponse<?> updateTitle(@Nullable String title, @Nullable Session session) {
+    public HttpResponse<?> updateTitle(@Nullable String title,
+                                       @Nullable String expectedTenant,
+                                       Authentication auth,
+                                       TenantContext tenant,
+                                       HttpRequest<?> request,
+                                       @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
         try {
-            settings.updateTitle(title == null ? "" : title);
+            settings.updateTitle(tenant.tenantId(), title == null ? "" : title);
             flash(session, "Title updated.");
         } catch (IllegalArgumentException | PublicBadRequestException ex) {
             error(session, ex.getMessage());
@@ -261,7 +277,19 @@ public class AdminController {
     @Post("/logo")
     @Consumes(MediaType.MULTIPART_FORM_DATA)
     public HttpResponse<?> uploadLogo(@Part("logo") @Nullable CompletedFileUpload file,
+                                      @Part("expectedTenant") @Nullable String expectedTenant,
+                                      Authentication auth,
+                                      TenantContext tenant,
+                                      HttpRequest<?> request,
                                       @Nullable Session session) throws IOException {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) {
+            if (file != null) {
+                try { file.close(); } catch (Exception ignored) {}
+            }
+            return conflict;
+        }
         if (file == null) {
             error(session, "Pick a file to upload.");
             return HttpResponse.seeOther(ADMIN_URI);
@@ -280,8 +308,13 @@ public class AdminController {
                 error(session, "Unsupported file type. Use PNG, JPG, or WebP.");
                 return HttpResponse.seeOther(ADMIN_URI);
             }
-            Files.createDirectories(brandingDir);
-            storageQuotas.requireHeadroom(brandingDir);
+            long tid = tenant.tenantId();
+            Path tenantDir = brandingDir.resolve(Long.toString(tid)).normalize();
+            if (!tenantDir.startsWith(brandingDir)) {
+                throw new IllegalStateException("Tenant branding path escaped root");
+            }
+            Files.createDirectories(tenantDir);
+            storageQuotas.requireHeadroom(tenantDir);
             Path dest = null;
             String sniffedType;
             try (var in = new java.io.BufferedInputStream(file.getInputStream())) {
@@ -294,9 +327,13 @@ public class AdminController {
                 }
                 String ext = pickExtension(sniffedType);
                 String filename = "logo-" + UUID.randomUUID() + "." + ext;
-                dest = brandingDir.resolve(filename);
+                String relativePath = AppSettingsService.tenantLogoRelativePath(tid, filename);
+                dest = AppSettingsService.resolveLogoPath(brandingDir, relativePath);
+                if (dest == null) {
+                    throw new IllegalStateException("Logo path escaped branding root");
+                }
                 AttachmentBytes.streamToFile(in, dest, MAX_LOGO_BYTES);
-                var change = settings.setLogoReturningPrevious(filename, sniffedType);
+                var change = settings.setLogoReturningPrevious(tid, relativePath, sniffedType);
                 deleteContainedLogo(change.previousLogoPath());
             } catch (RuntimeException | IOException ex) {
                 if (dest != null) {
@@ -311,26 +348,39 @@ public class AdminController {
 
     @Post("/logo/clear")
     @Consumes(MediaType.ALL)
-    public HttpResponse<?> clearLogo(@Nullable Session session) {
-        var change = settings.clearLogoReturningPrevious();
+    public HttpResponse<?> clearLogo(@Nullable String expectedTenant,
+                                     Authentication auth,
+                                     TenantContext tenant,
+                                     HttpRequest<?> request,
+                                     @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var change = settings.clearLogoReturningPrevious(tenant.tenantId());
         deleteContainedLogo(change.previousLogoPath());
         flash(session, "Logo reset to default.");
         return HttpResponse.seeOther(ADMIN_URI);
     }
 
     private void deleteContainedLogo(@Nullable String previousLogoPath) {
-        if (previousLogoPath == null || previousLogoPath.isBlank()) return;
-        Path root = brandingDir.toAbsolutePath().normalize();
-        Path target = root.resolve(previousLogoPath).normalize();
-        if (!target.startsWith(root) || target.equals(root)) return;
+        Path target = AppSettingsService.resolveLogoPath(brandingDir, previousLogoPath);
+        if (target == null) return;
         try { Files.deleteIfExists(target); } catch (IOException ignored) {}
     }
 
     @Post("/email-visibility")
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    public HttpResponse<?> setEmailVisibility(@Nullable String expose, @Nullable Session session) {
+    public HttpResponse<?> setEmailVisibility(@Nullable String expose,
+                                              @Nullable String expectedTenant,
+                                              Authentication auth,
+                                              TenantContext tenant,
+                                              HttpRequest<?> request,
+                                              @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
         boolean enable = "true".equalsIgnoreCase(expose) || "on".equalsIgnoreCase(expose);
-        settings.setExposeUserEmails(enable);
+        settings.setExposeUserEmails(tenant.tenantId(), enable);
         flash(session, enable
                 ? "User emails are now visible on the admin page."
                 : "User emails are now masked on the admin page.");
@@ -339,9 +389,17 @@ public class AdminController {
 
     @Post("/public-secrets")
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    public HttpResponse<?> setPublicSecrets(@Nullable String allow, @Nullable Session session) {
+    public HttpResponse<?> setPublicSecrets(@Nullable String allow,
+                                            @Nullable String expectedTenant,
+                                            Authentication auth,
+                                            TenantContext tenant,
+                                            HttpRequest<?> request,
+                                            @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
         boolean enable = "true".equalsIgnoreCase(allow) || "on".equalsIgnoreCase(allow);
-        settings.setAllowPublicSecrets(enable);
+        settings.setAllowPublicSecrets(tenant.tenantId(), enable);
         flash(session, enable
                 ? "One-time secrets can now be opened by people without an account, when their creator allows it."
                 : "One-time secrets now always require sign-in to open.");
@@ -350,8 +408,16 @@ public class AdminController {
 
     @Post("/channel-creation")
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    public HttpResponse<?> setChannelCreation(@Nullable String policy, @Nullable Session session) {
-        var applied = settings.setChannelCreationPolicy(ChannelCreationPolicy.parse(policy));
+    public HttpResponse<?> setChannelCreation(@Nullable String policy,
+                                              @Nullable String expectedTenant,
+                                              Authentication auth,
+                                              TenantContext tenant,
+                                              HttpRequest<?> request,
+                                              @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var applied = settings.setChannelCreationPolicy(tenant.tenantId(), ChannelCreationPolicy.parse(policy));
         flash(session, applied == ChannelCreationPolicy.ADMINS_ONLY
                 ? "Only administrators can create channels now."
                 : "Everyone can create channels now.");
@@ -360,14 +426,22 @@ public class AdminController {
 
     @Post("/channels/{id}/unarchive")
     @Consumes(MediaType.ALL)
-    public HttpResponse<?> unarchiveChannel(@PathVariable Long id, Authentication auth, @Nullable Session session) {
-        var me = currentUser.resolve(auth);
-        var channel = channels.findById(id)
+    public HttpResponse<?> unarchiveChannel(@PathVariable Long id,
+                                            @Nullable String expectedTenant,
+                                            Authentication auth,
+                                            TenantContext tenant,
+                                            HttpRequest<?> request,
+                                            @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channels.findByIdAndTenantId(id, tenant.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("No such channel: " + id));
-        var live = channelService.unarchive(channel, me, CurrentUser.isWorkspaceAdmin(auth));
+        var live = channelService.unarchive(channel, me, CurrentUser.isWorkspaceAdmin(auth, tenant));
         var event = ChannelEvent.unarchived(live);
         wsHub.broadcast("/topic/channels/" + live.id(), event);
-        channelAlerts.alertChannelEvent(live.id(), event);
+        channelAlerts.alertChannelEvent(tenant.tenantId(), live.id(), event);
         flash(session, "#" + live.name() + " is no longer archived.");
         return HttpResponse.seeOther(ADMIN_URI);
     }
@@ -376,14 +450,20 @@ public class AdminController {
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
     public HttpResponse<?> deleteChannel(@PathVariable Long id,
                                          @Nullable String name,
+                                         @Nullable String expectedTenant,
                                          Authentication auth,
+                                         TenantContext tenant,
+                                         HttpRequest<?> request,
                                          @Nullable Session session) {
-        var me = currentUser.resolve(auth);
-        var channel = channels.findById(id)
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channels.findByIdAndTenantId(id, tenant.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("No such channel: " + id));
         String chName = channel.name();
         try {
-            channelDestruction.destroy(channel, me, CurrentUser.isWorkspaceAdmin(auth), name);
+            channelDestruction.destroy(channel, me, CurrentUser.isWorkspaceAdmin(auth, tenant), name);
         } catch (PublicBadRequestException e) {
             error(session, "#" + chName + " was not deleted: " + e.getMessage());
             return HttpResponse.seeOther(ADMIN_URI);
@@ -396,10 +476,16 @@ public class AdminController {
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
     public HttpResponse<?> suspendUser(@PathVariable Long id,
                                        @Nullable String note,
+                                       @Nullable String expectedTenant,
                                        Authentication auth,
+                                       TenantContext tenant,
+                                       HttpRequest<?> request,
                                        @Nullable Session session) {
-        var me = currentUser.resolve(auth);
-        var target = users.findById(id)
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var me = currentUser.resolve(auth, tenant);
+        var target = users.findByIdAndTenantId(id, tenant.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("No such user: " + id));
         flash(session, banService.suspend(me, target, note).summary());
         return HttpResponse.seeOther(ADMIN_URI);
@@ -407,9 +493,17 @@ public class AdminController {
 
     @Post("/users/{id}/unsuspend")
     @Consumes(MediaType.ALL)
-    public HttpResponse<?> unsuspendUser(@PathVariable Long id, Authentication auth, @Nullable Session session) {
-        var me = currentUser.resolve(auth);
-        var target = users.findById(id)
+    public HttpResponse<?> unsuspendUser(@PathVariable Long id,
+                                         @Nullable String expectedTenant,
+                                         Authentication auth,
+                                         TenantContext tenant,
+                                         HttpRequest<?> request,
+                                         @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var me = currentUser.resolve(auth, tenant);
+        var target = users.findByIdAndTenantId(id, tenant.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("No such user: " + id));
         flash(session, banService.unsuspend(me, target).summary());
         return HttpResponse.seeOther(ADMIN_URI);
@@ -417,9 +511,17 @@ public class AdminController {
 
     @Post("/users/{id}/messages/purge")
     @Consumes(MediaType.ALL)
-    public HttpResponse<?> purgeUserMessages(@PathVariable Long id, Authentication auth, @Nullable Session session) {
-        var me = currentUser.resolve(auth);
-        var target = users.findById(id)
+    public HttpResponse<?> purgeUserMessages(@PathVariable Long id,
+                                             @Nullable String expectedTenant,
+                                             Authentication auth,
+                                             TenantContext tenant,
+                                             HttpRequest<?> request,
+                                             @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var me = currentUser.resolve(auth, tenant);
+        var target = users.findByIdAndTenantId(id, tenant.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("No such user: " + id));
         int removed = messageModeration.deleteAllByAuthor(me, target);
         flash(session, removed + " message(s) removed from " + target.username()
@@ -429,9 +531,17 @@ public class AdminController {
 
     @Post("/users/{id}/messages/restore")
     @Consumes(MediaType.ALL)
-    public HttpResponse<?> restoreUserMessages(@PathVariable Long id, Authentication auth, @Nullable Session session) {
-        var me = currentUser.resolve(auth);
-        var target = users.findById(id)
+    public HttpResponse<?> restoreUserMessages(@PathVariable Long id,
+                                               @Nullable String expectedTenant,
+                                               Authentication auth,
+                                               TenantContext tenant,
+                                               HttpRequest<?> request,
+                                               @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var me = currentUser.resolve(auth, tenant);
+        var target = users.findByIdAndTenantId(id, tenant.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("No such user: " + id));
         int restored = messageModeration.restoreAllByAuthor(me, target);
         flash(session, restored + " message(s) restored for " + target.username() + ".");
@@ -442,10 +552,16 @@ public class AdminController {
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
     public HttpResponse<?> setQuota(@PathVariable Long id,
                                     @Nullable String quotaMb,
+                                    @Nullable String expectedTenant,
                                     Authentication auth,
+                                    TenantContext tenant,
+                                    HttpRequest<?> request,
                                     @Nullable Session session) {
-        var me = currentUser.resolve(auth);
-        var target = users.findById(id)
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var me = currentUser.resolve(auth, tenant);
+        var target = users.findByIdAndTenantId(id, tenant.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("No such user: " + id));
         Long bytes = null;
         if (quotaMb != null && !quotaMb.isBlank()) {
@@ -466,6 +582,39 @@ public class AdminController {
                 ? "Quota for " + target.username() + " reset to the workspace default."
                 : "Quota for " + target.username() + " set to " + (bytes / 1024 / 1024) + " MB.");
         return HttpResponse.seeOther(ADMIN_URI);
+    }
+
+    private static void requireWorkspaceAdmin(Authentication auth, @Nullable TenantContext tenant) {
+        if (tenant == null || !tenant.tenantAdmin() || auth instanceof ApiKeyAuthentication) {
+            throw new AccessDeniedException("Workspace admin access required.");
+        }
+    }
+
+    private static @Nullable HttpResponse<?> checkExpectedTenant(@Nullable String expectedTenant,
+                                                                 TenantContext tenant,
+                                                                 HttpRequest<?> request,
+                                                                 @Nullable Session session) {
+        if (expectedTenant == null || expectedTenant.isBlank()) {
+            return null;
+        }
+        if (expectedTenant.trim().equalsIgnoreCase(tenant.slug())) {
+            return null;
+        }
+        boolean acceptsHtml = request.getHeaders().accept().stream()
+                .anyMatch(mt -> MediaType.TEXT_HTML.equalsIgnoreCase(mt.getName()));
+        if (acceptsHtml && session != null) {
+            error(session, "Your active workspace changed to '" + tenant.name()
+                    + "' (" + tenant.slug() + "). No changes were applied; review this workspace and try again.");
+            return HttpResponse.seeOther(ADMIN_URI)
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store");
+        }
+        return HttpResponse.status(HttpStatus.CONFLICT)
+                .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .contentType(MediaType.APPLICATION_JSON_TYPE)
+                .body(Map.of(
+                        "code", "tenant_switched",
+                        "activeTenant", tenant.slug(),
+                        "error", "Active workspace changed to '" + tenant.slug() + "'; please reload."));
     }
 
     private static void flash(@Nullable Session session, String msg) {

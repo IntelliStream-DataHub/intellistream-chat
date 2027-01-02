@@ -25,6 +25,7 @@ import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.SearchService;
@@ -87,18 +88,19 @@ public class SearchPageController {
                                                     @QueryValue("conversationId") @Nullable Long conversationId,
                                                     @QueryValue(value = "page", defaultValue = "0") int page,
                                                     Authentication auth,
+                                                    TenantContext tenant,
                                                     HttpRequest<?> request) {
-        var me = currentUser.resolve(auth);
+        var me = currentUser.resolve(auth, tenant);
         var model = new HashMap<String, Object>();
         timeFormats.into(model, me, request);
-        if (!rateLimiter.tryAcquire(me.username(), "search-page", 60, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(me, "search-page", 60, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("search rate exceeded");
         }
 
         Channel channel = channelId == null ? null : readableChannelOrNull(channelId, me);
         Conversation conversation = conversationId == null ? null : readableConversationOrNull(conversationId, me);
         var kind = SearchScopes.resolve(scope, channel, conversation);
-        boolean isAdmin = CurrentUser.isWorkspaceAdmin(auth);
+        boolean isAdmin = CurrentUser.isWorkspaceAdmin(auth, tenant);
 
         String rawQuery = q == null ? "" : q;
         model.put("me", me);
@@ -140,7 +142,7 @@ public class SearchPageController {
 
     private @Nullable Channel readableChannelOrNull(Long id, User me) {
         try {
-            var channel = channelService.requireById(id);
+            var channel = channelService.requireById(me.tenantId(), id);
             channelService.requireMember(channel, me);
             return channel;
         } catch (RuntimeException e) {
@@ -150,7 +152,7 @@ public class SearchPageController {
 
     private @Nullable Conversation readableConversationOrNull(Long id, User me) {
         try {
-            var conversation = conversationService.requireById(id);
+            var conversation = conversationService.requireById(me.tenantId(), id);
             conversationService.requireMember(conversation, me);
             return conversation;
         } catch (RuntimeException e) {

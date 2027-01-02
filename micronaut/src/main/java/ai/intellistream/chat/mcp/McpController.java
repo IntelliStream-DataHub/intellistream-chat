@@ -23,6 +23,7 @@ import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.TenantContext;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpResponse;
@@ -107,14 +108,16 @@ public class McpController {
     @Post
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
-    public HttpResponse<String> handle(ServerHttpRequest<?> request, Authentication auth) throws IOException {
+    public HttpResponse<String> handle(ServerHttpRequest<?> request,
+                                       Authentication auth,
+                                       TenantContext tenant) throws IOException {
         if (!enabled) {
             request.byteBody().allowDiscard();
             return json(HttpStatus.NOT_FOUND,
                     McpProtocol.errorResponse(null, McpProtocol.METHOD_NOT_FOUND, "MCP server is disabled."));
         }
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "mcp-http-request", 300, Duration.ofMinutes(1))) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "mcp-http-request", 300, Duration.ofMinutes(1))) {
             request.byteBody().allowDiscard();
             return HttpResponse.status(HttpStatus.TOO_MANY_REQUESTS)
                     .header(HttpHeaders.RETRY_AFTER, "60")
@@ -186,7 +189,7 @@ public class McpController {
             case "ping" -> json(HttpStatus.OK, McpProtocol.resultResponse(id, Map.of()));
             case "tools/list" -> json(HttpStatus.OK, McpProtocol.resultResponse(id,
                     Map.of("tools", dispatcher.definitions())));
-            case "tools/call" -> handleToolCall(id, me, params);
+            case "tools/call" -> handleToolCall(id, me, tenant, params);
             default -> json(HttpStatus.OK,
                     McpProtocol.errorResponse(id, McpProtocol.METHOD_NOT_FOUND, "Unsupported method: " + method));
         };
@@ -205,8 +208,11 @@ public class McpController {
         return result;
     }
 
-    private HttpResponse<String> handleToolCall(@Nullable Object id, User me, @Nullable JsonNode params) {
-        if (!rateLimiter.tryAcquire(me.username(), "mcp-tool-call", 120, Duration.ofMinutes(1))) {
+    private HttpResponse<String> handleToolCall(@Nullable Object id,
+                                                User me,
+                                                TenantContext tenant,
+                                                @Nullable JsonNode params) {
+        if (!rateLimiter.tryAcquire(me, "mcp-tool-call", 120, Duration.ofMinutes(1))) {
             return json(HttpStatus.OK, McpProtocol.resultResponse(id,
                     McpProtocol.toolTextResult("Rate limit exceeded (120 MCP tool calls/min).", true)));
         }
@@ -222,7 +228,7 @@ public class McpController {
                     McpProtocol.errorResponse(id, McpProtocol.INVALID_PARAMS, "\"arguments\" must be a JSON object."));
         }
         try {
-            var toolResult = dispatcher.call(me, toolName, arguments);
+            var toolResult = dispatcher.call(me, tenant, toolName, arguments);
             return json(HttpStatus.OK, McpProtocol.resultResponse(id, toolResult));
         } catch (McpToolDispatcher.UnknownToolException unknown) {
             return json(HttpStatus.OK,

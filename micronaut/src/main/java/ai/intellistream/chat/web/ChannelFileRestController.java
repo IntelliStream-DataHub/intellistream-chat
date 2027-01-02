@@ -19,6 +19,7 @@ package ai.intellistream.chat.web;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ChannelFileService;
 import ai.intellistream.chat.service.ChannelService;
 import io.micronaut.http.annotation.Controller;
@@ -58,11 +59,12 @@ public class ChannelFileRestController {
     public ChannelFileService.ChannelFilePage list(@PathVariable Long channelId,
                                                    @Nullable @QueryValue("q") String query,
                                                    @QueryValue(value = "page", defaultValue = "0") int page,
-                                                   Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "channel-file-list", 120, Duration.ofMinutes(1))) {
+                                                   Authentication auth,
+                                                   TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "channel-file-list", 120, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("channel-file-list rate exceeded");
         }
-        return channelFiles.list(channels.requireById(channelId), me, query, page);
+        return channelFiles.list(channels.requireById(me.tenantId(), channelId), me, query, page);
     }
 }

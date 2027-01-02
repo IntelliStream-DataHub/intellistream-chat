@@ -20,6 +20,7 @@ import ai.intellistream.chat.linkpreview.LinkPreviewService;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpResponse;
 import io.micronaut.http.annotation.Controller;
@@ -52,12 +53,12 @@ public class LinkPreviewImageController {
     }
 
     @Get("/api/link-previews/images/{key}")
-    public HttpResponse<?> image(@PathVariable String key, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "link-preview-image", 600, Duration.ofMinutes(1))) {
+    public HttpResponse<?> image(@PathVariable String key, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "link-preview-image", 600, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("link preview image rate exceeded");
         }
-        var stored = linkPreviews.image(key).orElse(null);
+        var stored = linkPreviews.image(me.tenantId(), key).orElse(null);
         if (stored == null) {
             return HttpResponse.notFound();
         }

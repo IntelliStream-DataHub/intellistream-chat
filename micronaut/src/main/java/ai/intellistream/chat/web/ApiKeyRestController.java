@@ -21,6 +21,7 @@ import ai.intellistream.chat.security.ApiKeyAuthentication;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ApiKeyService;
 import ai.intellistream.chat.web.dto.ApiKeyDto;
 import ai.intellistream.chat.web.dto.CreateApiKeyRequest;
@@ -67,34 +68,36 @@ public class ApiKeyRestController {
     }
 
     @Get
-    public HttpResponse<List<ApiKeyDto>> list(Authentication auth) {
+    public HttpResponse<List<ApiKeyDto>> list(Authentication auth, TenantContext tenant) {
         forbidApiKeyPrincipal(auth);
-        var me = currentUser.resolve(auth);
+        var me = currentUser.resolve(auth, tenant);
         Instant now = Instant.now();
-        var items = apiKeyService.listForUser(me.id()).stream()
+        var items = apiKeyService.listForUser(me.tenantId(), me.id()).stream()
                 .map(k -> ApiKeyDto.from(k, now))
                 .toList();
         return HttpResponse.ok(items).header(HttpHeaders.CACHE_CONTROL, "no-store");
     }
 
     @Post
-    public HttpResponse<CreatedApiKeyDto> create(@Body @Valid CreateApiKeyRequest body, Authentication auth) {
+    public HttpResponse<CreatedApiKeyDto> create(@Body @Valid CreateApiKeyRequest body,
+                                                 Authentication auth,
+                                                 TenantContext tenant) {
         forbidApiKeyPrincipal(auth);
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "api-key-create", 10, Duration.ofMinutes(1))) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "api-key-create", 10, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("Too many API key creations; try again in a minute.");
         }
-        var created = apiKeyService.create(me.id(), body.name(), body.expiryDays());
+        var created = apiKeyService.create(me.tenantId(), me.id(), body.name(), body.expiryDays());
         var dto = new CreatedApiKeyDto(ApiKeyDto.from(created.key(), Instant.now()), created.rawToken());
         return HttpResponse.created(dto)
                 .header(HttpHeaders.CACHE_CONTROL, "no-store");
     }
 
     @Delete("/{id}")
-    public HttpResponse<Void> revoke(@PathVariable Long id, Authentication auth) {
+    public HttpResponse<Void> revoke(@PathVariable Long id, Authentication auth, TenantContext tenant) {
         forbidApiKeyPrincipal(auth);
-        var me = currentUser.resolve(auth);
-        apiKeyService.revoke(me.id(), id);
+        var me = currentUser.resolve(auth, tenant);
+        apiKeyService.revoke(me.tenantId(), me.id(), id);
         return HttpResponse.<Void>noContent().header(HttpHeaders.CACHE_CONTROL, "no-store");
     }
 

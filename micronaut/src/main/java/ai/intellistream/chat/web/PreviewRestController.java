@@ -19,6 +19,7 @@ package ai.intellistream.chat.web;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.MarkdownRenderer;
 import io.micronaut.http.annotation.Body;
 import io.micronaut.http.annotation.Controller;
@@ -52,16 +53,18 @@ public class PreviewRestController {
     }
 
     @Post
-    public Map<String, String> preview(@Nullable @Body PreviewRequest body, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "preview", 60, Duration.ofMinutes(1))) {
+    public Map<String, String> preview(@Nullable @Body PreviewRequest body,
+                                       Authentication auth,
+                                       TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "preview", 60, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("preview rate exceeded");
         }
         var text = body == null || body.body() == null ? "" : body.body();
         if (text.length() > 8000) {
             throw new IllegalArgumentException("Body too long (max 8000 chars)");
         }
-        return Map.of("html", markdown.render(text));
+        return Map.of("html", markdown.render(me.tenantId(), text));
     }
 
     @Serdeable

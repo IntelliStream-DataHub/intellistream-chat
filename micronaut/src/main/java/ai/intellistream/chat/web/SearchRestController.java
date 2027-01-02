@@ -19,6 +19,7 @@ package ai.intellistream.chat.web;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.SearchService;
@@ -68,15 +69,16 @@ public class SearchRestController {
                                      @Nullable @QueryValue("conversationId") Long conversationId,
                                      @Nullable @QueryValue("scope") String scope,
                                      @QueryValue(defaultValue = "50") int limit,
-                                     Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "search", 30, Duration.ofMinutes(1))) {
+                                     Authentication auth,
+                                     TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "search", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("search rate exceeded");
         }
-        var channel = channelId == null ? null : channelService.requireById(channelId);
-        var conversation = conversationId == null ? null : conversationService.requireById(conversationId);
+        var channel = channelId == null ? null : channelService.requireById(me.tenantId(), channelId);
+        var conversation = conversationId == null ? null : conversationService.requireById(me.tenantId(), conversationId);
         var kind = SearchScopes.resolve(scope, channel, conversation);
-        var page = searchService.searchPage(me, CurrentUser.isWorkspaceAdmin(auth), q, kind, channel, conversation, 0, limit);
+        var page = searchService.searchPage(me, CurrentUser.isWorkspaceAdmin(auth, tenant), q, kind, channel, conversation, 0, limit);
         return assembler.assemble(me, page.hits(), q);
     }
 }

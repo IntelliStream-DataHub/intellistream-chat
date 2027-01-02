@@ -95,9 +95,10 @@ public class ConversationWsAppHandler implements WsAppHandler {
             throw new ResourceNotFoundException("Conversation not found: " + conversationId);
         }
         var saved = conversations.post(conversation, user, text);
-        var dto = ConversationMessageDto.from(saved, user, markdown.renderInConversation(saved.bodyMarkdown()));
+        var dto = ConversationMessageDto.from(saved, user,
+                markdown.renderInConversation(client.tenantId(), saved.bodyMarkdown()));
         wsHub.broadcast("/topic/conversations/" + conversationId, dto);
-        extras.unfurlConversationMessage(dto);
+        extras.unfurlConversationMessage(client.tenantId(), dto);
         alerts.alert(conversation, saved, user);
     }
 

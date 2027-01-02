@@ -24,6 +24,7 @@ import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.PollService;
 import ai.intellistream.chat.web.dto.CastVoteRequest;
@@ -75,9 +76,9 @@ public class PollRestController {
     }
 
     @Get("/{pollId}")
-    public PollDto get(@PathVariable Long pollId, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var loaded = loadPollWithChannel(pollId);
+    public PollDto get(@PathVariable Long pollId, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var loaded = loadPollWithChannel(me.tenantId(), pollId);
         channelService.requireMember(loaded.channel(), me);
         var dto = pollService.pollFor(loaded.poll().messageId(), me);
         if (dto == null) throw new ResourceNotFoundException("Poll not found: " + pollId);
@@ -87,12 +88,13 @@ public class PollRestController {
     @Post("/{pollId}/vote")
     public PollDto castVote(@PathVariable Long pollId,
                             @Body @Valid CastVoteRequest body,
-                            Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "poll-vote", 30, Duration.ofMinutes(1))) {
+                            Authentication auth,
+                            TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "poll-vote", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("vote rate exceeded");
         }
-        var loaded = loadPollWithChannel(pollId);
+        var loaded = loadPollWithChannel(me.tenantId(), pollId);
         channelService.requireWriteAccess(loaded.channel(), me);
         var dto = pollService.castVote(pollId, body.optionId(), me);
         wsHub.broadcast("/topic/channels/" + loaded.channel().id(),
@@ -101,12 +103,12 @@ public class PollRestController {
     }
 
     @Delete("/{pollId}/vote")
-    public PollDto removeVote(@PathVariable Long pollId, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "poll-vote", 30, Duration.ofMinutes(1))) {
+    public PollDto removeVote(@PathVariable Long pollId, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "poll-vote", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("vote rate exceeded");
         }
-        var loaded = loadPollWithChannel(pollId);
+        var loaded = loadPollWithChannel(me.tenantId(), pollId);
         channelService.requireWriteAccess(loaded.channel(), me);
         var dto = pollService.removeVote(pollId, me);
         wsHub.broadcast("/topic/channels/" + loaded.channel().id(),
@@ -116,11 +118,11 @@ public class PollRestController {
 
     private record LoadedPoll(Poll poll, Channel channel) {}
 
-    private LoadedPoll loadPollWithChannel(Long pollId) {
+    private LoadedPoll loadPollWithChannel(long tenantId, Long pollId) {
         var poll = pollRepository.findById(pollId)
                 .orElseThrow(() -> new ResourceNotFoundException("Poll not found: " + pollId));
-        var msg = messageRepository.findLiveById(poll.messageId())
+        var msg = messageRepository.findLiveByIdAndTenantId(poll.messageId(), tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("Poll not found: " + pollId));
-        return new LoadedPoll(poll, channelService.requireById(msg.channelId()));
+        return new LoadedPoll(poll, channelService.requireById(tenantId, msg.channelId()));
     }
 }

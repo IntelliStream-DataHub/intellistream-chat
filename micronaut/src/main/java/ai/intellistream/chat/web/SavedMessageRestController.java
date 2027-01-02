@@ -16,9 +16,11 @@
 
 package ai.intellistream.chat.web;
 
+import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.SavedMessageService;
 import ai.intellistream.chat.web.dto.SavedMessageDto;
 import io.micronaut.http.HttpResponse;
@@ -57,54 +59,61 @@ public class SavedMessageRestController {
     @Get
     public List<SavedMessageDto> list(@QueryValue(defaultValue = "0") int page,
                                       @QueryValue(defaultValue = "50") int size,
-                                      Authentication auth) {
-        return saved.listFor(currentUser.resolve(auth), page, size);
+                                      Authentication auth,
+                                      TenantContext tenant) {
+        return saved.listFor(currentUser.resolve(auth, tenant), page, size);
     }
 
     @Get("/ids")
-    public List<Long> idsInChannel(@QueryValue Long channelId, Authentication auth) {
-        return saved.savedIdsInChannel(currentUser.resolve(auth), channelId);
+    public List<Long> idsInChannel(@QueryValue Long channelId, Authentication auth, TenantContext tenant) {
+        return saved.savedIdsInChannel(currentUser.resolve(auth, tenant), channelId);
     }
 
     @Get("/conversation-ids")
-    public List<Long> idsInConversation(@QueryValue Long conversationId, Authentication auth) {
-        return saved.savedIdsInConversation(currentUser.resolve(auth), conversationId);
+    public List<Long> idsInConversation(@QueryValue Long conversationId,
+                                        Authentication auth,
+                                        TenantContext tenant) {
+        return saved.savedIdsInConversation(currentUser.resolve(auth, tenant), conversationId);
     }
 
     @Put("/messages/{id}")
-    public HttpResponse<Void> save(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        requireBudget(me.username());
+    public HttpResponse<Void> save(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        requireBudget(me);
         saved.saveChannelMessage(id, me);
         return HttpResponse.noContent();
     }
 
     @Delete("/messages/{id}")
-    public HttpResponse<Void> unsave(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        requireBudget(me.username());
+    public HttpResponse<Void> unsave(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        requireBudget(me);
         saved.unsaveChannelMessage(id, me);
         return HttpResponse.noContent();
     }
 
     @Put("/conversation-messages/{id}")
-    public HttpResponse<Void> saveConversationMessage(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        requireBudget(me.username());
+    public HttpResponse<Void> saveConversationMessage(@PathVariable Long id,
+                                                      Authentication auth,
+                                                      TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        requireBudget(me);
         saved.saveConversationMessage(id, me);
         return HttpResponse.noContent();
     }
 
     @Delete("/conversation-messages/{id}")
-    public HttpResponse<Void> unsaveConversationMessage(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        requireBudget(me.username());
+    public HttpResponse<Void> unsaveConversationMessage(@PathVariable Long id,
+                                                        Authentication auth,
+                                                        TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        requireBudget(me);
         saved.unsaveConversationMessage(id, me);
         return HttpResponse.noContent();
     }
 
-    private void requireBudget(String username) {
-        if (!rateLimiter.tryAcquire(username, "message-save", 60, Duration.ofMinutes(1))) {
+    private void requireBudget(User me) {
+        if (!rateLimiter.tryAcquire(me, "message-save", 60, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("save rate exceeded");
         }
     }

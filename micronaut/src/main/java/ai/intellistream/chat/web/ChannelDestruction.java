@@ -19,12 +19,15 @@ package ai.intellistream.chat.web;
 import ai.intellistream.chat.domain.Channel;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.PublicBadRequestException;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.web.dto.ChannelEvent;
 import ai.intellistream.chat.ws.ChannelAlertPublisher;
 import ai.intellistream.chat.ws.WsHub;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
+
+import java.util.Objects;
 
 /**
  * Shared destroy -> broadcast -> revoke orchestrator for channel destruction.
@@ -45,16 +48,20 @@ public class ChannelDestruction {
     }
 
     public void destroy(Channel channel, User me, boolean workspaceAdmin, @Nullable String confirmName) {
+        if (!Objects.equals(channel.tenantId(), me.tenantId())) {
+            throw new ResourceNotFoundException("Channel not found: " + channel.id());
+        }
         channelService.requireCanDestroy(workspaceAdmin);
         if (!confirms(channel, confirmName)) {
             throw new PublicBadRequestException("Type the channel's name exactly to confirm deletion.");
         }
         long id = channel.id();
-        var members = channelAlerts.snapshotMembers(id);
+        long tenantId = me.tenantId();
+        var members = channelAlerts.snapshotMemberIds(id);
         channelService.destroy(channel, me, workspaceAdmin);
         var event = ChannelEvent.deleted(id);
         wsHub.broadcast("/topic/channels/" + id, event);
-        channelAlerts.alertChannelEvent(id, event, members);
+        channelAlerts.alertChannelEvent(tenantId, id, event, members);
         channelService.revokeAllSubscriptions(id);
     }
 

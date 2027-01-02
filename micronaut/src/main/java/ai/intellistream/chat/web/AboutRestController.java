@@ -17,6 +17,7 @@
 package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.AboutService;
 import ai.intellistream.chat.web.dto.AboutDto;
 import io.micronaut.http.annotation.Controller;
@@ -39,7 +40,7 @@ public class AboutRestController {
     }
 
     @Get
-    public AboutDto about(Authentication authentication) {
-        return aboutService.about(CurrentUser.isWorkspaceAdmin(authentication));
+    public AboutDto about(Authentication authentication, TenantContext tenant) {
+        return aboutService.about(CurrentUser.isWorkspaceAdmin(authentication, tenant));
     }
 }
