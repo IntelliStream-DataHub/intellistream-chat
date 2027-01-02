@@ -235,7 +235,7 @@ public class CallService {
 
         var saved = conversations.post(conversation, author, body);
         var dto = ConversationMessageDto.from(saved, author,
-                markdown.renderInConversation(saved.bodyMarkdown()),
+                markdown.renderInConversation(call.tenantId(), saved.bodyMarkdown()),
                 List.of(), List.of(), 0L, List.of());
         wsHub.broadcast("/topic/conversations/" + call.conversationId(), dto);
     }

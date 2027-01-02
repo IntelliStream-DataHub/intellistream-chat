@@ -20,6 +20,7 @@ import ai.intellistream.chat.domain.ChannelType;
 import ai.intellistream.chat.i18n.TimeFormats;
 import ai.intellistream.chat.moderation.StorageQuotaService;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ChannelService;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.http.MediaType;
@@ -59,8 +60,10 @@ public class FilesController {
 
     @Get("/files")
     @Produces(MediaType.TEXT_HTML)
-    public ModelAndView<Map<String, Object>> files(Authentication auth, HttpRequest<?> request) {
-        var me = currentUser.resolve(auth);
+    public ModelAndView<Map<String, Object>> files(Authentication auth,
+                                                   TenantContext tenant,
+                                                   HttpRequest<?> request) {
+        var me = currentUser.resolve(auth, tenant);
         var model = new HashMap<String, Object>();
         model.put("me", me);
         timeFormats.into(model, me, request);
@@ -72,11 +75,12 @@ public class FilesController {
     @Produces(MediaType.TEXT_HTML)
     public ModelAndView<Map<String, Object>> channelFiles(@PathVariable Long channelId,
                                                           Authentication auth,
+                                                          TenantContext tenant,
                                                           HttpRequest<?> request) {
-        var me = currentUser.resolve(auth);
+        var me = currentUser.resolve(auth, tenant);
         var model = new HashMap<String, Object>();
         timeFormats.into(model, me, request);
-        var channel = channels.requireById(channelId);
+        var channel = channels.requireById(me.tenantId(), channelId);
         model.put("me", me);
         model.put("channel", channel);
         model.put("canRead", channel.type() == ChannelType.PUBLIC || channels.isMember(channel, me));

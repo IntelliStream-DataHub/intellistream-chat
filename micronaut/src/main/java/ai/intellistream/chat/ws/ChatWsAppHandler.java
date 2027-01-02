@@ -159,7 +159,7 @@ public class ChatWsAppHandler implements WsAppHandler {
             Durability.alreadyCommitted().whenDurable(() -> {
                 wsHub.broadcast("/topic/channels/" + channelId, MessageEvent.created(dto, finalClientId));
                 channelAlerts.alertMessage(tenantId, authorId, dto);
-                extras.unfurlChannelMessage(dto);
+                extras.unfurlChannelMessage(tenantId, dto);
             });
             if (lap != null) {
                 lap.mark(metrics.broadcast);
@@ -180,7 +180,7 @@ public class ChatWsAppHandler implements WsAppHandler {
                 return () -> {
                     wsHub.broadcast("/topic/channels/" + channelId, MessageEvent.created(dto, finalClientId));
                     channelAlerts.alertMessage(tenantId, authorId, dto);
-                    extras.unfurlChannelMessage(dto);
+                    extras.unfurlChannelMessage(tenantId, dto);
                 };
             });
             if (lap != null) {
@@ -204,7 +204,7 @@ public class ChatWsAppHandler implements WsAppHandler {
         posted.whenDurable(() -> {
             wsHub.broadcast("/topic/channels/" + channelId, MessageEvent.created(dto, finalClientId));
             channelAlerts.alertMessage(tenantId, authorId, dto);
-            extras.unfurlChannelMessage(dto);
+            extras.unfurlChannelMessage(tenantId, dto);
         });
         if (lap != null) {
             lap.mark(metrics.broadcast);

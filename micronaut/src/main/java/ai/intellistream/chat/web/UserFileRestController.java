@@ -16,9 +16,11 @@
 
 package ai.intellistream.chat.web;
 
+import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.UserFileService;
 import ai.intellistream.chat.web.dto.ConversationEvent;
 import ai.intellistream.chat.web.dto.MessageEvent;
@@ -61,18 +63,20 @@ public class UserFileRestController {
     @Get
     public UserFileService.FilePage list(@Nullable @QueryValue("q") String query,
                                          @QueryValue(value = "page", defaultValue = "0") int page,
-                                         Authentication auth) {
-        var me = currentUser.resolve(auth);
-        requireRate(me.username(), "file-manager-list", 120);
+                                         Authentication auth,
+                                         TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        requireRate(me, "file-manager-list", 120);
         return files.list(me, query, page);
     }
 
     @Delete("/{scope}/{id}")
     public DeleteFileResponse delete(@PathVariable String scope,
                                      @PathVariable Long id,
-                                     Authentication auth) {
-        var me = currentUser.resolve(auth);
-        requireRate(me.username(), "file-manager-delete", 30);
+                                     Authentication auth,
+                                     TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        requireRate(me, "file-manager-delete", 30);
         var deleted = files.delete(me, UserFileService.Scope.parse(scope), id);
 
         if (deleted.scope() == UserFileService.Scope.CHANNEL) {
@@ -86,8 +90,8 @@ public class UserFileRestController {
         return new DeleteFileResponse(deleted.filename(), deleted.bytesFreed());
     }
 
-    private void requireRate(String username, String action, int perMinute) {
-        if (!rateLimiter.tryAcquire(username, action, perMinute, Duration.ofMinutes(1))) {
+    private void requireRate(User me, String action, int perMinute) {
+        if (!rateLimiter.tryAcquire(me, action, perMinute, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException(action + " rate exceeded");
         }
     }

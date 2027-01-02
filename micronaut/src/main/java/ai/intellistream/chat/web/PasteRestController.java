@@ -20,6 +20,7 @@ import ai.intellistream.chat.paste.HtmlToMarkdownConverter;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import io.micronaut.http.MediaType;
 import io.micronaut.http.ServerHttpRequest;
 import io.micronaut.http.annotation.Consumes;
@@ -62,10 +63,12 @@ public class PasteRestController {
 
     @Post("/markdown")
     @Consumes(MediaType.ALL)
-    public PasteMarkdownResponse convertRequest(ServerHttpRequest<?> request, Authentication auth)
+    public PasteMarkdownResponse convertRequest(ServerHttpRequest<?> request,
+                                                Authentication auth,
+                                                TenantContext tenant)
             throws IOException {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "paste-convert", 30, Duration.ofMinutes(1))) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "paste-convert", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("paste conversion rate exceeded");
         }
         var byteBody = request.byteBody();

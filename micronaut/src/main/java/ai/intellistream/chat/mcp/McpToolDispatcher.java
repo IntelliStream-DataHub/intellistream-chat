@@ -27,6 +27,7 @@ import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.AttachmentService;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationService;
@@ -122,9 +123,9 @@ public class McpToolDispatcher {
         return toolDefinitions;
     }
 
-    public Map<String, Object> call(User me, String toolName, @Nullable JsonNode args) {
+    public Map<String, Object> call(User me, TenantContext tenant, String toolName, @Nullable JsonNode args) {
         return switch (toolName) {
-            case "whoami" -> McpProtocol.toolJsonResult(mapper, whoami(me));
+            case "whoami" -> McpProtocol.toolJsonResult(mapper, whoami(me, tenant));
             case "list_channels" -> McpProtocol.toolJsonResult(mapper, listChannels(me, args));
             case "list_conversations" -> McpProtocol.toolJsonResult(mapper, listConversations(me));
             case "list_users" -> McpProtocol.toolJsonResult(mapper, listUsers(me, args));
@@ -142,12 +143,14 @@ public class McpToolDispatcher {
         public UnknownToolException(String message) { super(message); }
     }
 
-    private Map<String, Object> whoami(User me) {
+    private Map<String, Object> whoami(User me, TenantContext tenant) {
         var out = new LinkedHashMap<String, Object>();
         out.put("id", me.id());
         out.put("username", me.username());
         out.put("displayName", me.displayName());
         out.put("email", me.email());
+        out.put("tenantSlug", tenant.slug());
+        out.put("tenantName", tenant.name());
         return out;
     }
 
@@ -161,7 +164,7 @@ public class McpToolDispatcher {
             out.add(channelSummary(ch, true));
         }
         if (includePublic) {
-            for (var ch : channelService.listPublic()) {
+            for (var ch : channelService.listPublic(me.tenantId())) {
                 if (seen.add(ch.id())) {
                     out.add(channelSummary(ch, false));
                 }
@@ -198,12 +201,12 @@ public class McpToolDispatcher {
     }
 
     private List<Map<String, Object>> listUsers(User me, @Nullable JsonNode args) {
-        if (!rateLimiter.tryAcquire(me.username(), "user-search", 60, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(me, "user-search", 60, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("User search rate exceeded.");
         }
         var query = strArg(args, "query");
         int limit = clamp(intArg(args, "limit", 20), 1, Math.min(MAX_USERS_LIMIT, UserService.MAX_INVITE_CANDIDATES));
-        return userService.searchDirectory(query == null ? "" : query, "", true, limit).stream()
+        return userService.searchDirectory(me.tenantId(), query == null ? "" : query, "", true, limit).stream()
                 .map(u -> {
                     var row = new LinkedHashMap<String, Object>();
                     row.put("id", u.id());
@@ -215,7 +218,7 @@ public class McpToolDispatcher {
     }
 
     private Map<String, Object> sendChannelMessage(User me, @Nullable JsonNode args) {
-        if (!rateLimiter.tryAcquire(me.username(), "http-send", 30, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(me, "http-send", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("Message send rate exceeded (30/min).");
         }
         var body = requireNonBlankStr(args, "body");
@@ -227,7 +230,7 @@ public class McpToolDispatcher {
                 throw new PublicBadRequestException("Do not combine parent_message_id with channel_id or channel_name.");
             }
             var saved = messageService.replyInThread(parentId, me, body);
-            var channel = channelService.requireById(saved.channelId());
+            var channel = channelService.requireById(me.tenantId(), saved.channelId());
             var parent = messageService.requireById(parentId);
             var participants = messageService.threadParticipants(parent, me);
             var mentions = mentionService.usernamesForMessage(saved.id());
@@ -238,8 +241,8 @@ public class McpToolDispatcher {
                     List.of(), List.of(), 0L, mentions, null, null)
                     .withThreadParticipants(participants);
             wsHub.broadcast("/topic/channels/" + dto.channelId(), MessageEvent.created(dto));
-            channelAlerts.alertMessage(dto);
-            linkPreviews.unfurl(dto);
+            channelAlerts.alertMessage(me.tenantId(), me.id(), dto);
+            linkPreviews.unfurl(me.tenantId(), dto);
             return sentChannelSummary(saved, channel, mentions);
         }
 
@@ -252,13 +255,13 @@ public class McpToolDispatcher {
         var dto = MessageDto.from(saved, me, markdown.render(saved.bodyMarkdown(), knownMentions),
                 List.of(), List.of(), 0L, posted.mentionedUsernames(), null, null);
         wsHub.broadcast("/topic/channels/" + channel.id(), MessageEvent.created(dto));
-        channelAlerts.alertMessage(dto);
-        linkPreviews.unfurl(dto);
+        channelAlerts.alertMessage(me.tenantId(), me.id(), dto);
+        linkPreviews.unfurl(me.tenantId(), dto);
         return sentChannelSummary(saved, channel, posted.mentionedUsernames());
     }
 
     private Map<String, Object> sendDirectMessage(User me, @Nullable JsonNode args) {
-        if (!rateLimiter.tryAcquire(me.username(), "dm-http-send", 30, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(me, "dm-http-send", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("Direct message send rate exceeded (30/min).");
         }
         var body = requireNonBlankStr(args, "body");
@@ -270,12 +273,13 @@ public class McpToolDispatcher {
                 throw new PublicBadRequestException("Do not combine parent_message_id with conversation_id or username.");
             }
             var saved = conversationService.replyInThread(parentId, me, body);
-            var conv = conversationService.requireById(saved.conversationId());
+            var conv = conversationService.requireById(me.tenantId(), saved.conversationId());
             var participants = conversationService.threadParticipants(parentId, me);
-            var dto = ConversationMessageDto.from(saved, me, markdown.renderInConversation(saved.bodyMarkdown()),
+            var dto = ConversationMessageDto.from(saved, me,
+                    markdown.renderInConversation(me.tenantId(), saved.bodyMarkdown()),
                     List.of(), List.of(), 0L, participants);
             wsHub.broadcast("/topic/conversations/" + dto.conversationId(), dto);
-            linkPreviews.unfurl(dto);
+            linkPreviews.unfurl(me.tenantId(), dto);
             if (conv.isSelfDirect()) {
                 conversationAlerts.alertSelf(conv, saved, me);
             } else {
@@ -286,10 +290,11 @@ public class McpToolDispatcher {
 
         var conv = resolveConversation(me, conversationId, username, true);
         var saved = conversationService.post(conv, me, body);
-        var dto = ConversationMessageDto.from(saved, me, markdown.renderInConversation(saved.bodyMarkdown()),
+        var dto = ConversationMessageDto.from(saved, me,
+                markdown.renderInConversation(me.tenantId(), saved.bodyMarkdown()),
                 List.of(), List.of(), 0L, List.of());
         wsHub.broadcast("/topic/conversations/" + conv.id(), dto);
-        linkPreviews.unfurl(dto);
+        linkPreviews.unfurl(me.tenantId(), dto);
         if (conv.isSelfDirect()) {
             conversationAlerts.alertSelf(conv, saved, me);
         } else {
@@ -303,7 +308,7 @@ public class McpToolDispatcher {
         int limit = clamp(intArg(args, "limit", DEFAULT_MESSAGES_LIMIT), 1, MAX_MESSAGES_LIMIT);
         var rows = messageService.recent(channel, me, limit);
         var replyCounts = messageService.threadReplyCounts(rows.stream().map(Message::id).toList());
-        var authors = userService.findByIdMap(rows.stream().map(Message::authorId).toList());
+        var authors = userService.findByIdMapInTenant(me.tenantId(), rows.stream().map(Message::authorId).toList());
         var out = new ArrayList<Map<String, Object>>(rows.size());
         for (var m : rows) {
             var author = authors.get(m.authorId());
@@ -326,7 +331,7 @@ public class McpToolDispatcher {
         int limit = clamp(intArg(args, "limit", DEFAULT_MESSAGES_LIMIT), 1, MAX_MESSAGES_LIMIT);
         var rows = conversationService.recent(conv, me, limit);
         var replyCounts = conversationService.threadReplyCounts(rows.stream().map(ConversationMessage::id).toList());
-        var authors = userService.findByIdMap(rows.stream().map(ConversationMessage::authorId).toList());
+        var authors = userService.findByIdMapInTenant(me.tenantId(), rows.stream().map(ConversationMessage::authorId).toList());
         var out = new ArrayList<Map<String, Object>>(rows.size());
         for (var m : rows) {
             var author = authors.get(m.authorId());
@@ -344,7 +349,7 @@ public class McpToolDispatcher {
     }
 
     private Map<String, Object> searchMessages(User me, @Nullable JsonNode args) {
-        if (!rateLimiter.tryAcquire(me.username(), "search", 30, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(me, "search", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("Search rate exceeded.");
         }
         var query = requireNonBlankStr(args, "query");
@@ -354,8 +359,8 @@ public class McpToolDispatcher {
         if (channelId != null && conversationId != null) {
             throw new PublicBadRequestException("Provide at most one of channel_id or conversation_id.");
         }
-        Channel channel = channelId != null ? channelService.requireById(channelId) : null;
-        Conversation conversation = conversationId != null ? conversationService.requireById(conversationId) : null;
+        Channel channel = channelId != null ? channelService.requireById(me.tenantId(), channelId) : null;
+        Conversation conversation = conversationId != null ? conversationService.requireById(me.tenantId(), conversationId) : null;
         var kind = channel != null
                 ? SearchService.ScopeKind.CHANNEL
                 : (conversation != null ? SearchService.ScopeKind.CONVERSATION : SearchService.ScopeKind.ACCESSIBLE);
@@ -372,10 +377,10 @@ public class McpToolDispatcher {
                 case SearchService.SearchHit.ConversationHit dm -> authorIds.add(dm.message().authorId());
             }
         }
-        var authors = userService.findByIdMap(authorIds);
+        var authors = userService.findByIdMapInTenant(me.tenantId(), authorIds);
         var chans = new LinkedHashMap<Long, Channel>();
         for (var cid : chanIds) {
-            try { chans.put(cid, channelService.requireById(cid)); } catch (ResourceNotFoundException ignored) {}
+            try { chans.put(cid, channelService.requireById(me.tenantId(), cid)); } catch (ResourceNotFoundException ignored) {}
         }
         var hits = new ArrayList<Map<String, Object>>(page.hits().size());
         for (var hit : page.hits()) {
@@ -413,7 +418,7 @@ public class McpToolDispatcher {
     }
 
     private Map<String, Object> addReaction(User me, @Nullable JsonNode args) {
-        if (!rateLimiter.tryAcquire(me.username(), "reaction-toggle", 60, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(me, "reaction-toggle", 60, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("Reaction rate exceeded.");
         }
         var messageId = longArg(args, "message_id");
@@ -422,11 +427,13 @@ public class McpToolDispatcher {
         }
         var emoji = requireNonBlankStr(args, "emoji").trim();
         var message = reactionService.addReaction(messageId, me, emoji);
-        var author = userService.findByIdMap(List.of(message.authorId())).getOrDefault(message.authorId(), me);
+        var author = userService.findByIdMapInTenant(me.tenantId(), List.of(message.authorId()))
+                .getOrDefault(message.authorId(), me);
         var attachments = attachmentService.findForMessage(message.id()).stream()
                 .map(AttachmentDto::from).toList();
         var reactions = reactionService.groupingsFor(message.id(), me);
-        var dto = linkPreviews.decorate(MessageDto.from(message, author, markdown.render(message.bodyMarkdown()),
+        var dto = linkPreviews.decorate(me.tenantId(), MessageDto.from(message, author,
+                markdown.render(me.tenantId(), message.bodyMarkdown()),
                 attachments, reactions, 0, List.of(), pollService.pollFor(message.id(), me), null));
         wsHub.broadcast("/topic/channels/" + dto.channelId(), MessageEvent.updated(dto));
         var out = new LinkedHashMap<String, Object>();
@@ -442,7 +449,7 @@ public class McpToolDispatcher {
             throw new PublicBadRequestException("Provide either channel_id or channel_name, not both.");
         }
         if (channelId != null) {
-            return channelService.requireById(channelId);
+            return channelService.requireById(me.tenantId(), channelId);
         }
         if (!hasName) {
             throw new PublicBadRequestException("Provide either channel_id or channel_name.");
@@ -456,7 +463,7 @@ public class McpToolDispatcher {
             }
         }
         if (!requireWrite) {
-            for (var ch : channelService.listPublic()) {
+            for (var ch : channelService.listPublic(me.tenantId())) {
                 if (ch.slug().equalsIgnoreCase(needle) || ch.name().equalsIgnoreCase(needle)) {
                     return ch;
                 }
@@ -472,7 +479,7 @@ public class McpToolDispatcher {
             throw new PublicBadRequestException("Provide either conversation_id or username, not both.");
         }
         if (conversationId != null) {
-            return conversationService.requireById(conversationId);
+            return conversationService.requireById(me.tenantId(), conversationId);
         }
         if (!hasUser) {
             throw new PublicBadRequestException("Provide either conversation_id or username.");
@@ -481,7 +488,7 @@ public class McpToolDispatcher {
         if (clean.startsWith("@")) clean = clean.substring(1).trim();
         var target = clean.equalsIgnoreCase(me.username())
                 ? me
-                : userService.requireByUsername(clean);
+                : userService.requireByUsername(me.tenantId(), clean);
         if (createIfDirect) {
             return conversationService.directBetween(me, target);
         }
@@ -603,7 +610,7 @@ public class McpToolDispatcher {
     private static List<Map<String, Object>> buildDefinitions() {
         return List.of(
                 McpProtocol.toolDef("whoami",
-                        "Return the authenticated user's profile (id, username, displayName, email).",
+                        "Return the authenticated user's profile and active workspace (id, username, displayName, email, tenantSlug, tenantName).",
                         Map.of(), List.of(), true),
                 McpProtocol.toolDef("list_channels",
                         "List channels the authenticated user belongs to (and optionally unjoined public channels).",

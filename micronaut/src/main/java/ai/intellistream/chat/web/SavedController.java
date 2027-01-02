@@ -18,6 +18,7 @@ package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.i18n.TimeFormats;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.SavedMessageService;
 import io.micronaut.http.HttpRequest;
 import io.micronaut.http.MediaType;
@@ -53,8 +54,10 @@ public class SavedController {
 
     @Get("/saved")
     @Produces(MediaType.TEXT_HTML)
-    public ModelAndView<Map<String, Object>> saved(Authentication auth, HttpRequest<?> request) {
-        var me = currentUser.resolve(auth);
+    public ModelAndView<Map<String, Object>> saved(Authentication auth,
+                                                   TenantContext tenant,
+                                                   HttpRequest<?> request) {
+        var me = currentUser.resolve(auth, tenant);
         var model = new HashMap<String, Object>();
         model.put("me", me);
         timeFormats.into(model, me, request);

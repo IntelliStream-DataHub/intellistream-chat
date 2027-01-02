@@ -20,6 +20,7 @@ import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.MentionService;
@@ -72,24 +73,26 @@ public class UserRestController {
             @QueryValue(defaultValue = "") String username,
             @QueryValue(defaultValue = "") String emailDomain,
             @QueryValue(defaultValue = "true") boolean recent,
-            Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "user-search", 60, Duration.ofMinutes(1))) {
+            Authentication auth,
+            TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "user-search", 60, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("search rate exceeded");
         }
-        return userService.searchDirectory(username, emailDomain, recent, UserService.MAX_INVITE_CANDIDATES)
+        return userService.searchDirectory(me.tenantId(), username, emailDomain, recent,
+                        UserService.MAX_INVITE_CANDIDATES)
                 .stream()
                 .map(UserSearchResultDto::from)
                 .toList();
     }
 
     @Get("/api/users/{username}")
-    public UserProfileDto profile(@PathVariable String username, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "user-profile-lookup", 120, Duration.ofMinutes(1))) {
+    public UserProfileDto profile(@PathVariable String username, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "user-profile-lookup", 120, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("profile lookup rate exceeded");
         }
-        return UserProfileDto.from(userService.requireByUsername(username));
+        return UserProfileDto.from(userService.requireByUsername(me.tenantId(), username));
     }
 
     @Get("/api/mention-candidates")
@@ -98,20 +101,21 @@ public class UserRestController {
             @Nullable @QueryValue Long conversationId,
             @QueryValue(defaultValue = "") String q,
             @QueryValue(defaultValue = "8") int limit,
-            Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "mention-candidates", 120, Duration.ofMinutes(1))) {
+            Authentication auth,
+            TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "mention-candidates", 120, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("mention lookup rate exceeded");
         }
         if ((channelId == null) == (conversationId == null)) {
             throw new PublicBadRequestException("Provide exactly one of channelId or conversationId");
         }
         if (channelId != null) {
-            var channel = channelService.requireById(channelId);
+            var channel = channelService.requireById(me.tenantId(), channelId);
             channelService.requireWriteAccess(channel, me);
             return mentionService.candidatesInChannel(channel, q, limit);
         }
-        var conversation = conversationService.requireById(conversationId);
+        var conversation = conversationService.requireById(me.tenantId(), conversationId);
         conversationService.requireMember(conversation, me);
         return mentionService.candidatesInConversation(conversation, q, limit);
     }

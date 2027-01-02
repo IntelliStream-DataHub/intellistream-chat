@@ -46,7 +46,7 @@ public class LinkPreviews {
         return url == null ? null : LinkPreviewDto.videoOnly(url);
     }
 
-    public List<MessageDto> decorate(List<MessageDto> messages) {
+    public List<MessageDto> decorate(long tenantId, List<MessageDto> messages) {
         if (messages.isEmpty()) return messages;
         var urls = new ArrayList<String>(messages.size());
         boolean anyUrl = false;
@@ -56,7 +56,7 @@ public class LinkPreviews {
             if (u != null) anyUrl = true;
         }
         if (!anyUrl) return messages;
-        var previews = service.isEnabled() ? service.previewsForUrls(urls) : null;
+        var previews = service.isEnabled() ? service.previewsForUrls(tenantId, urls) : null;
         var out = new ArrayList<MessageDto>(messages.size());
         for (int i = 0; i < messages.size(); i++) {
             var m = messages.get(i);
@@ -66,14 +66,14 @@ public class LinkPreviews {
         return out;
     }
 
-    public MessageDto decorate(MessageDto message) {
+    public MessageDto decorate(long tenantId, MessageDto message) {
         var url = LinkUrls.firstPreviewable(message.bodyMarkdown()).orElse(null);
         if (url == null) return message;
-        var p = orVideoForUrl(service.isEnabled() ? service.previewsForUrls(List.of(url)).getFirst() : null, url);
+        var p = orVideoForUrl(service.isEnabled() ? service.previewsForUrls(tenantId, List.of(url)).getFirst() : null, url);
         return p == null ? message : message.withLinkPreview(p);
     }
 
-    public List<ConversationMessageDto> decorateConversation(List<ConversationMessageDto> messages) {
+    public List<ConversationMessageDto> decorateConversation(long tenantId, List<ConversationMessageDto> messages) {
         if (messages.isEmpty()) return messages;
         var urls = new ArrayList<String>(messages.size());
         boolean anyUrl = false;
@@ -83,7 +83,7 @@ public class LinkPreviews {
             if (u != null) anyUrl = true;
         }
         if (!anyUrl) return messages;
-        var previews = service.isEnabled() ? service.previewsForUrls(urls) : null;
+        var previews = service.isEnabled() ? service.previewsForUrls(tenantId, urls) : null;
         var out = new ArrayList<ConversationMessageDto>(messages.size());
         for (int i = 0; i < messages.size(); i++) {
             var m = messages.get(i);
@@ -93,21 +93,21 @@ public class LinkPreviews {
         return out;
     }
 
-    public ConversationMessageDto decorate(ConversationMessageDto message) {
+    public ConversationMessageDto decorate(long tenantId, ConversationMessageDto message) {
         var url = LinkUrls.firstPreviewable(message.bodyMarkdown()).orElse(null);
         if (url == null) return message;
-        var p = orVideoForUrl(service.isEnabled() ? service.previewsForUrls(List.of(url)).getFirst() : null, url);
+        var p = orVideoForUrl(service.isEnabled() ? service.previewsForUrls(tenantId, List.of(url)).getFirst() : null, url);
         return p == null ? message : message.withLinkPreview(p);
     }
 
-    public void unfurl(MessageDto message) {
-        service.request(message.bodyMarkdown(), preview -> wsHub.broadcast(
+    public void unfurl(long tenantId, MessageDto message) {
+        service.request(tenantId, message.bodyMarkdown(), preview -> wsHub.broadcast(
                 "/topic/channels/" + message.channelId(),
                 MessageEvent.linkPreview(message.id(), message.channelId(), preview)));
     }
 
-    public void unfurl(ConversationMessageDto message) {
-        service.request(message.bodyMarkdown(), preview -> wsHub.broadcast(
+    public void unfurl(long tenantId, ConversationMessageDto message) {
+        service.request(tenantId, message.bodyMarkdown(), preview -> wsHub.broadcast(
                 "/topic/conversations/" + message.conversationId(),
                 ConversationEvent.linkPreview(message.conversationId(), message.id(), preview)));
     }

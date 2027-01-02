@@ -17,6 +17,7 @@
 package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.MentionService;
 import ai.intellistream.chat.service.ReadStateService;
 import ai.intellistream.chat.web.dto.MentionInboxItemDto;
@@ -56,8 +57,9 @@ public class MentionRestController {
 
     @Get
     public List<MentionInboxItemDto> inbox(@Nullable @QueryValue("limit") Integer limit,
-                                           Authentication auth) {
-        var me = currentUser.resolve(auth);
+                                           Authentication auth,
+                                           TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         return mentionService.unreadInbox(me, limit == null ? DEFAULT_LIMIT : limit);
     }
 
@@ -66,14 +68,14 @@ public class MentionRestController {
     public record UnreadCount(long unread) {}
 
     @Get("/count")
-    public UnreadCount count(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public UnreadCount count(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         return new UnreadCount(mentionService.unreadInboxCount(me));
     }
 
     @Post("/read-all")
-    public Map<String, Integer> markAllRead(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public Map<String, Integer> markAllRead(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         int marked = readStateService.markAllMentionedChannelsRead(me);
         return Map.of("channelsMarkedRead", marked);
     }

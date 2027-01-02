@@ -21,6 +21,7 @@ import ai.intellistream.chat.calls.TurnCredentialService;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.web.dto.IceConfigDto;
 import ai.intellistream.chat.web.dto.IceServerDto;
 import io.micronaut.http.annotation.Controller;
@@ -56,9 +57,9 @@ public class CallRestController {
     }
 
     @Get("/ice")
-    public IceConfigDto ice(Authentication auth) {
-        var user = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(user.username(), "call-ice", 30, Duration.ofMinutes(1))) {
+    public IceConfigDto ice(Authentication auth, TenantContext tenant) {
+        var user = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(user, "call-ice", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("ICE configuration rate exceeded");
         }
         if (!properties.isConfigured()) {

@@ -17,12 +17,19 @@
 package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.calls.CallProperties;
+import ai.intellistream.chat.config.TrustedProxyHttpHostResolver;
+import ai.intellistream.chat.domain.AppSettings;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.security.CsrfProtectionFilter;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.TenantContext;
+import ai.intellistream.chat.security.TenantSummary;
 import ai.intellistream.chat.service.AppSettingsService;
 import ai.intellistream.chat.service.AssetService;
+import ai.intellistream.chat.service.TenantService;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.http.HttpRequest;
+import io.micronaut.http.server.HttpServerConfiguration;
 import io.micronaut.security.authentication.Authentication;
 import io.micronaut.security.filters.SecurityFilter;
 import io.micronaut.session.Session;
@@ -30,14 +37,19 @@ import io.micronaut.session.http.HttpSessionFilter;
 import io.micronaut.views.ModelAndView;
 import io.micronaut.views.model.ViewModelProcessor;
 import jakarta.inject.Singleton;
+import org.jspecify.annotations.Nullable;
 
+import java.net.URI;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
- * Decorates every rendered Thymeleaf view model with shared asset, branding, call-capability,
- * dev-tools, CSRF token, workspace-admin flag, query {@code param} map, and one-shot session flash
- * attributes.
+ * Decorates every rendered Thymeleaf view model with shared asset, per-tenant branding, tenant
+ * switcher context, call-capability, dev-tools, CSRF token, workspace-admin flag, query
+ * {@code param} map, and one-shot session flash attributes.
  */
 @Singleton
 public class CommonViewModelDecorator implements ViewModelProcessor<Map<String, Object>, HttpRequest<?>> {
@@ -47,16 +59,22 @@ public class CommonViewModelDecorator implements ViewModelProcessor<Map<String, 
 
     private final AssetService assetService;
     private final AppSettingsService settings;
+    private final TenantService tenantService;
     private final CallProperties callProperties;
+    private final HttpServerConfiguration serverConfiguration;
     private final boolean devToolsEnabled;
 
     public CommonViewModelDecorator(AssetService assetService,
                                     AppSettingsService settings,
+                                    TenantService tenantService,
                                     CallProperties callProperties,
+                                    HttpServerConfiguration serverConfiguration,
                                     @Value("${ichat.dev-tools.enabled:false}") boolean devToolsEnabled) {
         this.assetService = assetService;
         this.settings = settings;
+        this.tenantService = tenantService;
         this.callProperties = callProperties;
+        this.serverConfiguration = serverConfiguration;
         this.devToolsEnabled = devToolsEnabled;
     }
 
@@ -71,26 +89,73 @@ public class CommonViewModelDecorator implements ViewModelProcessor<Map<String, 
             modelAndView.setModel(model);
         }
         model.putIfAbsent("assetService", assetService);
-        var s = settings.current();
-        boolean customLogo = s.hasCustomLogo();
-        String customUrl = customLogo ? "/branding/logo?v=" + s.logoVersion() : null;
-        model.putIfAbsent("appTitle", s.title());
-        model.putIfAbsent("appLogoUrl", customLogo ? customUrl : "/img/logo.svg");
-        model.putIfAbsent("appHasCustomLogo", customLogo);
-        model.putIfAbsent("appFaviconUrl", customLogo ? customUrl : "/img/favicon.svg?v=1");
+
+        Authentication auth = request.getAttribute(SecurityFilter.AUTHENTICATION, Authentication.class).orElse(null);
+        TenantContext tenant = request.getAttribute(TenantContext.REQUEST_ATTR, TenantContext.class).orElse(null);
+
+        if (!model.containsKey("tenant")) {
+            model.put("tenant", tenant);
+        }
+        if (!model.containsKey("tenantSlug")) {
+            model.put("tenantSlug", tenant != null ? tenant.slug() : null);
+        }
+        if (!model.containsKey("tenantName")) {
+            model.put("tenantName", tenant != null ? tenant.name() : null);
+        }
+        boolean workspaceAdmin = CurrentUser.isWorkspaceAdmin(auth, tenant);
+        model.putIfAbsent("tenantAdmin", workspaceAdmin);
+        model.putIfAbsent("isWorkspaceAdmin", workspaceAdmin);
+
+        List<TenantSummary> contextAvailable = tenant != null ? tenant.availableTenants() : List.of();
+        model.putIfAbsent("availableTenants", contextAvailable);
+        Object availObj = model.get("availableTenants");
+        boolean multi = availObj instanceof Collection<?> c && c.size() > 1;
+        model.putIfAbsent("hasMultipleTenants", multi);
+
+        Long brandingTenantId = null;
+        String brandingSlug = null;
+        if (tenant != null) {
+            brandingTenantId = tenant.tenantId();
+            brandingSlug = tenant.slug();
+        } else {
+            var domainTenant = resolveTenantByHost(request, serverConfiguration, tenantService);
+            if (domainTenant.isPresent() && domainTenant.get().id() != null) {
+                brandingTenantId = domainTenant.get().id();
+                brandingSlug = domainTenant.get().slug();
+            }
+        }
+
+        if (brandingTenantId != null && brandingSlug != null) {
+            var s = settings.current(brandingTenantId);
+            boolean customLogo = s.hasCustomLogo();
+            String customUrl = customLogo ? "/branding/logo/" + brandingSlug + "?v=" + s.logoVersion() : null;
+            model.putIfAbsent("appTitle", s.title());
+            model.putIfAbsent("appLogoUrl", customLogo ? customUrl : "/img/logo.svg");
+            model.putIfAbsent("appHasCustomLogo", customLogo);
+            model.putIfAbsent("appFaviconUrl", customLogo ? customUrl : "/img/favicon.svg?v=1");
+            if (!model.containsKey("brandingLogoUrl")) {
+                model.put("brandingLogoUrl", customUrl);
+            }
+        } else {
+            model.putIfAbsent("appTitle", AppSettings.DEFAULT_TITLE);
+            model.putIfAbsent("appLogoUrl", "/img/logo.svg");
+            model.putIfAbsent("appHasCustomLogo", false);
+            model.putIfAbsent("appFaviconUrl", "/img/favicon.svg?v=1");
+            if (!model.containsKey("brandingLogoUrl")) {
+                model.put("brandingLogoUrl", null);
+            }
+        }
+
         model.putIfAbsent("callsAvailable", callProperties.isConfigured());
         model.putIfAbsent("callsVideo", callProperties.isConfigured() && callProperties.isVideo());
         model.putIfAbsent("devToolsEnabled", devToolsEnabled);
-
-        // Live workspace-admin authority for sec:authorize="hasRole('ADMIN')"
-        Authentication auth = request.getAttribute(SecurityFilter.AUTHENTICATION, Authentication.class).orElse(null);
-        model.putIfAbsent("isWorkspaceAdmin", CurrentUser.isWorkspaceAdmin(auth));
 
         // Synchronized CSRF token (absent on /s/**, /api-docs, etc. where CsrfProtectionFilter skips it)
         String csrfToken = request.getAttribute(CsrfProtectionFilter.ATTR_CSRF_TOKEN, String.class).orElse(null);
         if (csrfToken != null && !csrfToken.isBlank()) {
             model.putIfAbsent("_csrf", new CsrfProtectionFilter.CsrfTokenView(
                     csrfToken, CsrfProtectionFilter.HEADER_NAME, CsrfProtectionFilter.FORM_PARAM_NAME));
+            model.putIfAbsent("csrfToken", csrfToken);
         }
 
         // Servlet-compatible query parameter map for landing.html (${param.login[0]})
@@ -110,6 +175,25 @@ public class CommonViewModelDecorator implements ViewModelProcessor<Map<String, 
                     targetModel.putIfAbsent("error", v);
                 });
             });
+        }
+    }
+
+    static Optional<Tenant> resolveTenantByHost(HttpRequest<?> request,
+                                                HttpServerConfiguration serverConfiguration,
+                                                TenantService tenantService) {
+        var originOpt = TrustedProxyHttpHostResolver.resolveRequestOrigin(
+                request, serverConfiguration.getHostResolution());
+        if (originOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            String host = URI.create(originOpt.get()).getHost();
+            if (host == null || host.isBlank()) {
+                return Optional.empty();
+            }
+            return tenantService.findByDomain(host);
+        } catch (IllegalArgumentException ignored) {
+            return Optional.empty();
         }
     }
 }

@@ -30,6 +30,7 @@ import ai.intellistream.chat.i18n.TimeFormats;
 import ai.intellistream.chat.security.AccessDeniedException;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.AttachmentService;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationAttachmentService;
@@ -139,8 +140,10 @@ public class HomeController {
     @Get("/channels")
     @Secured(SecurityRule.IS_AUTHENTICATED)
     @Produces(MediaType.TEXT_HTML)
-    public ModelAndView<Map<String, Object>> channels(Authentication auth, HttpRequest<?> request) {
-        var me = currentUser.resolve(auth);
+    public ModelAndView<Map<String, Object>> channels(Authentication auth,
+                                                      TenantContext tenant,
+                                                      HttpRequest<?> request) {
+        var me = currentUser.resolve(auth, tenant);
         var model = new HashMap<String, Object>();
         model.put("me", me);
         timeFormats.into(model, me, request);
@@ -161,11 +164,12 @@ public class HomeController {
     public ModelAndView<Map<String, Object>> channel(@PathVariable Long id,
                                                      @QueryValue("m") @Nullable Long anchorMessageId,
                                                      Authentication auth,
+                                                     TenantContext tenant,
                                                      HttpRequest<?> request) {
-        var me = currentUser.resolve(auth);
+        var me = currentUser.resolve(auth, tenant);
         var model = new HashMap<String, Object>();
         timeFormats.into(model, me, request);
-        var channel = channelService.requireById(id);
+        var channel = channelService.requireById(me.tenantId(), id);
         var membershipOpt = channelService.membership(channel, me);
         boolean member = membershipOpt.isPresent();
         boolean admin = membershipOpt.map(m -> m.role() == ChannelRole.ADMIN).orElse(false);
@@ -188,11 +192,11 @@ public class HomeController {
                 var reactions = reactionService.groupingsFor(rowIds, me);
                 var replyCounts = messageService.threadReplyCounts(rowIds);
                 var polls = pollService.pollsForMessages(rowIds, me);
-                var knownMentions = markdown.resolveMentionUsernames(
+                var knownMentions = markdown.resolveMentionUsernames(me.tenantId(),
                         rows.stream().map(Message::bodyMarkdown).toList());
                 var authorIds = new HashSet<Long>();
                 for (var r : rows) authorIds.add(r.authorId());
-                var authors = userService.findByIdMap(authorIds);
+                var authors = userService.findByIdMapInTenant(me.tenantId(), authorIds);
                 var built = new ArrayList<MessageDto>(rows.size());
                 for (var m : rows) {
                     var author = authors.get(m.authorId());
@@ -207,7 +211,7 @@ public class HomeController {
                             polls.get(m.id()),
                             null));
                 }
-                messages = linkPreviews.decorate(built);
+                messages = linkPreviews.decorate(me.tenantId(), built);
                 pinCount = messageService.pinnedCount(channel);
             } catch (AccessDeniedException ignored) {
                 // private channel, not a member -> render join screen
@@ -252,23 +256,24 @@ public class HomeController {
     @Produces(MediaType.TEXT_HTML)
     public ModelAndView<Map<String, Object>> conversation(@PathVariable Long id,
                                                           Authentication auth,
+                                                          TenantContext tenant,
                                                           HttpRequest<?> request) {
-        var me = currentUser.resolve(auth);
+        var me = currentUser.resolve(auth, tenant);
         var model = new HashMap<String, Object>();
         timeFormats.into(model, me, request);
-        var conversation = conversationService.requireById(id);
+        var conversation = conversationService.requireById(me.tenantId(), id);
         var rows = conversationService.recent(conversation, me, 50);
         var rowIds = rows.stream().map(ConversationMessage::id).toList();
         var attachmentMap = conversationAttachmentService.findForMessages(rowIds);
         var reactionMap = conversationReactionService.groupingsFor(rowIds, me);
         var replyCounts = conversationService.threadReplyCounts(rowIds);
-        var knownMentions = markdown.resolveMentionUsernames(
+        var knownMentions = markdown.resolveMentionUsernames(me.tenantId(),
                 rows.stream().map(ConversationMessage::bodyMarkdown).toList());
         var authorIds = new HashSet<Long>();
         for (var r : rows) authorIds.add(r.authorId());
         var activeMembers = conversationService.members(conversation);
         for (var cm : activeMembers) authorIds.add(cm.userId());
-        var usersById = userService.findByIdMap(authorIds);
+        var usersById = userService.findByIdMapInTenant(me.tenantId(), authorIds);
 
         var built = new ArrayList<ConversationMessageDto>(rows.size());
         for (var m : rows) {
@@ -282,7 +287,7 @@ public class HomeController {
                     replyCounts.getOrDefault(m.id(), 0L),
                     List.of()));
         }
-        var messages = linkPreviews.decorateConversation(built);
+        var messages = linkPreviews.decorateConversation(me.tenantId(), built);
 
         User other = conversation.type() == ConversationType.DIRECT
                 ? activeMembers.stream()
@@ -307,7 +312,7 @@ public class HomeController {
         model.put("lastReadAt", lastReadAt);
         model.put("conversationIsSolo", activeMembers.size() == 1);
         model.put("memberCount", activeMembers.size());
-        model.put("isAdmin", me.admin());
+        model.put("isAdmin", CurrentUser.isWorkspaceAdmin(auth, tenant));
         return new ModelAndView<>("conversation", model);
     }
 
@@ -327,7 +332,7 @@ public class HomeController {
         var counterpartUserIds = counterparts.values().stream()
                 .map(ai.intellistream.chat.repository.CounterpartUserRow::userId)
                 .toList();
-        var counterpartUsers = userService.findByIdMap(counterpartUserIds);
+        var counterpartUsers = userService.findByIdMapInTenant(me.tenantId(), counterpartUserIds);
         return convs.stream()
                 .map(c -> {
                     var cp = c.type() == ConversationType.DIRECT ? counterparts.get(c.id()) : null;

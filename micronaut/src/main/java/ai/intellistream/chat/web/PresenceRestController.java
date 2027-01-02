@@ -21,6 +21,7 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.PresenceService;
 import ai.intellistream.chat.web.dto.PresenceDto;
 import ai.intellistream.chat.web.dto.SetPresenceKindRequest;
@@ -67,55 +68,60 @@ public class PresenceRestController {
     }
 
     @Get
-    public List<PresenceDto> get(@Nullable @QueryValue("usernames") String usernames) {
+    public List<PresenceDto> get(@Nullable @QueryValue("usernames") String usernames,
+                                 Authentication auth,
+                                 TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         if (usernames == null || usernames.isBlank()) return List.of();
         var split = Arrays.stream(usernames.split(","))
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
                 .limit(MAX_LOOKUP)
                 .toList();
-        return presenceService.presenceFor(split);
+        return presenceService.presenceFor(me, split);
     }
 
     @Post("/status")
-    public PresenceDto setStatus(@Body SetStatusRequest body, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public PresenceDto setStatus(@Body SetStatusRequest body, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me);
         var dto = presenceService.setStatus(me, body.emoji(), body.text(), body.clearAt());
-        broadcaster.publish(dto);
+        broadcaster.publish(me.tenantId(), dto);
         return dto;
     }
 
     @Delete("/status")
-    public PresenceDto clearStatus(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public PresenceDto clearStatus(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me);
         var dto = presenceService.clearStatus(me);
-        broadcaster.publish(dto);
+        broadcaster.publish(me.tenantId(), dto);
         return dto;
     }
 
     @Put("/kind")
-    public PresenceDto setKind(@Nullable @Body SetPresenceKindRequest body, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public PresenceDto setKind(@Nullable @Body SetPresenceKindRequest body,
+                               Authentication auth,
+                               TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me);
         var kind = body == null || body.kind() == null ? PresenceKind.ACTIVE : body.kind();
         var dto = presenceService.setKind(me, kind);
-        broadcaster.publish(dto);
+        broadcaster.publish(me.tenantId(), dto);
         return dto;
     }
 
     @Delete("/kind")
-    public PresenceDto clearKind(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public PresenceDto clearKind(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         requireRate(me);
         var dto = presenceService.clearKind(me);
-        broadcaster.publish(dto);
+        broadcaster.publish(me.tenantId(), dto);
         return dto;
     }
 
     private void requireRate(User me) {
-        if (!rateLimiter.tryAcquire(me.username(), "presence-mutate", 30, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(me, "presence-mutate", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("presence update rate exceeded");
         }
     }

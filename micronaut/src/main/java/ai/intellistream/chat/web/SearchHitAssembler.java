@@ -85,17 +85,18 @@ public class SearchHitAssembler {
                 }
             }
         }
-        Map<Long, User> authors = userService.findByIdMap(authorIds);
+        long tenantId = viewer.tenantId();
+        Map<Long, User> authors = userService.findByIdMapInTenant(tenantId, authorIds);
         Map<Long, Channel> channels = channelIds.isEmpty() ? Map.of()
-                : channelRepository.findByIdIn(channelIds).stream()
+                : channelRepository.findByTenantIdAndIdIn(tenantId, channelIds).stream()
                         .collect(Collectors.toMap(Channel::id, Function.identity()));
         Map<Long, Conversation> conversations = convIds.isEmpty() ? Map.of()
-                : conversationRepository.findByIdIn(convIds).stream()
+                : conversationRepository.findByTenantIdAndIdIn(tenantId, convIds).stream()
                         .collect(Collectors.toMap(Conversation::id, Function.identity()));
 
         var labels = searchService.conversationLabels(viewer, conversations.values());
         var filenames = searchService.attachmentFilenames(hits);
-        var knownMentions = markdown.resolveMentionUsernames(bodies);
+        var knownMentions = markdown.resolveMentionUsernames(tenantId, bodies);
 
         var out = new ArrayList<SearchHitDto>(hits.size());
         for (var hit : hits) {

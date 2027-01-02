@@ -20,6 +20,7 @@ import ai.intellistream.chat.domain.DateStyle;
 import ai.intellistream.chat.domain.HourCycle;
 import ai.intellistream.chat.i18n.TimeFormats;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ApiKeyService;
 import ai.intellistream.chat.service.NotificationPreferenceService;
 import ai.intellistream.chat.service.UserService;
@@ -80,8 +81,10 @@ public class ProfileController {
 
     @Get
     @Produces(MediaType.TEXT_HTML)
-    public ModelAndView<Map<String, Object>> profile(Authentication auth, HttpRequest<?> request) {
-        var me = currentUser.resolve(auth);
+    public ModelAndView<Map<String, Object>> profile(Authentication auth,
+                                                     TenantContext tenant,
+                                                     HttpRequest<?> request) {
+        var me = currentUser.resolve(auth, tenant);
         var model = new HashMap<String, Object>();
         model.put("me", me);
         model.put("themes", UserService.ALLOWED_THEMES);
@@ -99,7 +102,7 @@ public class ProfileController {
             model.put("apiKeysEnabled", apiKeyService.isEnabled());
             model.put("mcpEnabled", mcpEnabled);
             model.put("apiDocsEnabled", apiDocsEnabled);
-            model.put("apiKeys", apiKeyService.listForUser(me.id()).stream()
+            model.put("apiKeys", apiKeyService.listForUser(me.tenantId(), me.id()).stream()
                     .map(k -> ApiKeyDto.from(k, now))
                     .toList());
         }
@@ -108,16 +111,16 @@ public class ProfileController {
 
     @Post("/theme")
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    public HttpResponse<?> updateTheme(@Nullable String theme, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public HttpResponse<?> updateTheme(@Nullable String theme, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         userService.updateTheme(me, theme);
         return HttpResponse.seeOther(PROFILE_URI);
     }
 
     @Post("/timezone")
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    public HttpResponse<?> updateTimezone(@Nullable String zone, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public HttpResponse<?> updateTimezone(@Nullable String zone, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         userService.chooseZone(me, zone);
         return HttpResponse.seeOther(PROFILE_URI);
     }
@@ -126,32 +129,33 @@ public class ProfileController {
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
     public HttpResponse<?> updateTimeFormat(@Nullable String hourCycle,
                                             @Nullable String dateStyle,
-                                            Authentication auth) {
-        var me = currentUser.resolve(auth);
+                                            Authentication auth,
+                                            TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         userService.updateTimeFormat(me, HourCycle.parse(hourCycle), DateStyle.parse(dateStyle));
         return HttpResponse.seeOther(PROFILE_URI);
     }
 
     @Post("/timezone/detected")
     @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
-    public HttpResponse<?> detectedTimezone(@Nullable String zone, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public HttpResponse<?> detectedTimezone(@Nullable String zone, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         userService.recordDetectedZone(me, zone);
         return HttpResponse.noContent();
     }
 
     @Post("/timezone/prompt/dismiss")
     @Consumes(MediaType.ALL)
-    public HttpResponse<?> dismissZonePrompt(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public HttpResponse<?> dismissZonePrompt(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         userService.dismissZonePrompt(me);
         return HttpResponse.noContent();
     }
 
     @Post("/tutorial/dismiss")
     @Consumes(MediaType.ALL)
-    public HttpResponse<?> dismissTutorial(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public HttpResponse<?> dismissTutorial(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         userService.dismissTutorial(me);
         return HttpResponse.noContent();
     }

@@ -17,6 +17,9 @@
 package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.TenantContext;
+import io.micronaut.http.HttpHeaders;
+import io.micronaut.http.HttpResponse;
 import io.micronaut.http.annotation.Controller;
 import io.micronaut.http.annotation.Get;
 import io.micronaut.scheduling.TaskExecutors;
@@ -39,34 +42,54 @@ public class SessionProbeController {
     }
 
     /**
-     * Reports the caller's sign-in state and <em>domain handle</em> (via {@link CurrentUser}, never
-     * the raw OIDC principal name) so {@code session-watch.js} matches email-shaped and suffixed
-     * handles consistently.
+     * Reports the caller's sign-in state, active workspace, and <em>domain handle</em> (via
+     * {@link CurrentUser}, never the raw OIDC principal name) so {@code session-watch.js} matches
+     * handles and detects cross-tab workspace switches consistently.
      */
     @Get("/session")
     @Secured(SecurityRule.IS_ANONYMOUS)
     @ExecuteOn(TaskExecutors.BLOCKING)
-    public SessionInfo session(@Nullable Authentication auth) {
+    public HttpResponse<SessionInfo> session(@Nullable Authentication auth,
+                                             @Nullable TenantContext tenant) {
+        SessionInfo body;
         if (auth == null) {
-            return new SessionInfo(false, null, false);
+            body = new SessionInfo(false, null, null, false, null, null, false);
+        } else if (tenant == null) {
+            body = new SessionInfo(true, null, null, false, null, null, false);
+        } else {
+            var user = currentUser.resolve(auth, tenant);
+            body = new SessionInfo(true, user.username(), user.id(), true,
+                    tenant.tenantId(), tenant.slug(), CurrentUser.isWorkspaceAdmin(auth, tenant));
         }
-        var user = currentUser.resolve(auth);
-        return new SessionInfo(true, user.username(), CurrentUser.isWorkspaceAdmin(auth));
+        return HttpResponse.ok(body).header(HttpHeaders.CACHE_CONTROL, "no-store");
     }
 
     @Get("/me")
     @Secured(SecurityRule.IS_AUTHENTICATED)
     @ExecuteOn(TaskExecutors.BLOCKING)
-    public MeInfo me(Authentication auth) {
-        var user = currentUser.resolve(auth);
-        return new MeInfo(user.id(), user.username(), user.displayName(),
-                CurrentUser.isWorkspaceAdmin(auth), auth.getRoles());
+    public HttpResponse<MeInfo> me(Authentication auth, TenantContext tenant) {
+        var user = currentUser.resolve(auth, tenant);
+        var body = new MeInfo(user.id(), user.username(), user.displayName(),
+                CurrentUser.isWorkspaceAdmin(auth, tenant), auth.getRoles(),
+                tenant.tenantId(), tenant.slug());
+        return HttpResponse.ok(body).header(HttpHeaders.CACHE_CONTROL, "no-store");
     }
 
     @Serdeable
-    public record SessionInfo(boolean authenticated, @Nullable String username, boolean admin) {}
+    public record SessionInfo(boolean authenticated,
+                              @Nullable String username,
+                              @Nullable Long userId,
+                              boolean hasTenant,
+                              @Nullable Long tenantId,
+                              @Nullable String tenantSlug,
+                              boolean admin) {}
 
     @Serdeable
-    public record MeInfo(Long id, String username, @Nullable String displayName,
-                         boolean workspaceAdmin, Collection<String> roles) {}
+    public record MeInfo(Long id,
+                         String username,
+                         @Nullable String displayName,
+                         boolean workspaceAdmin,
+                         Collection<String> roles,
+                         Long tenantId,
+                         String tenantSlug) {}
 }

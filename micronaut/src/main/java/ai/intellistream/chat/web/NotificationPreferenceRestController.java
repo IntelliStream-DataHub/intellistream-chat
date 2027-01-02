@@ -17,6 +17,7 @@
 package ai.intellistream.chat.web;
 
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationService;
 import ai.intellistream.chat.service.NotificationPreferenceService;
@@ -58,87 +59,95 @@ public class NotificationPreferenceRestController {
     }
 
     @Get("/api/channels/{id}/notify")
-    public NotifyLevelDto channelLevel(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+    public NotifyLevelDto channelLevel(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         return NotifyLevelDto.of(preferences.levelFor(channel, me));
     }
 
     @Put("/api/channels/{id}/notify")
     public NotifyLevelDto setChannelLevel(@PathVariable Long id,
                                           @Body @Valid SetNotifyLevelRequest body,
-                                          Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+                                          Authentication auth,
+                                          TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         return NotifyLevelDto.of(preferences.setLevelFor(channel, me, body.level()));
     }
 
     @Get("/api/conversations/{id}/notify")
-    public NotifyLevelDto conversationLevel(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var conversation = conversationService.requireById(id);
+    public NotifyLevelDto conversationLevel(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var conversation = conversationService.requireById(me.tenantId(), id);
         return NotifyLevelDto.of(preferences.levelFor(conversation, me));
     }
 
     @Put("/api/conversations/{id}/notify")
     public NotifyLevelDto setConversationLevel(@PathVariable Long id,
                                                @Body @Valid SetNotifyLevelRequest body,
-                                               Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var conversation = conversationService.requireById(id);
+                                               Authentication auth,
+                                               TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var conversation = conversationService.requireById(me.tenantId(), id);
         return NotifyLevelDto.of(preferences.setLevelFor(conversation, me, body.level()));
     }
 
     @Get("/api/profile/notify-default")
-    public NotifyLevelDto accountDefault(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public NotifyLevelDto accountDefault(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         return NotifyLevelDto.of(preferences.accountDefault(me));
     }
 
     @Put("/api/profile/notify-default")
-    public NotifyLevelDto setAccountDefault(@Body @Valid SetNotifyLevelRequest body, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public NotifyLevelDto setAccountDefault(@Body @Valid SetNotifyLevelRequest body,
+                                            Authentication auth,
+                                            TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         return NotifyLevelDto.of(preferences.setAccountDefault(me, body.level()));
     }
 
     @Get("/api/profile/notify-dm-default")
-    public NotifyLevelDto accountDmDefault(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public NotifyLevelDto accountDmDefault(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         return NotifyLevelDto.of(preferences.accountDmDefault(me));
     }
 
     @Put("/api/profile/notify-dm-default")
-    public NotifyLevelDto setAccountDmDefault(@Body @Valid SetNotifyLevelRequest body, Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public NotifyLevelDto setAccountDmDefault(@Body @Valid SetNotifyLevelRequest body,
+                                              Authentication auth,
+                                              TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         return NotifyLevelDto.of(preferences.setAccountDmDefault(me, body.level()));
     }
 
     @Get("/api/channels/{id}/email-notify")
-    public EmailNotifyDto channelEmailNotify(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+    public EmailNotifyDto channelEmailNotify(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         return preferences.emailFor(channel, me);
     }
 
     @Put("/api/channels/{id}/email-notify")
     public EmailNotifyDto setChannelEmailNotify(@PathVariable Long id,
                                                 @Body @Valid SetChannelEmailNotifyRequest body,
-                                                Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+                                                Authentication auth,
+                                                TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         return preferences.setEmailFor(channel, me, body.enabled(), body.delayMinutes(), body.repeatMinutes());
     }
 
     @Get("/api/profile/email-notify-default")
-    public EmailNotifyDto accountEmailDefault(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public EmailNotifyDto accountEmailDefault(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         return preferences.accountEmailDefault(me);
     }
 
     @Put("/api/profile/email-notify-default")
     public EmailNotifyDto setAccountEmailDefault(@Body @Valid SetAccountEmailNotifyRequest body,
-                                                 Authentication auth) {
-        var me = currentUser.resolve(auth);
+                                                 Authentication auth,
+                                                 TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         return preferences.setAccountEmailDefault(me, body.enabled(), body.delayMinutes(), body.repeatMinutes());
     }
 }

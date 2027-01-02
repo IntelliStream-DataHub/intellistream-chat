@@ -20,6 +20,8 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.AvatarService;
 import ai.intellistream.chat.service.UserService;
 import ai.intellistream.chat.web.dto.UserEvent;
@@ -74,26 +76,28 @@ public class AvatarRestController {
 
     @Post("/api/profile/avatar")
     @Consumes(MediaType.ALL)
-    public HttpResponse<Void> upload(ServerHttpRequest<?> request, Authentication auth)
+    public HttpResponse<Void> upload(ServerHttpRequest<?> request,
+                                     Authentication auth,
+                                     TenantContext tenant)
             throws IOException {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "avatar-upload", 5, Duration.ofMinutes(1))) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "avatar-upload", 5, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("avatar upload rate exceeded");
         }
         ai.intellistream.chat.domain.User saved;
         try (var upload = RawUpload.from(request, false)) {
             saved = avatarService.upload(me, upload.contentType(), upload.body());
         }
-        wsHub.broadcast("/topic/users",
+        wsHub.broadcastToTenant(me.tenantId(), "/topic/users",
                 UserEvent.avatarUpdated(saved.username(), saved.avatarVersion()));
         return HttpResponse.noContent();
     }
 
     @Delete("/api/profile/avatar")
-    public HttpResponse<Void> clear(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public HttpResponse<Void> clear(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         var cleared = avatarService.clear(me);
-        wsHub.broadcast("/topic/users", UserEvent.avatarRemoved(cleared.username()));
+        wsHub.broadcastToTenant(me.tenantId(), "/topic/users", UserEvent.avatarRemoved(cleared.username()));
         return HttpResponse.noContent();
     }
 
@@ -101,15 +105,16 @@ public class AvatarRestController {
     public HttpResponse<?> get(@PathVariable String username,
                                @Nullable @QueryValue("v") Long versionParam,
                                HttpRequest<?> request,
-                               Authentication auth) throws IOException {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "avatar-download", 600, Duration.ofMinutes(1))) {
+                               Authentication auth,
+                               TenantContext tenant) throws IOException {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "avatar-download", 600, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("avatar download rate exceeded");
         }
         User user;
         try {
-            user = userService.requireByUsername(username);
-        } catch (IllegalArgumentException unknownUser) {
+            user = userService.requireByUsername(me.tenantId(), username);
+        } catch (IllegalArgumentException | ResourceNotFoundException unknownUser) {
             return HttpResponse.notFound();
         }
         var path = avatarService.resolve(user);

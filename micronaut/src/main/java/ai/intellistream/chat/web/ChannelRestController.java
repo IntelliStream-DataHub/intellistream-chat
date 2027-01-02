@@ -22,6 +22,7 @@ import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.AttachmentHook;
 import ai.intellistream.chat.service.ChannelExtrasHook;
 import ai.intellistream.chat.service.ChannelService;
@@ -126,110 +127,119 @@ public class ChannelRestController {
     }
 
     @Get
-    public List<ChannelDto> listPublic() {
-        return channelService.listPublic().stream().map(ChannelDto::from).toList();
+    public List<ChannelDto> listPublic(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        return channelService.listPublic(me.tenantId()).stream().map(ChannelDto::from).toList();
     }
 
     @Get("/search")
     public List<ChannelSidebarDto> search(@QueryValue String q,
                                           @QueryValue(defaultValue = "25") int limit,
-                                          Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "channel-search", 120, Duration.ofMinutes(1))) {
+                                          Authentication auth,
+                                          TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "channel-search", 120, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("search rate exceeded");
         }
         return sidebarService.search(me, q, limit);
     }
 
     @Get("/browse")
-    public List<ChannelBrowseDto> browse(Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "channel-browse", 30, Duration.ofMinutes(1))) {
+    public List<ChannelBrowseDto> browse(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "channel-browse", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("browse rate exceeded");
         }
         return sidebarService.browse(me);
     }
 
     @Get("/mine")
-    public List<ChannelDto> mine(Authentication auth) {
-        var me = currentUser.resolve(auth);
+    public List<ChannelDto> mine(Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
         return channelService.listForUser(me).stream().map(ChannelDto::from).toList();
     }
 
     @Post
-    public ChannelDto create(@Body @Valid CreateChannelRequest body, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "channel-create", 20, Duration.ofMinutes(1))) {
+    public ChannelDto create(@Body @Valid CreateChannelRequest body,
+                             Authentication auth,
+                             TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "channel-create", 20, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("channel create rate exceeded");
         }
         return ChannelDto.from(channelService.create(body.name(), body.description(), body.type(),
-                me, CurrentUser.isWorkspaceAdmin(auth)));
+                me, CurrentUser.isWorkspaceAdmin(auth, tenant)));
     }
 
     @Patch("/{id}")
     public ChannelDto update(@PathVariable Long id,
                              @Body @Valid UpdateChannelRequest body,
-                             Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "channel-update", 20, Duration.ofMinutes(1))) {
+                             Authentication auth,
+                             TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "channel-update", 20, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("channel update rate exceeded");
         }
-        var channel = channelService.requireById(id);
+        var channel = channelService.requireById(me.tenantId(), id);
         var updated = channelService.rename(channel, body.name(), body.description(), me);
         var event = ChannelEvent.updated(updated);
         wsHub.broadcast("/topic/channels/" + id, event);
-        channelAlerts.alertChannelEvent(id, event);
+        channelAlerts.alertChannelEvent(me.tenantId(), id, event);
         return ChannelDto.from(updated);
     }
 
     @Post("/{id}/archive")
-    public ChannelDto archive(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var archived = channelService.archive(channelService.requireById(id), me, CurrentUser.isWorkspaceAdmin(auth));
+    public ChannelDto archive(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var archived = channelService.archive(channelService.requireById(me.tenantId(), id), me,
+                CurrentUser.isWorkspaceAdmin(auth, tenant));
         var event = ChannelEvent.archived(archived);
         wsHub.broadcast("/topic/channels/" + id, event);
-        channelAlerts.alertChannelEvent(id, event);
+        channelAlerts.alertChannelEvent(me.tenantId(), id, event);
         return ChannelDto.from(archived);
     }
 
     @Post("/{id}/unarchive")
-    public ChannelDto unarchive(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var live = channelService.unarchive(channelService.requireById(id), me, CurrentUser.isWorkspaceAdmin(auth));
+    public ChannelDto unarchive(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var live = channelService.unarchive(channelService.requireById(me.tenantId(), id), me,
+                CurrentUser.isWorkspaceAdmin(auth, tenant));
         var event = ChannelEvent.unarchived(live);
         wsHub.broadcast("/topic/channels/" + id, event);
-        channelAlerts.alertChannelEvent(id, event);
+        channelAlerts.alertChannelEvent(me.tenantId(), id, event);
         return ChannelDto.from(live);
     }
 
     @Delete("/{id}")
     public HttpResponse<Void> destroy(@PathVariable Long id,
                                       @QueryValue("name") String confirmName,
-                                      Authentication auth) {
-        var me = currentUser.resolve(auth);
-        channelDestruction.destroy(channelService.requireById(id), me,
-                CurrentUser.isWorkspaceAdmin(auth), confirmName);
+                                      Authentication auth,
+                                      TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        channelDestruction.destroy(channelService.requireById(me.tenantId(), id), me,
+                CurrentUser.isWorkspaceAdmin(auth, tenant), confirmName);
         return HttpResponse.noContent();
     }
 
     @Post("/{id}/join")
-    public HttpResponse<Void> join(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        channelService.join(channelService.requireById(id), me);
+    public HttpResponse<Void> join(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        channelService.join(channelService.requireById(me.tenantId(), id), me);
         return HttpResponse.noContent();
     }
 
     @Post("/{id}/invite")
     public HttpResponse<Void> invite(@PathVariable Long id,
                                      @Body @Valid InviteRequest body,
-                                     Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "user-lookup", 20, Duration.ofMinutes(1))) {
+                                     Authentication auth,
+                                     TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "user-lookup", 20, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("lookup rate exceeded");
         }
-        var channel = channelService.requireById(id);
+        var channel = channelService.requireById(me.tenantId(), id);
         channelService.requireWriteAccess(channel, me);
-        var invitee = userService.requireByUsername(body.username());
+        var invitee = userService.requireByUsername(me.tenantId(), body.username());
         channelService.invite(channel, invitee, me);
         return HttpResponse.noContent();
     }
@@ -240,14 +250,15 @@ public class ChannelRestController {
             @QueryValue(defaultValue = "") String username,
             @QueryValue(defaultValue = "") String emailDomain,
             @QueryValue(defaultValue = "true") boolean recent,
-            Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "user-search", 60, Duration.ofMinutes(1))) {
+            Authentication auth,
+            TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "user-search", 60, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("search rate exceeded");
         }
-        var channel = channelService.requireById(id);
+        var channel = channelService.requireById(me.tenantId(), id);
         channelService.requireWriteAccess(channel, me);
-        return userService.searchInviteCandidates(id, username, emailDomain, recent,
+        return userService.searchInviteCandidates(me.tenantId(), id, username, emailDomain, recent,
                         UserService.MAX_INVITE_CANDIDATES)
                 .stream()
                 .map(UserSearchResultDto::from)
@@ -255,27 +266,28 @@ public class ChannelRestController {
     }
 
     @Post("/{id}/leave")
-    public HttpResponse<Void> leave(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        channelService.leave(channelService.requireById(id), me);
+    public HttpResponse<Void> leave(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        channelService.leave(channelService.requireById(me.tenantId(), id), me);
         return HttpResponse.noContent();
     }
 
     @Delete("/{id}/members/{username}")
     public HttpResponse<Void> removeMember(@PathVariable Long id,
                                            @PathVariable String username,
-                                           Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+                                           Authentication auth,
+                                           TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         if (username.equals(me.username())) {
             channelService.leave(channel, me);
             return HttpResponse.noContent();
         }
         channelService.requireAdmin(channel, me);
-        if (!rateLimiter.tryAcquire(me.username(), "user-lookup", 20, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(me, "user-lookup", 20, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("lookup rate exceeded");
         }
-        channelService.removeMember(channel, userService.requireByUsername(username), me);
+        channelService.removeMember(channel, userService.requireByUsername(me.tenantId(), username), me);
         return HttpResponse.noContent();
     }
 
@@ -283,14 +295,15 @@ public class ChannelRestController {
     public HttpResponse<Void> setMemberRole(@PathVariable Long id,
                                             @PathVariable String username,
                                             @Body @Valid SetMemberRoleRequest body,
-                                            Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "user-lookup", 20, Duration.ofMinutes(1))) {
+                                            Authentication auth,
+                                            TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "user-lookup", 20, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("lookup rate exceeded");
         }
-        var channel = channelService.requireById(id);
+        var channel = channelService.requireById(me.tenantId(), id);
         channelService.requireAdmin(channel, me);
-        var target = userService.requireByUsername(username);
+        var target = userService.requireByUsername(me.tenantId(), username);
         switch (body.role()) {
             case ADMIN -> channelService.promote(channel, target, me);
             case MEMBER -> channelService.demote(channel, target, me);
@@ -299,13 +312,13 @@ public class ChannelRestController {
     }
 
     @Get("/{id}/members")
-    public List<ChannelMemberDto> members(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+    public List<ChannelMemberDto> members(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         channelService.requireMember(channel, me);
         var memberRows = channelService.members(channel);
         var userIds = memberRows.stream().map(m -> m.userId()).toList();
-        var usersById = userService.findByIdMap(userIds);
+        var usersById = userService.findByIdMapInTenant(me.tenantId(), userIds);
         return memberRows.stream()
                 .filter(m -> usersById.containsKey(m.userId()))
                 .map(m -> ChannelMemberDto.from(m, usersById.get(m.userId())))
@@ -317,9 +330,10 @@ public class ChannelRestController {
                                      @Nullable @QueryValue Instant before,
                                      @Nullable @QueryValue Instant after,
                                      @QueryValue(defaultValue = "50") int limit,
-                                     Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+                                     Authentication auth,
+                                     TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         if (before != null && after != null) {
             throw new IllegalArgumentException("'before' and 'after' are mutually exclusive");
         }
@@ -338,20 +352,21 @@ public class ChannelRestController {
     public List<MessageDto> messagesAround(@PathVariable Long id,
                                            @QueryValue("messageId") Long messageId,
                                            @QueryValue(defaultValue = "25") int radius,
-                                           Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "msg-around", 60, Duration.ofMinutes(1))) {
+                                           Authentication auth,
+                                           TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "msg-around", 60, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("around rate exceeded");
         }
-        var channel = channelService.requireById(id);
+        var channel = channelService.requireById(me.tenantId(), id);
         var rows = messageService.around(channel, me, messageId, radius);
         return hydrateMessages(rows, me, false);
     }
 
     @Get("/{id}/pins")
-    public List<MessageDto> pins(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+    public List<MessageDto> pins(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         var pinned = messageService.pinned(channel, me);
         if (pinned.isEmpty()) return List.of();
         var userIds = new HashSet<Long>();
@@ -359,8 +374,8 @@ public class ChannelRestController {
             userIds.add(m.authorId());
             if (m.pinnedBy() != null) userIds.add(m.pinnedBy());
         }
-        var usersById = userService.findByIdMap(userIds);
-        var knownMentions = markdown.resolveMentionUsernames(
+        var usersById = userService.findByIdMapInTenant(me.tenantId(), userIds);
+        var knownMentions = markdown.resolveMentionUsernames(me.tenantId(),
                 pinned.stream().map(Message::bodyMarkdown).toList());
         return pinned.stream()
                 .filter(m -> usersById.containsKey(m.authorId()))
@@ -377,12 +392,13 @@ public class ChannelRestController {
     @Post("/{id}/messages")
     public HttpResponse<MessageDto> post(@PathVariable Long id,
                                          @Body @Valid SendMessageRequest body,
-                                         Authentication auth) {
-        var me = currentUser.resolve(auth);
-        if (!rateLimiter.tryAcquire(me.username(), "http-send", 30, Duration.ofMinutes(1))) {
+                                         Authentication auth,
+                                         TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        if (!rateLimiter.tryAcquire(me, "http-send", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("send rate exceeded");
         }
-        var channel = channelService.requireById(id);
+        var channel = channelService.requireById(me.tenantId(), id);
         var slashed = extras.dispatchSlash(channel, me, body.body());
         if (slashed.handled()) {
             if (slashed.message() == null) {
@@ -401,33 +417,34 @@ public class ChannelRestController {
                     markdown.render(slashed.message().bodyMarkdown(), knownMentions),
                     List.of(), List.of(), 0L, mentions, poll, null);
             wsHub.broadcast("/topic/channels/" + id, MessageEvent.created(commandDto));
-            channelAlerts.alertMessage(commandDto);
-            extras.unfurlChannelMessage(commandDto);
+            channelAlerts.alertMessage(me.tenantId(), me.id(), commandDto);
+            extras.unfurlChannelMessage(me.tenantId(), commandDto);
             return HttpResponse.ok(commandDto);
         }
         var posted = messageService.postWithMentions(channel, me, body.body());
         var saved = posted.message();
-        var dto = MessageDto.from(saved, me, markdown.render(saved.bodyMarkdown()),
+        var dto = MessageDto.from(saved, me, markdown.render(me.tenantId(), saved.bodyMarkdown()),
                 List.of(), List.of(), 0L, posted.mentionedUsernames(), null, null);
         wsHub.broadcast("/topic/channels/" + id, MessageEvent.created(dto));
-        channelAlerts.alertMessage(dto);
-        extras.unfurlChannelMessage(dto);
+        channelAlerts.alertMessage(me.tenantId(), me.id(), dto);
+        extras.unfurlChannelMessage(me.tenantId(), dto);
         return HttpResponse.ok(dto);
     }
 
     @Put("/{id}/favourite")
     public Map<String, Boolean> setFavourite(@PathVariable Long id,
                                              @Body @Valid SetFavouriteRequest body,
-                                             Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+                                             Authentication auth,
+                                             TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         return Map.of("favourite", channelService.setFavourite(channel, me, body.favourite()));
     }
 
     @Post("/{id}/read")
-    public HttpResponse<Void> markRead(@PathVariable Long id, Authentication auth) {
-        var me = currentUser.resolve(auth);
-        var channel = channelService.requireById(id);
+    public HttpResponse<Void> markRead(@PathVariable Long id, Authentication auth, TenantContext tenant) {
+        var me = currentUser.resolve(auth, tenant);
+        var channel = channelService.requireById(me.tenantId(), id);
         if (channelService.isMember(channel, me)) {
             readStateService.markRead(channel, me);
         }
@@ -442,12 +459,13 @@ public class ChannelRestController {
             userIds.add(m.authorId());
             if (includePinner && m.pinnedBy() != null) userIds.add(m.pinnedBy());
         }
-        var usersById = userService.findByIdMap(userIds);
+        var usersById = userService.findByIdMapInTenant(viewer.tenantId(), userIds);
         var attachments = attachmentHook.findForChannelMessages(msgIds);
         var reactions = reactionService.groupingsFor(msgIds, viewer);
         var replyCounts = messageService.threadReplyCounts(msgIds);
         var polls = extras.pollsForMessages(msgIds, viewer);
-        var knownMentions = markdown.resolveMentionUsernames(rows.stream().map(Message::bodyMarkdown).toList());
+        var knownMentions = markdown.resolveMentionUsernames(viewer.tenantId(),
+                rows.stream().map(Message::bodyMarkdown).toList());
         var dtos = rows.stream()
                 .filter(m -> usersById.containsKey(m.authorId()))
                 .map(m -> MessageDto.from(
@@ -462,6 +480,6 @@ public class ChannelRestController {
                         includePinner && m.pinnedBy() != null && usersById.containsKey(m.pinnedBy())
                                 ? usersById.get(m.pinnedBy()).username() : null))
                 .toList();
-        return extras.decorateChannelMessages(dtos);
+        return extras.decorateChannelMessages(viewer.tenantId(), dtos);
     }
 }
