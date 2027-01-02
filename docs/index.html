@@ -695,7 +695,7 @@ sudo apt install -y openjdk-25-jdk podman podman-compose jq</code></pre>
     <div class="qs-step">
       <h3><span class="num">3</span>Start Postgres, Keycloak and the call relay</h3>
 <pre><code>podman compose up -d</code></pre>
-      <p class="qs-note">Postgres 18 and Keycloak 26, with the <code>ichat-realm</code> realm pre-imported and two test users: <code>alice</code> / <code>alice</code> and <code>bob</code> / <code>bob</code>. First boot takes 15 to 30 seconds while the realm imports. A coturn TURN relay comes up alongside them on loopback, which is what carries the audio and video for 1:1 calls.</p>
+      <p class="qs-note">Postgres 18 and Keycloak 26, with the <code>ichat-realm</code> realm pre-imported, two demo organizations (<code>acme</code> and <code>globex</code>), and four demo accounts (password matches username): <code>alice</code> (<code>acme</code> admin + <code>globex</code> member), <code>bob</code> (<code>acme</code> member), <code>carol</code> (<code>globex</code> admin), and <code>outsider</code> (0 orgs). Organization roles and isolation apply to the multi-tenant <code>:micronaut</code> runtime (<code>./gradlew :micronaut:run</code>, which applies a one-way schema migration — run <code>podman compose down -v</code> or point <code>ICHAT_DB_URL</code> at a separate database before going back to <code>bootRun</code>); the single-tenant <code>./gradlew bootRun</code> app uses the <code>ichat-admin</code> realm role (<code>alice</code> only). First boot takes 15 to 30 seconds while the realm imports. A coturn TURN relay comes up alongside them on loopback, which is what carries the audio and video for 1:1 calls.</p>
     </div>
 
     <div class="qs-step">
@@ -718,7 +718,7 @@ export ICHAT_TURN_SECRET=dev-turn-secret</code></pre>
 
 podman compose down      # stop Postgres, Keycloak and coturn; chat history survives
 podman compose down -v   # also wipe the Postgres volume, for a fresh database</code></pre>
-      <p class="qs-note">Gradle reports the cancelled run as a failed build on <code>Ctrl-C</code>, which is expected. The Postgres volume is the only difference between the two <code>down</code> forms — Keycloak keeps no volume of its own, so the realm re-imports either way and the test users come back. Neither touches <code>data/</code>, where attachments, avatars and the Lucene search index live on the host rather than in a container, so remove that directory too for a genuinely clean slate.</p>
+      <p class="qs-note">Gradle reports the cancelled run as a failed build on <code>Ctrl-C</code>, which is expected. The Postgres volume is the only difference between the two <code>down</code> forms — Keycloak keeps no volume of its own, so the realm re-imports either way and the demo accounts come back. Neither touches <code>data/</code>, where attachments, avatars and the Lucene search index live on the host rather than in a container, so remove that directory too for a genuinely clean slate.</p>
     </div>
 
     <div class="qs-small">

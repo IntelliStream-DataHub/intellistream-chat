@@ -48,7 +48,13 @@ export ICHAT_TURN_SECRET=dev-turn-secret
 
 Open <http://localhost:8080> and sign in as `alice` / `alice`. The Keycloak admin console is on
 <http://localhost:8081> with `admin` / `admin`. First `podman compose up` takes 15 to 30 seconds
-while Keycloak imports the `ichat-realm` realm and its two test users, `alice` and `bob`.
+while Keycloak imports the `ichat-realm` realm, two demo organizations (`acme` and `globex`), and
+four demo accounts (password matches username): `alice` (`acme` admin + `globex` member), `bob`
+(`acme` member), `carol` (`globex` admin), and `outsider` (0 orgs). Organization roles and
+isolation apply to the multi-tenant `:micronaut` runtime (`./gradlew :micronaut:run`, which applies
+a one-way schema migration — run `podman compose down -v` or point `ICHAT_DB_URL` at a separate
+database before going back to `bootRun`); in the single-tenant `./gradlew bootRun` app, admin
+access comes from the `ichat-admin` realm role (`alice` only).
 
 Step 4 is needed in every new shell you start the app from. `KEYCLOAK_CLIENT_SECRET` has no
 default, and the app fails fast — printing that same `jq` line — rather than starting into a login
@@ -76,8 +82,9 @@ podman compose down -v   # also wipe the Postgres volume — chat history gone, 
 
 The `intellistream-chat-pg` volume is the only difference between those two. Keycloak keeps no
 volume of its own — it runs `start-dev` against a database inside the container — so the realm
-re-imports on either form and `alice` and `bob` come back regardless. coturn keeps no state at all;
-it holds relay allocations in memory for the length of a call.
+re-imports on either form, bringing back the demo organizations (`acme`, `globex`) and all four
+demo accounts (`alice`, `bob`, `carol`, `outsider`). coturn keeps no state at all; it holds relay
+allocations in memory for the length of a call.
 
 Neither form touches `data/`, where attachments, avatars and the Lucene search index live on the
 host rather than in a container. For a genuinely clean slate, remove that directory as well.
