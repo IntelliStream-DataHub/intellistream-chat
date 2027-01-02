@@ -127,9 +127,15 @@ public class LinkPreviewFetcher implements AutoCloseable {
      */
     public Optional<PageMeta> fetchPage(String url)
             throws IOException, OutboundUrlGuard.RefusedException, InterruptedException {
+        return fetchPage(url, System.nanoTime() + timeout.toNanos());
+    }
+
+    Optional<PageMeta> fetchPage(String url, long deadlineNanos)
+            throws IOException, OutboundUrlGuard.RefusedException, InterruptedException {
         // Everything Open Graph offers is inside the head, so the read stops when the head does;
         // a page that never closes one is cut at the cap, not refused.
-        var fetched = get(URI.create(url), "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1", maxHtmlBytes, true);
+        var fetched = get(URI.create(url), "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+                maxHtmlBytes, true, deadlineNanos);
         var type = contentType(fetched.headers());
         if (!isHtmlContentType(type)) {
             throw new IOException("not HTML: " + (type.isEmpty() ? "(no content-type)" : type));
@@ -149,8 +155,12 @@ public class LinkPreviewFetcher implements AutoCloseable {
      * never cost the card.
      */
     public Optional<ImageBytes> fetchImage(URI imageUrl) {
+        return fetchImage(imageUrl, System.nanoTime() + timeout.toNanos());
+    }
+
+    Optional<ImageBytes> fetchImage(URI imageUrl, long deadlineNanos) {
         try {
-            var fetched = get(imageUrl, "image/*", maxImageBytes, false);
+            var fetched = get(imageUrl, "image/*", maxImageBytes, false, deadlineNanos);
             if (fetched.body().length == 0) return Optional.empty();
             var declared = contentType(fetched.headers());
             String sniffed;
@@ -185,19 +195,36 @@ public class LinkPreviewFetcher implements AutoCloseable {
      */
     Fetched get(URI start, String accept, long maxBytes, boolean headOnly)
             throws IOException, OutboundUrlGuard.RefusedException, InterruptedException {
+        return get(start, accept, maxBytes, headOnly, System.nanoTime() + timeout.toNanos());
+    }
+
+    /**
+     * GET with manual, guarded redirects sharing ONE monotonic {@code deadlineNanos} across all
+     * redirect hops and body reads so a redirect chain cannot multiply the timeout budget.
+     */
+    Fetched get(URI start, String accept, long maxBytes, boolean headOnly, long deadlineNanos)
+            throws IOException, OutboundUrlGuard.RefusedException, InterruptedException {
         var chain = new ArrayList<URI>();
         var uri = start;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            long remainingMs = remainingTimeoutMs(deadlineNanos);
+            if (remainingMs <= 0) {
+                throw new IOException("timed out after " + timeout);
+            }
             guard.check(uri);
             chain.add(uri);
+            remainingMs = remainingTimeoutMs(deadlineNanos);
+            if (remainingMs <= 0) {
+                throw new IOException("timed out after " + timeout);
+            }
             var request = HttpRequest.newBuilder(uri)
                     .GET()
-                    .timeout(timeout)
+                    .timeout(Duration.ofMillis(remainingMs))
                     .header("User-Agent", userAgent)
                     .header("Accept", accept)
                     .header("Accept-Language", "en")
                     .build();
-            var response = send(request, maxBytes, headOnly);
+            var response = send(request, maxBytes, headOnly, deadlineNanos);
             int status = response.status();
             if (status >= 200 && status < 300) {
                 // The client never redirects for us, so the request URI is the final one — which
@@ -219,6 +246,11 @@ public class LinkPreviewFetcher implements AutoCloseable {
         throw new IOException("too many redirects: " + OutboundUrlGuard.describe(chain));
     }
 
+    private static long remainingTimeoutMs(long deadlineNanos) {
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        return remainingNanos <= 0 ? 0L : Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
+    }
+
     /** Status, headers and however much body {@link LimitedBodySubscriber} decided to keep. */
     private record Response(int status, HttpHeaders headers, byte[] body) {}
 
@@ -234,7 +266,7 @@ public class LinkPreviewFetcher implements AutoCloseable {
      * (never delivered) {@code HttpResponse} would have. It does not show up on the loopback
      * server the tests use, which speaks HTTP/1.1 — only against a real HTTP/2 site.
      */
-    private Response send(HttpRequest request, long maxBytes, boolean headOnly)
+    private Response send(HttpRequest request, long maxBytes, boolean headOnly, long deadlineNanos)
             throws IOException, InterruptedException {
         var info = new AtomicReference<HttpResponse.ResponseInfo>();
         var subscriber = new AtomicReference<LimitedBodySubscriber>();
@@ -278,7 +310,12 @@ public class LinkPreviewFetcher implements AutoCloseable {
             return s;
         });
         try {
-            var response = future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            long waitMs = remainingTimeoutMs(deadlineNanos);
+            if (waitMs <= 0) {
+                future.cancel(true);
+                throw new IOException("timed out after " + timeout);
+            }
+            var response = future.get(waitMs, TimeUnit.MILLISECONDS);
             return new Response(response.statusCode(), response.headers(), response.body());
         } catch (TimeoutException e) {
             future.cancel(true);

@@ -72,6 +72,12 @@ public class ConversationService {
     private final ConcurrentHashMap<Long, CachedConversation> convCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<ConvMemberKey, Long> memberCache = new ConcurrentHashMap<>();
     private final AtomicLong memberCacheVersion = new AtomicLong();
+    /**
+     * Guards {@code memberCacheVersion} checks/increments paired with {@code memberCache} writes/evictions
+     * (matching {@link ChannelAccessCache}) so a racing {@link #requireMemberCached} read captured before
+     * {@link #leave} can never repopulate a departed member for the TTL window.
+     */
+    private final Object cacheWriteLock = new Object();
 
     private final ConversationRepository conversations;
     private final ConversationMemberRepository members;
@@ -172,15 +178,20 @@ public class ConversationService {
             members.deleteByConversationIdAndUserId(conversation.id(), user.id());
             long conversationId = conversation.id();
             long userId = user.id();
-            memberCacheVersion.incrementAndGet();
-            memberCache.remove(new ConvMemberKey(conversationId, userId));
+            evictMemberCache(conversationId, userId);
             TxCallbacks.afterCommit(status, () -> {
-                memberCacheVersion.incrementAndGet();
-                memberCache.remove(new ConvMemberKey(conversationId, userId));
+                evictMemberCache(conversationId, userId);
                 wsHub.revokeConversationSubscription(conversationId, userId);
             });
             return null;
         });
+    }
+
+    private void evictMemberCache(long conversationId, long userId) {
+        synchronized (cacheWriteLock) {
+            memberCacheVersion.incrementAndGet();
+            memberCache.remove(new ConvMemberKey(conversationId, userId));
+        }
     }
 
     public ConversationMessage post(Conversation conversation, User author, String body) {
@@ -207,19 +218,24 @@ public class ConversationService {
                 .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + id));
     }
 
+    /**
+     * Posts a thread reply under a top-level conversation message.
+     *
+     * <p>Security invariant: resolves {@code parentId} strictly within {@code author.tenantId()} and
+     * checks conversation membership <em>before</em> validating {@code parent.isThreadReply()} so
+     * non-members cannot probe DM thread-reply IDs via a 400 vs 403/404 oracle.
+     */
     public ConversationMessage replyInThread(Long parentId, User author, String body) {
         validateBody(body);
         String trimmed = body.trim();
         return txManager.executeWrite(status -> {
-            var parent = requireMessageById(parentId);
-            if (!Objects.equals(parent.tenantId(), author.tenantId())) {
-                throw new ResourceNotFoundException("Message not found: " + parentId);
-            }
+            var parent = messages.findByIdAndTenantId(parentId, author.tenantId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + parentId));
+            var conversation = requireById(author.tenantId(), parent.conversationId());
+            requireMember(conversation, author);
             if (parent.isThreadReply()) {
                 throw new IllegalArgumentException("Cannot reply to a thread reply — reply to its parent instead");
             }
-            var conversation = requireById(parent.conversationId());
-            requireMember(conversation, author);
             long tenantId = conversation.tenantId();
             var saved = messages.save(
                     ConversationMessage.createNew(tenantId, conversation.id(), author.id(), trimmed, parent.id()));
@@ -309,12 +325,10 @@ public class ConversationService {
 
     public ConversationMessage deleteMessage(Long messageId, User actor, boolean workspaceAdmin) {
         return txManager.executeWrite(status -> {
-            var message = messages.findByIdForUpdate(messageId)
+            // Tenant-scoped FOR UPDATE so cross-tenant attempts never lock another tenant's row.
+            var message = messages.findByIdAndTenantIdForUpdate(messageId, actor.tenantId())
                     .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + messageId));
-            if (!Objects.equals(message.tenantId(), actor.tenantId())) {
-                throw new ResourceNotFoundException("Message not found: " + messageId);
-            }
-            var conversation = requireById(message.conversationId());
+            var conversation = requireById(actor.tenantId(), message.conversationId());
             requireMember(conversation, actor);
             boolean isAuthor = message.authorId().equals(actor.id());
             if (!isAuthor && !workspaceAdmin) {
@@ -454,25 +468,28 @@ public class ConversationService {
             return;
         }
         long ver = memberCacheVersion.get();
+        // Always check primary DB on cache miss so read-replica lag cannot re-cache a departed member.
         boolean allowed = txManager.executeWrite(status ->
                 members.existsByConversationIdAndUserId(conversation.id(), user.id()));
         if (!allowed) {
             throw new AccessDeniedException("Not a participant in this conversation.");
         }
-        if (memberCacheVersion.get() == ver) {
-            long t = System.nanoTime();
-            if (memberCache.size() >= ACCESS_CACHE_MAX_ENTRIES) {
-                memberCache.entrySet().removeIf(e -> e.getValue() - t <= 0);
+        synchronized (cacheWriteLock) {
+            if (memberCacheVersion.get() == ver) {
+                long t = System.nanoTime();
                 if (memberCache.size() >= ACCESS_CACHE_MAX_ENTRIES) {
-                    int drop = ACCESS_CACHE_MAX_ENTRIES / 4;
-                    var it = memberCache.keySet().iterator();
-                    while (it.hasNext() && drop-- > 0) {
-                        it.next();
-                        it.remove();
+                    memberCache.entrySet().removeIf(e -> e.getValue() - t <= 0);
+                    if (memberCache.size() >= ACCESS_CACHE_MAX_ENTRIES) {
+                        int drop = ACCESS_CACHE_MAX_ENTRIES / 4;
+                        var it = memberCache.keySet().iterator();
+                        while (it.hasNext() && drop-- > 0) {
+                            it.next();
+                            it.remove();
+                        }
                     }
                 }
+                memberCache.put(key, t + ACCESS_CACHE_TTL_NANOS);
             }
-            memberCache.put(key, t + ACCESS_CACHE_TTL_NANOS);
         }
     }
 

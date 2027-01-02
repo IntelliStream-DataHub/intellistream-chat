@@ -121,16 +121,33 @@ public class OutboundUrlGuard {
         }
         if (address instanceof Inet6Address v6) {
             var b = v6.getAddress();
-            if ((b[0] & 0xfe) == 0xfc) return "unique-local";                       // fc00::/7
+            int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
+            if ((b0 & 0xfe) == 0xfc) return "unique-local";                                // fc00::/7
             if (v6.isIPv4CompatibleAddress()) return "IPv4-compatible";
             // ::ffff:a.b.c.d — Java usually hands these back as Inet4Address, but not always.
-            boolean mapped = true;
-            for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = false; break; }
-            if (mapped && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) return "IPv4-mapped";
-            if ((b[0] & 0xff) == 0x20 && (b[1] & 0xff) == 0x02) return "6to4";     // 2002::/16
-            if ((b[0] & 0xff) == 0x20 && (b[1] & 0xff) == 0x01 && b[2] == 0 && b[3] == 0) return "Teredo"; // 2001::/32
+            if (allZero(b, 0, 10) && (b[10] & 0xff) == 0xff && (b[11] & 0xff) == 0xff) return "IPv4-mapped";
+            // ::ffff:0:a.b.c.d (RFC 2765 IPv4-translated) — can smuggle private IPv4 through translators.
+            if (allZero(b, 0, 8) && (b[8] & 0xff) == 0xff && (b[9] & 0xff) == 0xff
+                    && b[10] == 0 && b[11] == 0) return "IPv4-translated";
+            // 64:ff9b::/96 (RFC 6052 well-known NAT64) and 64:ff9b:1::/48 (RFC 8215 local-use NAT64) —
+            // on dual-stack/NAT64 hosts these synthesize direct routes to RFC 1918 / loopback IPv4.
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b) {
+                if (allZero(b, 4, 12)) return "NAT64";
+                if (b[4] == 0x00 && (b[5] & 0xff) == 0x01) return "NAT64 local-use";
+            }
+            // 100::/64 (RFC 6666 Discard-Only)
+            if (b0 == 0x01 && b1 == 0x00 && allZero(b, 2, 8)) return "discard-only";
+            if (b0 == 0x20 && b1 == 0x02) return "6to4";                                   // 2002::/16
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0 && b3 == 0) return "Teredo";           // 2001::/32
         }
         return null;
+    }
+
+    private static boolean allZero(byte[] b, int fromInclusive, int toExclusive) {
+        for (int i = fromInclusive; i < toExclusive; i++) {
+            if (b[i] != 0) return false;
+        }
+        return true;
     }
 
     /** For log lines: the hosts a redirect chain went through, without the query strings. */

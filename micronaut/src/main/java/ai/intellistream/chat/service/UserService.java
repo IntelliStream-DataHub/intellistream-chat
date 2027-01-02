@@ -19,12 +19,16 @@ package ai.intellistream.chat.service;
 import ai.intellistream.chat.domain.DateStyle;
 import ai.intellistream.chat.domain.HourCycle;
 import ai.intellistream.chat.domain.User;
+import ai.intellistream.chat.moderation.AuditService;
+import ai.intellistream.chat.repository.ApiKeyRepository;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
+import ai.intellistream.chat.ws.WsHub;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.transaction.SynchronousTransactionManager;
 import io.micronaut.transaction.annotation.ReadOnly;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -51,6 +55,7 @@ import java.util.regex.Pattern;
 public class UserService {
 
     private static final Logger log = LoggerFactory.getLogger(UserService.class);
+    private static final String AUDIT_IDENTITY_RELINK = "user.identity.relink";
     private static final Pattern SAFE_USERNAME = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
     public static final int MAX_INVITE_CANDIDATES = 50;
     public static final java.util.Set<String> ALLOWED_THEMES = java.util.Set.of(
@@ -70,16 +75,33 @@ public class UserService {
     private final UserRepository users;
     private final SynchronousTransactionManager<Connection> txManager;
     private final MessageIndexHook messageIndex;
+    private final @Nullable ApiKeyRepository apiKeys;
+    private final @Nullable WsHub wsHub;
+    private final @Nullable AuditService audit;
     private final boolean linkByVerifiedEmail;
 
+    @Inject
     public UserService(UserRepository users,
                        SynchronousTransactionManager<Connection> txManager,
                        @Nullable MessageIndexHook messageIndex,
+                       @Nullable ApiKeyRepository apiKeys,
+                       @Nullable WsHub wsHub,
+                       @Nullable AuditService audit,
                        @Value("${ichat.identity.link-by-verified-email:true}") boolean linkByVerifiedEmail) {
         this.users = users;
         this.txManager = txManager;
         this.messageIndex = messageIndex != null ? messageIndex : MessageIndexHook.NOOP;
+        this.apiKeys = apiKeys;
+        this.wsHub = wsHub;
+        this.audit = audit;
         this.linkByVerifiedEmail = linkByVerifiedEmail;
+    }
+
+    public UserService(UserRepository users,
+                       SynchronousTransactionManager<Connection> txManager,
+                       @Nullable MessageIndexHook messageIndex,
+                       boolean linkByVerifiedEmail) {
+        this(users, txManager, messageIndex, null, null, null, linkByVerifiedEmail);
     }
 
     /**
@@ -106,6 +128,10 @@ public class UserService {
     /**
      * Read-only fast path: returns the existing per-tenant row only when every claim-driven field
      * already matches the token (including {@code admin} and {@code emailVerified}).
+     *
+     * <p>Expects {@code claims.username()} to have already passed through {@link #sanitizeUsername}
+     * (guaranteed by {@code CurrentUser.claimsOf}), matching the value {@link #upsert} writes so
+     * settled accounts hit this single-select path on every subsequent request.
      */
     @ReadOnly
     public Optional<User> findUnchanged(long tenantId, ClaimView claims) {
@@ -117,18 +143,22 @@ public class UserService {
                         && u.admin() == claims.admin());
     }
 
+    private record RelinkEvent(long userId, String previousSubject, String nextSubject, User updated) {}
+
     public User upsert(long tenantId, ClaimView claims) {
-        return txManager.executeWrite(status -> {
+        RelinkEvent[] relinkEvent = new RelinkEvent[1];
+        User result = txManager.executeWrite(status -> {
             String desiredUsername = sanitizeUsername(claims.username(), claims.subject());
             var existing = users.findByTenantIdAndSubject(tenantId, claims.subject())
                     .or(() -> linkableByVerifiedEmail(tenantId, claims.subject(), claims.email(), claims.emailVerified()));
             if (existing.isPresent()) {
                 var row = existing.get();
                 String resolvedUsername = uniqueUsername(tenantId, desiredUsername, claims.subject(), row);
+                boolean subjectRelinked = !Objects.equals(row.subject(), claims.subject());
                 boolean renamed = !Objects.equals(row.username(), resolvedUsername);
                 boolean authorIndexChanged = row.username() == null
                         || !row.username().equalsIgnoreCase(resolvedUsername);
-                if (!Objects.equals(row.subject(), claims.subject())
+                if (subjectRelinked
                         || renamed
                         || !Objects.equals(row.email(), claims.email())
                         || row.emailVerified() != claims.emailVerified()
@@ -136,16 +166,27 @@ public class UserService {
                         || row.admin() != claims.admin()) {
                     users.updateIdentity(row.id(), claims.subject(), resolvedUsername, claims.email(),
                             claims.emailVerified(), claims.displayName(), claims.admin());
+                    if (subjectRelinked && row.id() != null && apiKeys != null) {
+                        // Verified-email relink binds a new OIDC subject to this row: invalidate
+                        // any personal API keys issued under the previous subject inside the same tx.
+                        apiKeys.revokeAllForTenantUser(tenantId, row.id(), Instant.now());
+                    }
+                    var updated = users.findById(row.id()).orElseThrow();
                     if (authorIndexChanged && row.id() != null) {
                         long authorId = row.id();
                         TxCallbacks.afterCommit(status, () -> messageIndex.reindexAuthorMessages(authorId));
                     }
-                    return users.findById(row.id()).orElseThrow();
+                    if (subjectRelinked && row.id() != null) {
+                        relinkEvent[0] = new RelinkEvent(row.id(), row.subject(), claims.subject(), updated);
+                    }
+                    return updated;
                 }
                 return row;
             }
-            // Untargeted ON CONFLICT DO NOTHING covers BOTH uk_users_tenant_subject AND
-            // uk_users_tenant_username_lower.
+            // Untargeted ON CONFLICT DO NOTHING covers BOTH uk_users_tenant_subject (same-subject
+            // concurrent first logins) AND uk_users_tenant_username_lower (distinct subjects racing
+            // for the same free handle). Retry up to 4 times with the readable subject-prefix suffix
+            // before switching to a SHA-256 subject-hash suffix for attempts 4..15.
             User winner = null;
             for (int attempt = 0; attempt < 16; attempt++) {
                 String resolvedUsername = attempt < 4
@@ -173,8 +214,37 @@ public class UserService {
             }
             return winner;
         });
+        // Run WS disconnect + AuditService (REQUIRES_NEW) strictly after executeWrite returns so
+        // the write connection is already back in Hikari before auditing.
+        if (relinkEvent[0] != null) {
+            var ev = relinkEvent[0];
+            if (wsHub != null) {
+                wsHub.disconnectUser(ev.userId());
+            }
+            if (audit != null) {
+                audit.record(tenantId, null, AUDIT_IDENTITY_RELINK, ev.updated(),
+                        "subject:" + ev.previousSubject(),
+                        "relinked subject " + ev.previousSubject() + " -> " + ev.nextSubject()
+                                + " via verified email; revoked API keys and closed live WS sessions");
+            }
+        }
+        return result;
     }
 
+    /**
+     * Realm-migration account linking: matches a never-seen OIDC {@code subject} to an existing
+     * account inside the <em>same</em> {@code tenantId} when {@code ichat.identity.link-by-verified-email}
+     * is enabled, {@code emailVerified} is {@code true}, and exactly one row in that tenant holds
+     * the email.
+     *
+     * <p><strong>Security preconditions:</strong> Never links across tenants, never links unverified
+     * emails, and refuses ambiguous multi-account email matches. Because recycling a corporate email
+     * address to a different person in the same org would otherwise inherit the prior account's
+     * history, deployments that recycle email addresses should disable
+     * {@code ichat.identity.link-by-verified-email} outside active realm migrations. When a relink
+     * occurs, {@link #upsert} revokes existing personal API keys, closes live WebSockets, and emits
+     * an {@code AdminAudit} record.
+     */
     private Optional<User> linkableByVerifiedEmail(long tenantId, String subject,
                                                    @Nullable String email, boolean emailVerified) {
         if (!linkByVerifiedEmail || !emailVerified || email == null || email.isBlank()) {
@@ -195,6 +265,25 @@ public class UserService {
         return Optional.of(target);
     }
 
+    /**
+     * Resolves a per-tenant unique handle under {@code uk_users_tenant_username_lower}.
+     *
+     * <ul>
+     *   <li>If {@code held} already owns {@code desired} (case-insensitively), returns {@code desired}
+     *       without issuing a collision probe.</li>
+     *   <li>If {@code desired} is currently free (or held by this same row/subject), returns
+     *       {@code desired} — so a previously collision-suffixed user reclaims the bare handle if
+     *       the original holder renames away (triggering a Lucene author reindex on commit).</li>
+     *   <li>If another user holds {@code desired} and {@code held} already carries a suffixed form
+     *       ({@code desired + "-..."}), preserves {@code held.username()} so suffixed accounts do
+     *       not churn handles on every login.</li>
+     *   <li>Otherwise appends a 6-char subject-derived suffix (and numeric tie-breaker). Because
+     *       {@link #SAFE_USERNAME} caps {@code desired} at 64 chars and {@code users.username} is
+     *       {@code varchar(100)}, suffixed handles comfortably fit within column width. During
+     *       concurrent first-login races in {@link #upsert}, attempts {@code 0..3} use this helper
+     *       and attempts {@code 4..15} switch to {@link #uniqueUsernameWithSubjectHash}.</li>
+     * </ul>
+     */
     private String uniqueUsername(long tenantId, String desired, String subject, @Nullable User held) {
         if (held != null && held.username() != null && held.username().equalsIgnoreCase(desired)) {
             return desired;

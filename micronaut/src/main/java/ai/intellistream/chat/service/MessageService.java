@@ -291,16 +291,24 @@ public class MessageService {
         return messageRepository.countLivePinned(channel.id());
     }
 
+    /**
+     * Posts a reply under a top-level channel message.
+     *
+     * <p>Security invariant: resolves {@code parentId} strictly within {@code author.tenantId()} and
+     * enforces channel write access <em>before</em> validating {@code parent.isThreadReply()} so
+     * callers cannot probe cross-tenant or private-channel message IDs via a 400 vs 403/404 oracle.
+     */
     public Message replyInThread(Long parentId, User author, String body) {
         validate(body);
         String trimmed = body.trim();
         return txManager.executeWrite(status -> {
-            var parent = requireById(parentId);
+            var parent = messageRepository.findLiveByIdAndTenantId(parentId, author.tenantId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + parentId));
+            var channel = channelService.requireById(author.tenantId(), parent.channelId());
+            channelService.requireWriteAccess(channel, author);
             if (parent.isThreadReply()) {
                 throw new IllegalArgumentException("Cannot reply to a thread reply — reply to its parent instead");
             }
-            var channel = channelService.requireById(parent.channelId());
-            channelService.requireWriteAccess(channel, author);
             long tenantId = channel.tenantId();
             var saved = messageRepository.save(Message.createNew(tenantId, channel.id(), author.id(), trimmed, parent.id()));
             mentionService.syncMentions(saved.id(), channel, author.id(), saved.bodyMarkdown(), true);
@@ -401,13 +409,32 @@ public class MessageService {
         });
     }
 
+    /**
+     * Permanently deletes a channel message (and any thread replies + attachments under it),
+     * crediting attachment storage quotas back and removing Lucene docs and files after commit.
+     *
+     * <p>Security &amp; concurrency invariants:
+     * <ul>
+     *   <li>Locks the message via {@link MessageRepository#findByIdAndTenantIdForUpdate} so a
+     *       caller can never acquire a {@code FOR UPDATE} row lock on another tenant's message.</li>
+     *   <li>Requires current channel membership ({@link ChannelService#isMember}) before checking
+     *       author/channel-admin authority, preventing a kicked/departed member from cascading a
+     *       parent delete onto current members' replies. Intentionally does <em>not</em> block on
+     *       {@code channel.isArchived()} so current members can still retract their own messages
+     *       in archived channels.</li>
+     *   <li>Follows the global DB lock hierarchy {@code channels -> messages(id ASC) ->
+     *       attachments(id ASC) -> user_storage(user_id ASC)} shared with
+     *       {@link ChannelService#destroy}, {@link UserFileService#delete}, and
+     *       {@code RetentionPurgeScheduler} to stay deadlock-free.</li>
+     * </ul>
+     */
     public DeletedMessage delete(Long messageId, User actor) {
         return txManager.executeWrite(status -> {
-            var message = messageRepository.findByIdForUpdate(messageId)
+            var message = messageRepository.findByIdAndTenantIdForUpdate(messageId, actor.tenantId())
                     .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + messageId));
-            var channel = channelService.requireById(message.channelId());
-            if (!Objects.equals(channel.tenantId(), actor.tenantId())) {
-                throw new ResourceNotFoundException("Message not found: " + messageId);
+            var channel = channelService.requireById(actor.tenantId(), message.channelId());
+            if (!channelService.isMember(channel, actor)) {
+                throw new AccessDeniedException("You must be a member of this channel to delete messages.");
             }
             boolean isAuthor = message.authorId().equals(actor.id());
             if (!isAuthor && !channelService.isAdmin(channel, actor)) {
@@ -417,7 +444,7 @@ public class MessageService {
             long channelId = channel.id();
             Long parentId = message.parentId();
 
-            // Lock replies (in ascending id order) -> attachments (in ascending id order)
+            // Lock replies (in ascending id order) -> attachments (in ascending id order) -> user_storage (user_id ASC).
             var replyIds = messageRepository.lockReplyIdsByParentId(messageId);
             var doomedIds = new ArrayList<Long>(replyIds.size() + 1);
             doomedIds.addAll(replyIds);

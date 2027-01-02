@@ -53,6 +53,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -75,6 +76,8 @@ public class LinkPreviewService {
     private final SynchronousTransactionManager<Connection> txManager;
     private final Path storageRoot;
     private final ExecutorService pool;
+    private final int maxPerTenantInFlight;
+    private final ConcurrentHashMap<Long, AtomicInteger> perTenantInFlight = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<FetchKey, CompletableFuture<Optional<LinkPreviewDto>>> inFlight =
             new ConcurrentHashMap<>();
 
@@ -95,8 +98,12 @@ public class LinkPreviewService {
         this.fetcher = fetcher;
         this.storageRoot = Path.of(props.getDir()).toAbsolutePath().normalize();
         var threads = Math.max(1, props.getThreads());
+        int capacity = Math.max(1, props.getQueueCapacity());
+        // Cap queued + active fetches per tenant so a single workspace posting slow-drip links
+        // cannot fill the bounded work queue and starve unrelated tenants.
+        this.maxPerTenantInFlight = Math.max(2, Math.min(32, capacity / 4));
         this.pool = new ThreadPoolExecutor(threads, threads, 60, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(Math.max(1, props.getQueueCapacity())),
+                new LinkedBlockingQueue<>(capacity),
                 r -> {
                     var t = new Thread(r, "link-preview");
                     t.setDaemon(true);
@@ -215,6 +222,11 @@ public class LinkPreviewService {
         var hash = LinkUrls.hash(url);
         var fetchKey = new FetchKey(tenantId, hash);
         var inFlightFuture = inFlight.computeIfAbsent(fetchKey, k -> {
+            if (!tryAcquireTenantSlot(tenantId)) {
+                log.debug("Per-tenant link preview cap ({}) reached for tenant {}; dropping fetch",
+                        maxPerTenantInFlight, tenantId);
+                return null;
+            }
             var future = new CompletableFuture<Optional<LinkPreviewDto>>();
             try {
                 pool.execute(() -> {
@@ -224,16 +236,39 @@ public class LinkPreviewService {
                         log.warn("Link preview for {} failed unexpectedly: {}", hostOf(url), t.toString());
                         future.complete(Optional.empty());
                     } finally {
+                        releaseTenantSlot(tenantId);
                         inFlight.remove(k, future);
                     }
                 });
             } catch (RuntimeException rejected) {
+                releaseTenantSlot(tenantId);
                 log.warn("Link preview queue full ({} waiting); dropping a fetch", props.getQueueCapacity());
                 return null;
             }
             return future;
         });
         return inFlightFuture != null ? inFlightFuture : CompletableFuture.completedFuture(Optional.empty());
+    }
+
+    private boolean tryAcquireTenantSlot(long tenantId) {
+        boolean[] acquired = {false};
+        perTenantInFlight.compute(tenantId, (tid, counter) -> {
+            if (counter == null) {
+                acquired[0] = true;
+                return new AtomicInteger(1);
+            }
+            if (counter.get() < maxPerTenantInFlight) {
+                counter.incrementAndGet();
+                acquired[0] = true;
+            }
+            return counter;
+        });
+        return acquired[0];
+    }
+
+    private void releaseTenantSlot(long tenantId) {
+        perTenantInFlight.computeIfPresent(tenantId, (tid, counter) ->
+                counter.decrementAndGet() <= 0 ? null : counter);
     }
 
     private Optional<LinkPreviewDto> refresh(long tenantId, String url, String hash) {
@@ -304,6 +339,11 @@ public class LinkPreviewService {
     }
 
     private Outcome fetch(long tenantId, String url) {
+        // Bound the combined HTML + optional image fetch under one overall deadline from the start
+        // of the preview fetch so slow redirect chains cannot multiply timeout budgets.
+        // Note: calls fetchPage(url) (which enforces the same single-fetch timeout across redirect
+        // hops) to keep compatibility with unit-test mocks; image fetch uses the remaining budget.
+        long deadlineNanos = System.nanoTime() + props.getTimeout().toNanos();
         Optional<LinkPreviewFetcher.PageMeta> meta;
         try {
             meta = fetcher.fetchPage(url);
@@ -323,20 +363,21 @@ public class LinkPreviewService {
         var page = meta.get();
         String imageKey = null;
         String imageType = null;
-        if (page.imageUrl() != null) {
-            var image = fetcher.fetchImage(page.imageUrl());
+        if (page.imageUrl() != null && (deadlineNanos - System.nanoTime()) > 0) {
+            var image = fetcher.fetchImage(page.imageUrl(), deadlineNanos);
             if (image.isPresent()) {
+                var key = UUID.randomUUID().toString();
+                Path target = storageRoot.resolve(Long.toString(tenantId)).resolve(key).normalize();
+                if (!target.startsWith(storageRoot)) {
+                    throw new IllegalStateException("Link preview image path escaped storage root");
+                }
                 try {
-                    var key = UUID.randomUUID().toString();
-                    Path target = storageRoot.resolve(Long.toString(tenantId)).resolve(key).normalize();
-                    if (!target.startsWith(storageRoot)) {
-                        throw new IllegalStateException("Link preview image path escaped storage root");
-                    }
                     Files.createDirectories(target.getParent());
                     Files.write(target, image.get().bytes());
                     imageKey = key;
                     imageType = image.get().contentType();
                 } catch (IOException e) {
+                    try { Files.deleteIfExists(target); } catch (IOException ignored) {}
                     log.warn("Link preview image for {} not stored: {}", hostOf(url), e.toString());
                 }
             }

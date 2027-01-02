@@ -183,6 +183,15 @@ public class UserFileService {
                 + conversationFiles.sumBytesUploadedBy(owner.id());
     }
 
+    /**
+     * Tombstones an attachment uploaded by {@code owner}, credits storage quota, reindexes the
+     * parent message, and deletes the file from disk after commit.
+     *
+     * <p>Lock hierarchy: locks {@code attachments(id)} (or {@code conversation_attachments(id)}) and
+     * then {@code user_storage(user_id)} without ever locking {@code channels} or {@code messages},
+     * remaining strictly consistent with the global {@code channels -> messages(id ASC) ->
+     * attachments(id ASC) -> user_storage(user_id ASC)} order.
+     */
     public DeletedFile delete(User owner, Scope scope, Long attachmentId) {
         return txManager.executeWrite(status -> scope == Scope.CHANNEL
                 ? deleteChannelFile(owner, attachmentId, status)

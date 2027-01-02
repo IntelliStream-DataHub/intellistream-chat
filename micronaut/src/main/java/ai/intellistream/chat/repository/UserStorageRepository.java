@@ -41,10 +41,6 @@ public interface UserStorageRepository extends CrudRepository<UserStorage, Long>
     @Query("SELECT * FROM user_storage WHERE tenant_id = :tenantId ORDER BY bytes_used DESC, user_id ASC LIMIT :limit")
     List<UserStorage> findTopUsers(Long tenantId, int limit);
 
-    @Query("INSERT INTO user_storage (user_id, tenant_id, bytes_used, quota_bytes, updated_at) "
-            + "VALUES (:userId, :tenantId, 0, NULL, :now) ON CONFLICT (user_id) DO NOTHING")
-    void ensureRow(Long tenantId, Long userId, Instant now);
-
     @Query("SELECT * FROM user_storage WHERE user_id = :userId FOR UPDATE")
     Optional<UserStorage> findByUserIdForUpdate(Long userId);
 

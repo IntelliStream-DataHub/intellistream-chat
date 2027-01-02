@@ -24,7 +24,6 @@ import io.micronaut.data.repository.CrudRepository;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Instant;
-import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -33,29 +32,14 @@ public interface TenantRepository extends CrudRepository<Tenant, Long> {
 
     Optional<Tenant> findByKeycloakOrgId(String keycloakOrgId);
 
-    List<Tenant> findByKeycloakOrgIdIn(Collection<String> keycloakOrgIds);
-
     @Query("SELECT * FROM tenants WHERE lower(slug) = lower(:slug)")
     Optional<Tenant> findBySlugIgnoreCase(String slug);
 
     @Query("SELECT * FROM tenants WHERE domain IS NOT NULL AND lower(domain) = lower(:domain) ORDER BY id ASC")
     List<Tenant> findAllByDomainIgnoreCase(String domain);
 
-    @Query("SELECT * FROM tenants WHERE active = true ORDER BY name ASC, id ASC")
-    List<Tenant> findAllActive();
-
     @Query("INSERT INTO tenants (keycloak_org_id, slug, name, domain, active, created_at, updated_at) "
             + "VALUES (:keycloakOrgId, :slug, :name, :domain, true, :now, :now) "
             + "ON CONFLICT DO NOTHING")
     long insertIgnore(String keycloakOrgId, String slug, String name, @Nullable String domain, Instant now);
-
-    @Query("UPDATE tenants SET slug = :slug, name = :name, domain = :domain, active = :active, "
-            + "updated_at = :updatedAt WHERE id = :id")
-    long updateMetadata(Long id, String slug, String name, @Nullable String domain,
-                        boolean active, Instant updatedAt);
-
-    @Query("UPDATE tenants SET keycloak_org_id = :keycloakOrgId, slug = :slug, name = :name, "
-            + "domain = :domain, updated_at = :updatedAt WHERE id = :id")
-    long relinkKeycloakOrg(Long id, String keycloakOrgId, String slug, String name,
-                           @Nullable String domain, Instant updatedAt);
 }

@@ -44,10 +44,13 @@ import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 /**
- * Optional Keycloak Admin REST API write-through for account suspension and restoration.
- * Uses JDK {@link HttpClient} directly with bounded connect/read timeouts, RFC 6749 §2.3.1
- * form-urlencoded Basic auth, monotonic token caching with 30s skew, retry-once on 401,
- * and full read-modify-write user PUTs. Never throws on operational failures — returns {@link Result}.
+ * Legacy single-tenant Keycloak Admin REST API write-through client (NOT wired into
+ * {@link BanService} in multi-tenant Keycloak Organizations mode).
+ *
+ * <p><strong>Multi-tenant safety:</strong> Enabling realm-wide user disable in a shared Keycloak
+ * realm would lock a user out of unrelated customer organizations when suspended in one tenant.
+ * The Micronaut DI constructor therefore fails fast if
+ * {@code ichat.moderation.keycloak-writethrough.enabled=true} is set.
  */
 @Context
 public class KeycloakAdminClient {
@@ -78,15 +81,20 @@ public class KeycloakAdminClient {
             @Value("${ichat.moderation.keycloak-writethrough.timeout-millis:5000}") long timeoutMillis) {
         // Dedicated default JsonMapper without LongIdSerializer so numeric Long fields in
         // Keycloak's UserRepresentation (e.g. createdTimestamp) stay JSON numbers on PUT.
-        this(enabled, issuerUri, clientId, clientSecret, serverUrlOverride, timeoutMillis,
-                enabled ? HttpClient.newBuilder()
-                        .connectTimeout(Duration.ofMillis(Math.max(250, timeoutMillis)))
-                        .build() : null,
+        this(failIfWriteThroughEnabled(enabled), issuerUri, clientId, clientSecret, serverUrlOverride, timeoutMillis,
+                null,
                 JsonMapper.createDefault(), System::nanoTime);
-        if (configured) {
-            log.info("Keycloak suspension write-through ENABLED — admin API {} as client '{}'",
-                    usersUrl, clientId);
+    }
+
+    private static boolean failIfWriteThroughEnabled(boolean enabled) {
+        if (enabled) {
+            throw new IllegalStateException(
+                    "ichat.moderation.keycloak-writethrough.enabled=true is unsupported in multi-tenant "
+                            + "Keycloak Organizations mode: disabling a user realm-wide would lock them out "
+                            + "of unrelated customer workspaces. Remove the user from their Keycloak "
+                            + "organization or use per-workspace suspension in /admin instead.");
         }
+        return false;
     }
 
     KeycloakAdminClient(boolean enabled, String issuerUri, String clientId, String clientSecret,

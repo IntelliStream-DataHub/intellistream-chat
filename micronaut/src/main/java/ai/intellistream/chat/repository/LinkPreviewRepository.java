@@ -37,9 +37,6 @@ public interface LinkPreviewRepository extends CrudRepository<LinkPreview, Long>
 
     Optional<LinkPreview> findByTenantIdAndImageKey(Long tenantId, String imageKey);
 
-    @Query("SELECT image_key FROM link_previews WHERE image_key IS NOT NULL")
-    List<String> findAllImageKeys();
-
     @Query("SELECT tenant_id, image_key FROM link_previews WHERE image_key IS NOT NULL")
     List<LinkPreviewImageRow> findAllTenantImageKeys();
 

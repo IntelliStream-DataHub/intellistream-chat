@@ -63,30 +63,29 @@ public class LuceneBootstrap implements ApplicationEventListener<ServerStartupEv
     }
 
     public void rebuildOrReconcile() {
-        // Non-readOnly transaction so reconcile always reads from the primary DB, never a lagging replica.
-        txManager.executeWrite(status -> {
-            var schemaStale = messageIndex.schemaOutdated();
-            if (messageIndex.isEmpty() || schemaStale) {
-                if (schemaStale && !messageIndex.isEmpty()) {
-                    log.info("Lucene index predates document schema v{}; rebuilding from Postgres…",
-                            MessageIndexService.SCHEMA_VERSION);
-                }
-                if (schemaStale || messageRepository.countLive() > 0) {
-                    log.info("Rebuilding Lucene index from messages table (streaming, {} per page)…", PAGE_SIZE);
-                    messageIndex.rebuild(this::streamingIterator);
-                }
-            } else {
-                reconcileTail();
+        // Each DB read runs in its own short primary-DB (executeWrite) transaction rather than
+        // wrapping the entire rebuild in one transaction: avoids replica lag without holding a
+        // long-running Postgres snapshot/xmin horizon or pinning a Hikari connection during I/O.
+        var schemaStale = messageIndex.schemaOutdated();
+        if (messageIndex.isEmpty() || schemaStale) {
+            if (schemaStale && !messageIndex.isEmpty()) {
+                log.info("Lucene index predates document schema v{}; rebuilding from Postgres…",
+                        MessageIndexService.SCHEMA_VERSION);
             }
-            reconcileConversationTail();
-            messageIndex.markSchemaCurrent();
-            return null;
-        });
+            if (schemaStale || txManager.executeWrite(status -> messageRepository.countLive()) > 0) {
+                log.info("Rebuilding Lucene index from messages table (streaming, {} per page)…", PAGE_SIZE);
+                messageIndex.rebuild(this::streamingIterator);
+            }
+        } else {
+            reconcileTail();
+        }
+        reconcileConversationTail();
+        messageIndex.markSchemaCurrent();
     }
 
     private void reconcileTail() {
         var indexIds = messageIndex.allIndexedIds();
-        var dbIds = new HashSet<>(messageRepository.findAllLiveIds());
+        var dbIds = txManager.executeWrite(status -> new HashSet<>(messageRepository.findAllLiveIds()));
         var missing = new ArrayList<Long>();
         for (var id : dbIds) {
             if (!indexIds.contains(id)) missing.add(id);
@@ -103,15 +102,18 @@ public class LuceneBootstrap implements ApplicationEventListener<ServerStartupEv
         }
         for (int i = 0; i < missing.size(); i += PAGE_SIZE) {
             var batch = missing.subList(i, Math.min(i + PAGE_SIZE, missing.size()));
-            var rows = messageRepository.findIndexRowsByIds(batch);
-            var filenames = MessageIndexService.groupFilenames(messageRepository.findIndexFilenamesByIds(batch));
-            messageIndex.reindex(MessageIndexService.IndexedMessage.fromRows(rows, filenames));
+            var docs = txManager.executeWrite(status -> {
+                var rows = messageRepository.findIndexRowsByIds(batch);
+                var filenames = MessageIndexService.groupFilenames(messageRepository.findIndexFilenamesByIds(batch));
+                return MessageIndexService.IndexedMessage.fromRows(rows, filenames);
+            });
+            messageIndex.reindex(docs);
         }
     }
 
     private void reconcileConversationTail() {
         var indexIds = messageIndex.allIndexedConversationIds();
-        var dbIds = new HashSet<>(conversationMessageRepository.findAllIds());
+        var dbIds = txManager.executeWrite(status -> new HashSet<>(conversationMessageRepository.findAllIds()));
         var missing = new ArrayList<Long>();
         for (var id : dbIds) {
             if (!indexIds.contains(id)) missing.add(id);
@@ -128,11 +130,13 @@ public class LuceneBootstrap implements ApplicationEventListener<ServerStartupEv
         }
         for (int i = 0; i < missing.size(); i += PAGE_SIZE) {
             var batch = missing.subList(i, Math.min(i + PAGE_SIZE, missing.size()));
-            var rows = conversationMessageRepository.findIndexRowsByIds(batch);
-            var filenames = MessageIndexService.groupFilenames(
-                    conversationMessageRepository.findIndexFilenamesByIds(batch));
-            messageIndex.reindexConversations(
-                    MessageIndexService.IndexedConversationMessage.fromRows(rows, filenames));
+            var docs = txManager.executeWrite(status -> {
+                var rows = conversationMessageRepository.findIndexRowsByIds(batch);
+                var filenames = MessageIndexService.groupFilenames(
+                        conversationMessageRepository.findIndexFilenamesByIds(batch));
+                return MessageIndexService.IndexedConversationMessage.fromRows(rows, filenames);
+            });
+            messageIndex.reindexConversations(docs);
         }
     }
 
@@ -144,15 +148,21 @@ public class LuceneBootstrap implements ApplicationEventListener<ServerStartupEv
 
             private void ensurePage() {
                 if (page.hasNext() || exhausted) return;
-                var rows = messageRepository.findIndexRowsAfter(lastId, PAGE_SIZE);
-                if (rows.isEmpty()) {
+                long cursor = lastId;
+                var mapped = txManager.executeWrite(status -> {
+                    var rows = messageRepository.findIndexRowsAfter(cursor, PAGE_SIZE);
+                    if (rows.isEmpty()) {
+                        return List.<MessageIndexService.IndexedMessage>of();
+                    }
+                    var ids = rows.stream().map(MessageIndexRow::id).toList();
+                    var filenames = MessageIndexService.groupFilenames(messageRepository.findIndexFilenamesByIds(ids));
+                    return MessageIndexService.IndexedMessage.fromRows(rows, filenames);
+                });
+                if (mapped.isEmpty()) {
                     exhausted = true;
                     return;
                 }
-                var ids = rows.stream().map(MessageIndexRow::id).toList();
-                var filenames = MessageIndexService.groupFilenames(messageRepository.findIndexFilenamesByIds(ids));
-                var mapped = MessageIndexService.IndexedMessage.fromRows(rows, filenames);
-                lastId = ids.getLast();
+                lastId = mapped.getLast().id();
                 page = mapped.iterator();
             }
 

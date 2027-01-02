@@ -46,6 +46,12 @@ import java.util.TreeMap;
  * in bounded {@code REQUIRES_NEW} batches, reclaiming attachment files, crediting storage quotas,
  * and writing one {@link AdminAudit#RETENTION_PURGE} entry per affected tenant so no tenant ever
  * sees another tenant's purge counts.
+ *
+ * <p><strong>Lock &amp; transaction invariants:</strong> Locks {@code messages(id ASC)} before
+ * {@code attachments(id ASC)} before {@code user_storage(user_id ASC)} — matching
+ * {@code ChannelService.destroy}, {@code MessageService.delete}, and {@code UserFileService.delete}
+ * to stay deadlock-free. Writes {@link AuditService} entries strictly after the batch transactions
+ * complete so {@code REQUIRES_NEW} audit writes never nest inside an open batch transaction.
  */
 @Singleton
 public class RetentionPurgeScheduler {

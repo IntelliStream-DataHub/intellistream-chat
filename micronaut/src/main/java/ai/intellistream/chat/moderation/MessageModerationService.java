@@ -125,8 +125,10 @@ public class MessageModerationService {
         return restored;
     }
 
+    private record ModerationOutcome(MessageRef ref, long tenantId, @Nullable User author, String detail) {}
+
     public MessageRef deleteOne(@Nullable User admin, Long messageId) {
-        var ref = txManager.execute(
+        var outcome = txManager.execute(
                 TransactionDefinition.of(TransactionDefinition.Propagation.REQUIRES_NEW),
                 status -> {
                     var message = load(admin, messageId);
@@ -136,16 +138,21 @@ public class MessageModerationService {
                                 admin == null ? null : admin.id());
                     }
                     var author = users.findById(message.authorId()).orElse(null);
-                    audit.record(message.tenantId(), admin, AdminAudit.DELETE_MESSAGE, author, ref(messageId),
+                    return new ModerationOutcome(
+                            new MessageRef(messageId, message.channelId()),
+                            message.tenantId(),
+                            author,
                             wasLive ? "soft-deleted 1 message" : "already removed; no change");
-                    return new MessageRef(messageId, message.channelId());
                 });
+        // Record audit strictly outside the write transaction (AuditService uses REQUIRES_NEW).
+        audit.record(outcome.tenantId(), admin, AdminAudit.DELETE_MESSAGE,
+                outcome.author(), ref(messageId), outcome.detail());
         dropFromIndex(List.of(messageId));
-        return ref;
+        return outcome.ref();
     }
 
     public MessageRef restoreOne(@Nullable User admin, Long messageId) {
-        var ref = txManager.execute(
+        var outcome = txManager.execute(
                 TransactionDefinition.of(TransactionDefinition.Propagation.REQUIRES_NEW),
                 status -> {
                     var message = load(admin, messageId);
@@ -154,12 +161,17 @@ public class MessageModerationService {
                         messages.restoreByIds(List.of(messageId));
                     }
                     var author = users.findById(message.authorId()).orElse(null);
-                    audit.record(message.tenantId(), admin, AdminAudit.RESTORE_MESSAGES, author, ref(messageId),
+                    return new ModerationOutcome(
+                            new MessageRef(messageId, message.channelId()),
+                            message.tenantId(),
+                            author,
                             wasDeleted ? "restored 1 message" : "was not removed; no change");
-                    return new MessageRef(messageId, message.channelId());
                 });
+        // Record audit strictly outside the write transaction (AuditService uses REQUIRES_NEW).
+        audit.record(outcome.tenantId(), admin, AdminAudit.RESTORE_MESSAGES,
+                outcome.author(), ref(messageId), outcome.detail());
         reindex(List.of(messageId));
-        return ref;
+        return outcome.ref();
     }
 
     private Message load(@Nullable User admin, Long messageId) {

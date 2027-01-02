@@ -33,6 +33,4 @@ public interface ReminderRepository extends CrudRepository<Reminder, Long> {
 
     @Query("UPDATE reminders SET fired_at = :at WHERE id = :id AND fired_at IS NULL")
     long markFired(Long id, Instant at);
-
-    List<Reminder> findByCreatorIdAndFiredAtIsNullOrderByFireAtAsc(Long creatorId);
 }

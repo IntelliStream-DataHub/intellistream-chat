@@ -46,8 +46,6 @@ public interface ConversationAttachmentRepository extends CrudRepository<Convers
             + "WHERE a.conversation_message_id IN (:messageIds) AND a.deleted_at IS NULL ORDER BY a.id")
     List<AttachmentCreditRow> findLiveCreditsByMessageIds(Collection<Long> messageIds);
 
-    List<ConversationAttachment> findByConversationMessageIdAndDeletedAtIsNullOrderByCreatedAtAsc(Long conversationMessageId);
-
     @Query("SELECT * FROM conversation_attachments WHERE conversation_message_id = :messageId ORDER BY created_at ASC, id ASC")
     List<ConversationAttachment> findByConversationMessageIdOrderByCreatedAtAsc(Long messageId);
 

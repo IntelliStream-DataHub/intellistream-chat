@@ -34,18 +34,9 @@ public interface SecretShareRepository extends CrudRepository<SecretShare, Long>
     @Query("SELECT * FROM secret_shares WHERE public_id = :publicId FOR UPDATE")
     Optional<SecretShare> findByPublicIdForUpdate(String publicId);
 
-    List<SecretShare> findByCreatorIdOrderByCreatedAtDesc(Long creatorId);
-
-    @Query("SELECT * FROM secret_shares WHERE creator_id = :creatorId ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset")
-    List<SecretShare> findPageByCreator(Long creatorId, int limit, long offset);
-
     @Query("SELECT * FROM secret_shares WHERE tenant_id = :tenantId AND creator_id = :creatorId "
             + "ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset")
     List<SecretShare> findPageByTenantIdAndCreator(Long tenantId, Long creatorId, int limit, long offset);
-
-    @Query("SELECT COUNT(*) FROM secret_shares WHERE creator_id = :creatorId "
-            + "AND opened_at IS NULL AND revoked_at IS NULL AND expires_at > :now")
-    long countWaitingByCreator(Long creatorId, Instant now);
 
     @Query("SELECT COUNT(*) FROM secret_shares WHERE tenant_id = :tenantId AND creator_id = :creatorId "
             + "AND opened_at IS NULL AND revoked_at IS NULL AND expires_at > :now")

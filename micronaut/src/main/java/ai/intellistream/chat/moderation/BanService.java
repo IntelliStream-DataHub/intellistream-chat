@@ -44,6 +44,13 @@ import java.util.Objects;
  * call realm-wide {@code KeycloakAdminClient.disableAndLogout(subject)} / {@code setEnabled},
  * which would lock the user out of unrelated customer workspaces. Tenant bans are therefore
  * enforced strictly locally per {@code (tenantId, userId)}.
+ *
+ * <p><strong>Departing-admin invariant:</strong> {@code users.admin} is a cached snapshot of the
+ * target user's Keycloak organization admin group, refreshed when that user next authenticates or
+ * refreshes their OIDC session. Removing a departing admin from the organization in Keycloak
+ * immediately cuts off future workspace access (and revokes API keys / WebSockets on session
+ * refresh); to also suspend their local row here, their cached {@code users.admin} flag must no
+ * longer be {@code true}.
  */
 @Singleton
 public class BanService {
@@ -76,7 +83,8 @@ public class BanService {
     public Result suspend(User admin, User target, @Nullable String note) {
         Objects.requireNonNull(admin, "admin");
         Objects.requireNonNull(target, "target");
-        return txManager.executeWrite(status -> {
+        String[] auditDetailHolder = new String[1];
+        Result result = txManager.executeWrite(status -> {
             var managed = loadInTenant(admin.tenantId(), target);
             if (Objects.equals(admin.id(), managed.id())) {
                 throw new PublicBadRequestException("You cannot suspend your own account.");
@@ -109,18 +117,22 @@ public class BanService {
             var updated = users.findByIdAndTenantId(userId, tenantId).orElse(managed);
 
             log.info("Account suspended in tenant {}: {} by {}", tenantId, updated.username(), admin.username());
-            String auditDetail = detail("suspended in workspace; live sessions closed"
+            auditDetailHolder[0] = detail("suspended in workspace; live sessions closed"
                     + (truncatedNote == null ? "" : "; note: " + truncatedNote));
-            TxCallbacks.afterCommit(status, () -> audit.recordOnUser(admin, AdminAudit.SUSPEND, updated, auditDetail));
             var summary = updated.username() + " suspended in this workspace; live sessions closed.";
             return new Result(updated, summary);
         });
+        if (auditDetailHolder[0] != null) {
+            audit.recordOnUser(admin, AdminAudit.SUSPEND, result.user(), auditDetailHolder[0]);
+        }
+        return result;
     }
 
     public Result unsuspend(User admin, User target) {
         Objects.requireNonNull(admin, "admin");
         Objects.requireNonNull(target, "target");
-        return txManager.executeWrite(status -> {
+        boolean[] unsuspended = new boolean[1];
+        Result result = txManager.executeWrite(status -> {
             var managed = loadInTenant(admin.tenantId(), target);
             if (!managed.isSuspended()) {
                 return new Result(managed, managed.username() + " is not suspended.");
@@ -133,13 +145,14 @@ public class BanService {
             var updated = users.findByIdAndTenantId(userId, tenantId).orElse(managed);
 
             log.info("Account restored in tenant {}: {} by {}", tenantId, updated.username(), admin.username());
-            String auditDetail = detail("suspension lifted in workspace");
-            TxCallbacks.afterCommit(status, () -> {
-                suspensions.unsuspend(tenantId, userId, subject);
-                audit.recordOnUser(admin, AdminAudit.UNSUSPEND, updated, auditDetail);
-            });
+            TxCallbacks.afterCommit(status, () -> suspensions.unsuspend(tenantId, userId, subject));
+            unsuspended[0] = true;
             return new Result(updated, updated.username() + " restored.");
         });
+        if (unsuspended[0]) {
+            audit.recordOnUser(admin, AdminAudit.UNSUSPEND, result.user(), detail("suspension lifted in workspace"));
+        }
+        return result;
     }
 
     private User loadInTenant(Long adminTenantId, User target) {
