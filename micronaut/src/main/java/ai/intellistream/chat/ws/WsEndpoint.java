@@ -17,19 +17,26 @@
 package ai.intellistream.chat.ws;
 
 import ai.intellistream.chat.config.TrustedProxyHttpHostResolver;
+import ai.intellistream.chat.config.TrustedProxyPolicy;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.AccountSuspendedException;
 import ai.intellistream.chat.moderation.SuspensionRegistry;
 import ai.intellistream.chat.security.AccessDeniedException;
+import ai.intellistream.chat.security.ApiKeyAuthentication;
+import ai.intellistream.chat.security.BearerJwtAuthentication;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.OidcSessionRefreshService;
+import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.security.UnauthenticatedException;
 import ai.intellistream.chat.service.PresenceService;
 import ai.intellistream.chat.service.PresenceTracker;
+import io.micronaut.context.annotation.Value;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpRequest;
+import io.micronaut.http.server.HttpServerConfiguration;
 import io.micronaut.http.server.netty.NettyHttpRequest;
 import io.micronaut.json.JsonMapper;
 import io.micronaut.scheduling.TaskExecutors;
@@ -38,6 +45,8 @@ import io.micronaut.security.annotation.Secured;
 import io.micronaut.security.authentication.Authentication;
 import io.micronaut.security.filters.SecurityFilter;
 import io.micronaut.security.rules.SecurityRule;
+import io.micronaut.session.Session;
+import io.micronaut.session.http.SessionForRequest;
 import io.micronaut.websocket.CloseReason;
 import io.micronaut.websocket.WebSocketSession;
 import io.micronaut.websocket.annotation.OnClose;
@@ -53,18 +62,30 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.URI;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Native JSON-over-WebSocket endpoint on Netty ({@code /ws}).
  *
- * <p>Security & ordering invariants:
+ * <p>Security &amp; ordering invariants:
  * <ul>
  *   <li>Requires authenticated upgrade via Micronaut Security ({@code SESSION}, API key, or Bearer JWT)
  *       AND an active {@link TenantContext} attached by {@code TenantResolutionFilter} at
  *       {@link TenantContext#REQUEST_ATTR} (fails closed with 1008 {@code tenant_required} if missing).</li>
- *   <li>Enforces strict same-origin {@code Origin} validation (scheme + host + port) against CSWSH.</li>
+ *   <li>Enforces strict same-origin {@code Origin} validation (scheme + host + port via
+ *       {@link TrustedProxyHttpHostResolver} + {@link HttpServerConfiguration#getHostResolution()})
+ *       against Cross-Site WebSocket Hijacking (CSWSH).</li>
+ *   <li>Bounds every WebSocket connection's lifetime ({@link WsClient#expiresAtEpochMs()}): Bearer
+ *       JWTs hard-expire strictly at their {@code exp} claim, personal API keys expire at
+ *       {@link ApiKeyAuthentication#getExpiresAt()}, and browser OIDC sessions carry a jittered
+ *       {@code 2 * ichat.security.oidc.org-refresh-interval} lease revalidated IN PLACE via
+ *       {@link OidcSessionRefreshService#revalidateSessionForTenant} so healthy sockets (including
+ *       active 1:1 WebRTC calls) never drop or flash offline, while logged-out or org-removed
+ *       hidden tabs are disconnected promptly.</li>
  *   <li>Resolves the tenant-scoped domain {@link User} once in {@link #onOpen} on virtual threads
  *       ({@code @ExecuteOn(TaskExecutors.BLOCKING)}; Micronaut's {@code NettyServerWebSocketHandler}
  *       buffers up to 256 early inbound frames while {@code @OnOpen} completes).</li>
@@ -80,6 +101,7 @@ public class WsEndpoint {
     private static final Logger log = LoggerFactory.getLogger(WsEndpoint.class);
     private static final String PONG_FRAME = "{\"op\":\"pong\"}";
     private static final long MAX_IDLE_MS = 7L * 24 * 60 * 60 * 1000;
+    private static final long REVALIDATION_RETRY_BACKOFF_MS = 30_000L;
     private static final CloseReason ORIGIN_DENIED = new CloseReason(1008, "Origin not allowed");
     public static final CloseReason TENANT_REQUIRED_CLOSE = new CloseReason(1008, "tenant_required");
     public static final CloseReason TENANT_MISMATCH_CLOSE = new CloseReason(1008, "tenant_switched");
@@ -94,6 +116,10 @@ public class WsEndpoint {
     private final @Nullable PresenceService presenceService;
     private final @Nullable PresenceBroadcaster presenceBroadcaster;
     private final @Nullable PresenceSweepScheduler presenceSweepScheduler;
+    private final @Nullable HttpServerConfiguration serverConfiguration;
+    private final TrustedProxyPolicy trustedProxyPolicy;
+    private final @Nullable OidcSessionRefreshService oidcSessionRefreshService;
+    private final long browserMaxWsLifetimeMs;
 
     @Inject
     public WsEndpoint(CurrentUser currentUser,
@@ -105,7 +131,11 @@ public class WsEndpoint {
                       @Nullable PresenceTracker presenceTracker,
                       @Nullable PresenceService presenceService,
                       @Nullable PresenceBroadcaster presenceBroadcaster,
-                      @Nullable PresenceSweepScheduler presenceSweepScheduler) {
+                      @Nullable PresenceSweepScheduler presenceSweepScheduler,
+                      @Nullable HttpServerConfiguration serverConfiguration,
+                      TrustedProxyPolicy trustedProxyPolicy,
+                      @Nullable OidcSessionRefreshService oidcSessionRefreshService,
+                      @Value("${ichat.security.oidc.org-refresh-interval:5m}") @Nullable Duration orgRefreshInterval) {
         this.currentUser = currentUser;
         this.suspensions = suspensions;
         this.hub = hub;
@@ -116,6 +146,16 @@ public class WsEndpoint {
         this.presenceService = presenceService;
         this.presenceBroadcaster = presenceBroadcaster;
         this.presenceSweepScheduler = presenceSweepScheduler;
+        this.serverConfiguration = serverConfiguration;
+        this.trustedProxyPolicy = Objects.requireNonNull(trustedProxyPolicy, "trustedProxyPolicy");
+        this.oidcSessionRefreshService = oidcSessionRefreshService;
+        long intervalMs = (orgRefreshInterval != null && !orgRefreshInterval.isNegative() && !orgRefreshInterval.isZero())
+                ? orgRefreshInterval.toMillis()
+                : 0L;
+        this.browserMaxWsLifetimeMs = intervalMs > 0L ? Math.multiplyExact(intervalMs, 2L) : 0L;
+        if (oidcSessionRefreshService != null) {
+            hub.setSessionRevalidator(this::revalidateBrowserSessionAsync);
+        }
         if (presenceBroadcaster != null) {
             hub.setOfflineListener(client -> {
                 if (presenceSweepScheduler != null) {
@@ -136,13 +176,15 @@ public class WsEndpoint {
                       WsInboundGate gate,
                       JsonMapper jsonMapper,
                       ExecutorService blockingExecutor) {
-        this(currentUser, suspensions, hub, gate, jsonMapper, blockingExecutor, null, null, null, null);
+        this(currentUser, suspensions, hub, gate, jsonMapper, blockingExecutor,
+                null, null, null, null, null, TrustedProxyPolicy.defaults(), null, Duration.ofMinutes(5));
     }
 
     @OnOpen
     @ExecuteOn(TaskExecutors.BLOCKING)
     public void onOpen(WebSocketSession session, HttpRequest<?> request) {
-        if (!isOriginAllowed(request)) {
+        var hostResolution = serverConfiguration != null ? serverConfiguration.getHostResolution() : null;
+        if (!isOriginAllowed(request, hostResolution, trustedProxyPolicy)) {
             session.close(ORIGIN_DENIED);
             return;
         }
@@ -178,6 +220,15 @@ public class WsEndpoint {
             session.close(WsHub.SUSPENDED_CLOSE);
             return;
         }
+        Instant now = Instant.now();
+        long expiresAtEpochMs = resolveExpiresAtEpochMs(auth, now.toEpochMilli());
+        if (expiresAtEpochMs > WsClient.NO_EXPIRY && expiresAtEpochMs <= now.toEpochMilli()) {
+            session.close(WsHub.TOKEN_EXPIRED_CLOSE);
+            return;
+        }
+        String httpSessionId = (auth instanceof BearerJwtAuthentication || auth instanceof ApiKeyAuthentication)
+                ? null
+                : SessionForRequest.find(request).map(Session::getId).orElse(null);
         Channel nettyChannel = (request instanceof NettyHttpRequest<?> nettyReq)
                 ? nettyReq.getChannelHandlerContext().channel()
                 : null;
@@ -185,11 +236,11 @@ public class WsEndpoint {
             return;
         }
         Instant lastInputAt = parseIdleInstant(request.getParameters().get("idleMs"));
-        Instant now = Instant.now();
         String previousUsername = presenceTracker != null ? presenceTracker.usernameForOnlineUser(user.id()) : null;
         boolean wasIdle = presenceTracker != null && presenceService != null
                 && presenceTracker.isIdle(user.id(), presenceService.awayThreshold(), now);
-        WsClient client = new WsClient(session, nettyChannel, tenant.tenantId(), tenant.slug(), user, lastInputAt);
+        WsClient client = new WsClient(session, nettyChannel, tenant.tenantId(), tenant.slug(),
+                user, lastInputAt, expiresAtEpochMs, httpSessionId);
         boolean cameOnline = hub.register(client);
         // Guard against a concurrent close that fired onClose before register() completed.
         if (!session.isOpen() || (nettyChannel != null && !nettyChannel.isActive())) {
@@ -327,15 +378,92 @@ public class WsEndpoint {
         }
     }
 
+    private long resolveExpiresAtEpochMs(@Nullable Authentication auth, long nowEpochMs) {
+        if (auth instanceof BearerJwtAuthentication bearerAuth) {
+            Instant exp = bearerAuth.getExpiresAt();
+            if (exp != null) {
+                return exp.toEpochMilli();
+            }
+            return browserMaxWsLifetimeMs > 0L ? nowEpochMs + browserMaxWsLifetimeMs : WsClient.NO_EXPIRY;
+        }
+        if (auth instanceof ApiKeyAuthentication apiKeyAuth) {
+            Instant exp = apiKeyAuth.getExpiresAt();
+            return exp != null ? exp.toEpochMilli() : WsClient.NO_EXPIRY;
+        }
+        return computeBrowserLeaseEpochMs(nowEpochMs);
+    }
+
+    /** Computes a jittered (+0..20%) browser OIDC WS lease to prevent post-restart thundering herds. */
+    private long computeBrowserLeaseEpochMs(long nowEpochMs) {
+        if (browserMaxWsLifetimeMs <= 0L) {
+            return WsClient.NO_EXPIRY;
+        }
+        long jitterBound = Math.max(1L, browserMaxWsLifetimeMs / 5L);
+        long jitter = ThreadLocalRandom.current().nextLong(0L, jitterBound);
+        return nowEpochMs + browserMaxWsLifetimeMs + jitter;
+    }
+
+    private void revalidateBrowserSessionAsync(WsClient client) {
+        String httpSessionId = client.httpSessionId();
+        if (httpSessionId == null || oidcSessionRefreshService == null) {
+            client.finishRevalidation();
+            return;
+        }
+        try {
+            blockingExecutor.execute(() -> {
+                try {
+                    if (client.isClosed()) {
+                        return;
+                    }
+                    var result = oidcSessionRefreshService.revalidateSessionForTenant(
+                            httpSessionId, client.tenantId(), client.user().subject());
+                    if (client.isClosed()) {
+                        return;
+                    }
+                    switch (result) {
+                        case VALID -> client.extendExpiry(computeBrowserLeaseEpochMs(System.currentTimeMillis()));
+                        // Advance past REVALIDATION_LEAD_MS + REVALIDATION_RETRY_BACKOFF_MS so the
+                        // next revalidation fires cleanly after the 30s backoff window (when isDue
+                        // is true again), rather than spinning immediately on every frame.
+                        case TRANSIENT_ERROR -> client.extendExpiry(
+                                System.currentTimeMillis() + WsHub.REVALIDATION_LEAD_MS + REVALIDATION_RETRY_BACKOFF_MS);
+                        case INVALID -> {
+                            hub.unregister(client);
+                            client.closeAndForceDrop(WsHub.TOKEN_EXPIRED_CLOSE);
+                        }
+                    }
+                } catch (Throwable t) {
+                    log.warn("Browser WS revalidation failed for session={} user={}: {}",
+                            client.sessionId(), client.username(), t.getMessage());
+                    if (!client.isClosed()) {
+                        client.extendExpiry(
+                                System.currentTimeMillis() + WsHub.REVALIDATION_LEAD_MS + REVALIDATION_RETRY_BACKOFF_MS);
+                    }
+                } finally {
+                    client.finishRevalidation();
+                }
+            });
+        } catch (Throwable rejected) {
+            client.finishRevalidation();
+        }
+    }
+
     private void sendFrameError(WsClient client, Throwable t) {
         if (t instanceof AccountSuspendedException) {
             hub.sendTextOrEvict(client, WsHub.buildErrorFrame("suspended", "Account suspended"));
+        } else if (t instanceof UnauthenticatedException) {
+            hub.sendTextOrEvict(client, WsHub.buildErrorFrame("token_expired", "WebSocket token expired"));
         } else if (t instanceof RateLimitExceededException) {
             hub.sendTextOrEvict(client, WsHub.buildErrorFrame("rate_limited", t.getMessage()));
         } else if (t instanceof AccessDeniedException) {
             hub.sendTextOrEvict(client, WsHub.buildErrorFrame("forbidden", t.getMessage()));
         } else if (t instanceof ResourceNotFoundException) {
             hub.sendTextOrEvict(client, WsHub.buildErrorFrame("not_found", t.getMessage()));
+        } else if (t instanceof PublicBadRequestException) {
+            hub.sendTextOrEvict(client, WsHub.buildErrorFrame("bad_request", t.getMessage()));
+        } else if (t instanceof IllegalArgumentException) {
+            // Mirror ApiExceptionHandler: do not echo arbitrary library IllegalArgumentException text.
+            hub.sendTextOrEvict(client, WsHub.buildErrorFrame("bad_request", "Request rejected."));
         } else {
             log.warn("Unhandled WebSocket error for tenant={} user={}: {}",
                     client.tenantId(), client.username(), t.getMessage());
@@ -344,6 +472,12 @@ public class WsEndpoint {
     }
 
     static boolean isOriginAllowed(HttpRequest<?> request) {
+        return isOriginAllowed(request, null, TrustedProxyPolicy.active());
+    }
+
+    static boolean isOriginAllowed(HttpRequest<?> request,
+                                   HttpServerConfiguration.@Nullable HostResolutionConfiguration hostResolution,
+                                   TrustedProxyPolicy proxyPolicy) {
         String origin = request.getHeaders().get(HttpHeaders.ORIGIN);
         if (origin == null || origin.isBlank()) {
             return true;
@@ -360,7 +494,8 @@ public class WsEndpoint {
                 || (!"http".equalsIgnoreCase(originScheme) && !"https".equalsIgnoreCase(originScheme))) {
             return false;
         }
-        var expectedOriginOpt = TrustedProxyHttpHostResolver.resolveRequestOrigin(request, null);
+        var expectedOriginOpt = TrustedProxyHttpHostResolver.resolveRequestOrigin(
+                request, hostResolution, proxyPolicy);
         if (expectedOriginOpt.isEmpty()) {
             return false;
         }

@@ -69,9 +69,12 @@ public class WsHub {
 
     private static final Logger log = LoggerFactory.getLogger(WsHub.class);
     public static final CloseReason SUSPENDED_CLOSE = new CloseReason(1008, "Account suspended");
+    public static final CloseReason TOKEN_EXPIRED_CLOSE = new CloseReason(1008, "token_expired");
     public static final CloseReason SLOW_CONSUMER_CLOSE = new CloseReason(1013, "Slow consumer");
     public static final CloseReason IDLE_TIMEOUT_CLOSE = new CloseReason(1001, "Idle timeout");
     static final long READ_IDLE_TIMEOUT_NANOS = Duration.ofSeconds(75).toNanos();
+    static final long REVALIDATION_LEAD_MS = 30_000L;
+    static final long REVALIDATION_GRACE_MS = 30_000L;
 
     public static final Set<String> TENANT_SCOPED_OPEN_TOPICS = Set.of(
             "/topic/presence",
@@ -81,6 +84,7 @@ public class WsHub {
     private final @Nullable PresenceTracker presenceTracker;
     private volatile @Nullable Consumer<WsClient> offlineListener;
     private volatile @Nullable Consumer<WsClient> sessionClosedListener;
+    private volatile @Nullable Consumer<WsClient> sessionRevalidator;
 
     private final ConcurrentHashMap<String, WsClient> clientsBySessionId = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Set<WsClient>> clientsByUserId = new ConcurrentHashMap<>();
@@ -108,6 +112,51 @@ public class WsHub {
     /** Registers a callback invoked once whenever an individual WebSocket session closes. */
     public void setSessionClosedListener(@Nullable Consumer<WsClient> listener) {
         this.sessionClosedListener = listener;
+    }
+
+    /**
+     * Registers an asynchronous callback that revalidates a browser OIDC WebSocket's HTTP session
+     * and Keycloak organization membership in place so active calls and healthy tabs extend their
+     * lease without dropping, while revoked/logged-out sessions are disconnected promptly.
+     */
+    public void setSessionRevalidator(@Nullable Consumer<WsClient> revalidator) {
+        this.sessionRevalidator = revalidator;
+    }
+
+    /** Returns {@code true} if {@code client} supports in-place browser session revalidation. */
+    public boolean canRevalidateInPlace(WsClient client) {
+        return sessionRevalidator != null && client.httpSessionId() != null;
+    }
+
+    /**
+     * Returns {@code true} once {@code client} is past its hard expiration deadline (exact
+     * {@link WsClient#expiresAtEpochMs()} for Bearer JWTs/API keys, or plus
+     * {@link #REVALIDATION_GRACE_MS} for browser OIDC sockets supporting in-place revalidation).
+     */
+    public boolean isPastHardExpiry(WsClient client, long nowEpochMs) {
+        long deadline = client.expiresAtEpochMs();
+        if (deadline <= WsClient.NO_EXPIRY) {
+            return false;
+        }
+        long hardDeadline = canRevalidateInPlace(client) ? deadline + REVALIDATION_GRACE_MS : deadline;
+        return nowEpochMs >= hardDeadline;
+    }
+
+    /** Triggers asynchronous in-place revalidation when {@code client} is approaching its lease deadline. */
+    public void triggerRevalidationIfDue(WsClient client, long nowEpochMs) {
+        var revalidator = sessionRevalidator;
+        if (revalidator == null || !client.isRevalidationDue(nowEpochMs, REVALIDATION_LEAD_MS)) {
+            return;
+        }
+        if (client.tryStartRevalidation()) {
+            try {
+                revalidator.accept(client);
+            } catch (Throwable t) {
+                client.finishRevalidation();
+                log.debug("Failed to schedule WS session revalidation for session {}: {}",
+                        client.sessionId(), t.getMessage());
+            }
+        }
     }
 
     public long revocationVersion() {
@@ -180,6 +229,9 @@ public class WsHub {
                 client.setOfflineUsername(offlineName);
             }
         }
+        // Invoke session-closed and offline listeners strictly OUTSIDE `synchronized (client)`:
+        // listeners perform DB reads, call cleanup, or presence fan-out and could deadlock or stall
+        // concurrent hub operations if executed while holding the per-client monitor.
         if (removed) {
             var closedListener = sessionClosedListener;
             if (closedListener != null) {
@@ -508,19 +560,40 @@ public class WsHub {
     }
 
     /**
-     * True inbound read-idle sweeper: disconnects half-open peers that have sent zero frames
-     * (including {@code ping}) for 75 seconds, even in busy rooms where outbound broadcasts keep
-     * completing into the kernel send buffer and resetting Netty's all-idle timer.
+     * Periodic liveness &amp; token-expiry sweeper:
+     * <ul>
+     *   <li>Proactively revalidates browser OIDC sockets in place ({@link #REVALIDATION_LEAD_MS}
+     *       ahead of deadline) so active WebRTC calls and healthy tabs extend their lease without
+     *       disconnecting or flashing offline, while logged-out / org-removed sessions are closed
+     *       immediately with {@link #TOKEN_EXPIRED_CLOSE}.</li>
+     *   <li>Hard-closes non-revalidatable sockets (Bearer JWTs at {@code exp}, API keys at
+     *       {@code expiresAt}) immediately once expired, and hard-closes browser sockets that
+     *       exceed {@link #REVALIDATION_GRACE_MS} without extending their lease.</li>
+     *   <li>Disconnects half-open peers that have sent zero inbound frames (including {@code ping})
+     *       for 75 seconds with {@link #IDLE_TIMEOUT_CLOSE}, even in busy rooms where outbound
+     *       broadcasts keep resetting Netty's all-idle timer.</li>
+     * </ul>
      */
     @Scheduled(fixedDelay = "25s")
     void sweepReadIdleClients() {
-        sweepReadIdleClients(System.nanoTime());
+        sweepReadIdleClients(System.nanoTime(), System.currentTimeMillis());
     }
 
     int sweepReadIdleClients(long nowNano) {
+        return sweepReadIdleClients(nowNano, System.currentTimeMillis());
+    }
+
+    int sweepReadIdleClients(long nowNano, long nowEpochMs) {
         int evicted = 0;
         for (WsClient client : clientsBySessionId.values()) {
-            if (nowNano - client.lastInboundNano() > READ_IDLE_TIMEOUT_NANOS) {
+            if (canRevalidateInPlace(client)) {
+                triggerRevalidationIfDue(client, nowEpochMs);
+            }
+            if (isPastHardExpiry(client, nowEpochMs)) {
+                unregister(client);
+                client.closeAndForceDrop(TOKEN_EXPIRED_CLOSE);
+                evicted++;
+            } else if (nowNano - client.lastInboundNano() > READ_IDLE_TIMEOUT_NANOS) {
                 unregister(client);
                 client.closeAndForceDrop(IDLE_TIMEOUT_CLOSE);
                 evicted++;
@@ -591,6 +664,8 @@ public class WsHub {
                     delivered++;
                 } else if (result == WsClient.WriteResult.UNWRITABLE) {
                     droppedSlowConsumerFrames.increment();
+                    // Ephemeral topics (/typing, /topic/presence) drop frames silently under pressure;
+                    // durable rooms/queues evict with 1013 so the client reconnects and backfills.
                     if (!ephemeral) {
                         if (slowClients == null) {
                             slowClients = new ArrayList<>(2);

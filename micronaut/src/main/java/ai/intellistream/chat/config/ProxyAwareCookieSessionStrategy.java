@@ -27,23 +27,33 @@ import io.micronaut.session.http.HttpSessionConfiguration;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 
+import java.util.Objects;
+
 /**
  * Replaces Micronaut's default {@link CookieHttpSessionStrategy} so the {@code SESSION} cookie is
  * marked {@code Secure} both on direct HTTPS and behind a trusted TLS-terminating reverse proxy
- * forwarding {@code X-Forwarded-Proto: https}, matching Tomcat's {@code RemoteIpValve} +
- * {@code configureSessionCookie} behaviour.
+ * forwarding {@code X-Forwarded-Proto: https} (rightmost hop), matching Tomcat's
+ * {@code RemoteIpValve} + {@code configureSessionCookie} behaviour.
  */
 @Singleton
 @Replaces(CookieHttpSessionStrategy.class)
 public final class ProxyAwareCookieSessionStrategy extends CookieHttpSessionStrategy {
 
     private final CookieHttpSessionIdGenerator idGenerator;
+    private final TrustedProxyPolicy trustedProxyPolicy;
+
+    public ProxyAwareCookieSessionStrategy(HttpSessionConfiguration configuration,
+                                           CookieHttpSessionIdGenerator idGenerator) {
+        this(configuration, idGenerator, TrustedProxyPolicy.defaults());
+    }
 
     @Inject
     public ProxyAwareCookieSessionStrategy(HttpSessionConfiguration configuration,
-                                           CookieHttpSessionIdGenerator idGenerator) {
+                                           CookieHttpSessionIdGenerator idGenerator,
+                                           TrustedProxyPolicy trustedProxyPolicy) {
         super(configuration, idGenerator);
         this.idGenerator = idGenerator;
+        this.trustedProxyPolicy = Objects.requireNonNull(trustedProxyPolicy, "trustedProxyPolicy");
     }
 
     @Override
@@ -61,7 +71,7 @@ public final class ProxyAwareCookieSessionStrategy extends CookieHttpSessionStra
             }
         }
         cookie.httpOnly(config.isCookieHttpOnly().orElse(true));
-        cookie.secure(config.isCookieSecure().orElseGet(() -> SecurityHeadersFilter.isEffectivelyHttps(request)));
+        cookie.secure(config.isCookieSecure().orElseGet(() -> trustedProxyPolicy.isEffectivelyHttps(request)));
         config.getCookiePath().ifPresent(cookie::path);
         config.getDomainName().ifPresent(cookie::domain);
         config.getCookieSameSite().ifPresent(cookie::sameSite);

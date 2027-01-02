@@ -24,12 +24,12 @@ import io.micronaut.http.HttpRequest;
 import io.micronaut.http.MutableHttpResponse;
 import io.micronaut.http.annotation.ResponseFilter;
 import io.micronaut.http.annotation.ServerFilter;
+import jakarta.inject.Inject;
 
-import java.net.Inet4Address;
-import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.util.Objects;
 
 /**
  * Applies the application's baseline security headers and strict CSP to every HTTP response.
@@ -47,10 +47,17 @@ import java.net.URI;
 public final class SecurityHeadersFilter {
 
     private final String csp;
+    private final TrustedProxyPolicy trustedProxyPolicy;
 
+    public SecurityHeadersFilter(String keycloakIssuerUri) {
+        this(keycloakIssuerUri, TrustedProxyPolicy.defaults());
+    }
+
+    @Inject
     public SecurityHeadersFilter(
-            @Value("${ichat.security.keycloak.issuer-uri}")
-            String keycloakIssuerUri) {
+            @Value("${ichat.security.keycloak.issuer-uri}") String keycloakIssuerUri,
+            TrustedProxyPolicy trustedProxyPolicy) {
+        this.trustedProxyPolicy = Objects.requireNonNull(trustedProxyPolicy, "trustedProxyPolicy");
         String keycloakOrigin = originOf(keycloakIssuerUri);
         String formAction = keycloakOrigin.isEmpty() ? "form-action 'self'" : "form-action 'self' " + keycloakOrigin;
         this.csp = "default-src 'self'; "
@@ -92,7 +99,7 @@ public final class SecurityHeadersFilter {
             headers.add(HttpHeaders.PRAGMA, "no-cache");
             headers.add(HttpHeaders.EXPIRES, "0");
         }
-        if (isEffectivelyHttps(request)) {
+        if (trustedProxyPolicy.isEffectivelyHttps(request)) {
             if (!headers.contains("Strict-Transport-Security")) {
                 headers.add("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
             }
@@ -133,53 +140,23 @@ public final class SecurityHeadersFilter {
     }
 
     /**
-     * True when the transport itself is TLS or a trusted local/private reverse proxy terminated TLS
-     * and forwarded {@code X-Forwarded-Proto: https}. Public peers cannot spoof {@code X-Forwarded-Proto}.
+     * True when the transport itself is TLS or a trusted reverse proxy terminated TLS and forwarded
+     * {@code X-Forwarded-Proto: https} (rightmost hop). Delegates to {@link TrustedProxyPolicy#active()}.
      */
     public static boolean isEffectivelyHttps(HttpRequest<?> request) {
-        if (request.isSecure()) {
-            return true;
-        }
-        String proto = request.getHeaders().get("X-Forwarded-Proto");
-        if (proto == null || proto.isBlank()) {
-            return false;
-        }
-        // Multi-hop proxy chains send comma-separated schemes (client-facing hop first).
-        int comma = proto.indexOf(',');
-        String firstHop = (comma >= 0 ? proto.substring(0, comma) : proto).trim();
-        if (!"https".equalsIgnoreCase(firstHop)) {
-            return false;
-        }
-        return isTrustedProxyAddress(request.getRemoteAddress());
+        return TrustedProxyPolicy.active().isEffectivelyHttps(request);
     }
 
     public static boolean isTrustedProxyAddress(InetSocketAddress remote) {
-        if (remote == null || remote.getAddress() == null) {
-            return false;
-        }
-        return isTrustedProxy(remote.getAddress());
+        return TrustedProxyPolicy.active().isTrusted(remote);
     }
 
     /**
-     * Matches Tomcat {@code RemoteIpValve}'s default internal-proxy ranges: loopback, RFC 1918
-     * private, link-local, CGNAT ({@code 100.64.0.0/10}), and IPv6 ULA ({@code fc00::/7}).
+     * Delegates to {@link TrustedProxyPolicy#active()} (configurable via
+     * {@code ichat.proxy.trusted-cidrs}, defaulting to loopback/RFC1918/link-local/CGNAT/ULA).
      */
     public static boolean isTrustedProxy(InetAddress addr) {
-        if (addr.isLoopbackAddress() || addr.isSiteLocalAddress() || addr.isLinkLocalAddress()) {
-            return true;
-        }
-        byte[] bytes = addr.getAddress();
-        if (addr instanceof Inet4Address && bytes.length == 4) {
-            int b0 = bytes[0] & 0xFF;
-            int b1 = bytes[1] & 0xFF;
-            // RFC 6598 CGNAT: 100.64.0.0/10
-            return b0 == 100 && (b1 & 0xC0) == 64;
-        }
-        if (addr instanceof Inet6Address && bytes.length == 16) {
-            // RFC 4193 IPv6 Unique Local Address (ULA): fc00::/7
-            return (bytes[0] & 0xFE) == 0xFC;
-        }
-        return false;
+        return TrustedProxyPolicy.active().isTrusted(addr);
     }
 
     static String originOf(String issuerUri) {

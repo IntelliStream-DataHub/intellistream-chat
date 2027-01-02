@@ -17,20 +17,31 @@
 package ai.intellistream.chat.security;
 
 import io.micronaut.security.authentication.Authentication;
+import org.jspecify.annotations.Nullable;
 
+import java.time.Instant;
 import java.util.Collection;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 /**
  * Dedicated {@link Authentication} type produced ONLY by {@link BearerJwtAuthenticationFactory}
- * after Micronaut's full JWT signature, expiration, issuer, and {@link BearerJwtClientValidator}
- * pipeline has succeeded.
+ * after the full Bearer JWT verification pipeline has succeeded:
+ * <ol>
+ *   <li>Micronaut JWKS cryptographic signature verification ({@code token.jwt.signatures.jwks.keycloak}),</li>
+ *   <li>Micronaut {@code exp} / {@code nbf} temporal claim validators, and</li>
+ *   <li>{@link BearerJwtClientValidator} verifying exact {@code iss} match against
+ *       {@code ichat.security.keycloak.issuer-uri}, non-blank {@code sub}, allowed {@code typ}
+ *       (absent or {@code "Bearer"}, rejecting {@code "ID"}/{@code "Refresh"}/{@code "Offline"}),
+ *       and accepted {@code azp}/{@code aud} client id.</li>
+ * </ol>
  *
- * <p>Allows {@link CsrfProtectionFilter} and {@link TenantResolutionFilter} to distinguish genuine
- * stateless Bearer JWT authentication from OIDC cookie sessions strictly by Java type, and exposes
- * pre-parsed Keycloak organization memberships from the verified JWT.
+ * <p>Allows {@link CsrfProtectionFilter}, {@link TenantResolutionFilter}, and {@code WsEndpoint}
+ * to distinguish genuine stateless Bearer JWT authentication from OIDC cookie sessions strictly by
+ * Java type, exposes pre-parsed Keycloak organization memberships, and surfaces {@link #getExpiresAt()}
+ * so long-lived WebSocket connections are terminated when the underlying JWT expires.
  */
 public final class BearerJwtAuthentication implements Authentication {
 
@@ -49,6 +60,24 @@ public final class BearerJwtAuthentication implements Authentication {
 
     public List<KeycloakOrgMembership> getOrganizations() {
         return organizations;
+    }
+
+    /**
+     * Returns the JWT's {@code exp} expiration instant if present in the verified claims, supporting
+     * {@link Date} (Nimbus default), {@link Instant}, and RFC 7519 numeric epoch seconds.
+     */
+    public @Nullable Instant getExpiresAt() {
+        Object exp = delegate.getAttributes().get("exp");
+        if (exp instanceof Date d) {
+            return d.toInstant();
+        }
+        if (exp instanceof Instant i) {
+            return i;
+        }
+        if (exp instanceof Number n) {
+            return Instant.ofEpochSecond(n.longValue());
+        }
+        return null;
     }
 
     @Override

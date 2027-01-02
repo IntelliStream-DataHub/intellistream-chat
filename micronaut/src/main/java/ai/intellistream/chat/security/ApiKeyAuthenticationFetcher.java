@@ -16,7 +16,7 @@
 
 package ai.intellistream.chat.security;
 
-import ai.intellistream.chat.config.SecurityHeadersFilter;
+import ai.intellistream.chat.config.TrustedProxyPolicy;
 import ai.intellistream.chat.moderation.AccountSuspendedException;
 import ai.intellistream.chat.service.ApiKeyService;
 import io.micronaut.context.annotation.Value;
@@ -26,6 +26,7 @@ import io.micronaut.http.HttpRequest;
 import io.micronaut.scheduling.TaskExecutors;
 import io.micronaut.security.authentication.Authentication;
 import io.micronaut.security.filters.AuthenticationFetcher;
+import jakarta.inject.Inject;
 import jakarta.inject.Named;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
@@ -34,6 +35,7 @@ import org.reactivestreams.Subscription;
 
 import java.net.InetAddress;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -62,24 +64,36 @@ public class ApiKeyAuthenticationFetcher implements AuthenticationFetcher<HttpRe
     private static final String INVALID_PREFIX_ACTION = "api-key-invalid-prefix";
     private static final String INVALID_IP_ACTION = "api-key-invalid-ip";
     private static final int PREFIX_BUCKET_LEN = 12;
-    private static final int MAX_IP_LITERAL_LEN = 45;
 
     private final ApiKeyService apiKeyService;
     private final RateLimiter rateLimiter;
     private final ExecutorService blockingExecutor;
     private final Semaphore verifyPermits;
     private final long verifyAcquireTimeoutMs;
+    private final TrustedProxyPolicy trustedProxyPolicy;
 
+    public ApiKeyAuthenticationFetcher(ApiKeyService apiKeyService,
+                                       RateLimiter rateLimiter,
+                                       ExecutorService blockingExecutor,
+                                       int maxConcurrentVerifications,
+                                       long verifyAcquireTimeoutMs) {
+        this(apiKeyService, rateLimiter, blockingExecutor, maxConcurrentVerifications,
+                verifyAcquireTimeoutMs, TrustedProxyPolicy.defaults());
+    }
+
+    @Inject
     public ApiKeyAuthenticationFetcher(ApiKeyService apiKeyService,
                                        RateLimiter rateLimiter,
                                        @Named(TaskExecutors.BLOCKING) ExecutorService blockingExecutor,
                                        @Value("${ichat.api-keys.max-concurrent-verifications:8}") int maxConcurrentVerifications,
-                                       @Value("${ichat.api-keys.verify-acquire-timeout-ms:2000}") long verifyAcquireTimeoutMs) {
+                                       @Value("${ichat.api-keys.verify-acquire-timeout-ms:2000}") long verifyAcquireTimeoutMs,
+                                       TrustedProxyPolicy trustedProxyPolicy) {
         this.apiKeyService = apiKeyService;
         this.rateLimiter = rateLimiter;
         this.blockingExecutor = blockingExecutor;
         this.verifyPermits = new Semaphore(Math.max(1, maxConcurrentVerifications));
         this.verifyAcquireTimeoutMs = Math.max(1L, verifyAcquireTimeoutMs);
+        this.trustedProxyPolicy = Objects.requireNonNull(trustedProxyPolicy, "trustedProxyPolicy");
     }
 
     @Override
@@ -93,7 +107,8 @@ public class ApiKeyAuthenticationFetcher implements AuthenticationFetcher<HttpRe
         if (rawToken == null) {
             return Publishers.empty();
         }
-        String clientIp = resolveClientIp(request);
+        String resolvedIp = trustedProxyPolicy.resolveClientIp(request);
+        String clientIp = resolvedIp != null ? resolvedIp : "unknown";
         boolean wellFormed = ApiKeyService.looksLikeApiKey(rawToken);
         boolean dbEligible = apiKeyService.isEnabled() && wellFormed;
         String prefixKey = clientIp + ":" + (dbEligible
@@ -153,8 +168,10 @@ public class ApiKeyAuthenticationFetcher implements AuthenticationFetcher<HttpRe
                                 if (result instanceof ApiKeyService.VerifyResult.Valid valid) {
                                     var owner = valid.owner();
                                     var tenant = valid.tenant();
+                                    var expiresAt = valid.key() != null ? valid.key().expiresAt() : null;
                                     subscriber.onNext(new ApiKeyAuthentication(
-                                            tenant.id(), tenant.slug(), owner.id(), owner.username(), owner.subject()));
+                                            tenant.id(), tenant.slug(), owner.id(), owner.username(),
+                                            owner.subject(), expiresAt));
                                     if (!cancelled.get()) {
                                         subscriber.onComplete();
                                     }
@@ -237,54 +254,14 @@ public class ApiKeyAuthenticationFetcher implements AuthenticationFetcher<HttpRe
 
     /**
      * Resolves the client IP using {@code X-Forwarded-For} (rightmost non-trusted hop) ONLY when
-     * the immediate socket peer is a trusted internal reverse proxy. Public peers cannot spoof it.
+     * the immediate socket peer is permitted by {@link TrustedProxyPolicy#active()}.
      */
     static String resolveClientIp(HttpRequest<?> request) {
-        var remote = request.getRemoteAddress();
-        String fallback = (remote != null && remote.getAddress() != null)
-                ? remote.getAddress().getHostAddress() : "unknown";
-        if (!SecurityHeadersFilter.isTrustedProxyAddress(remote)) {
-            return fallback;
-        }
-        String xff = request.getHeaders().get("X-Forwarded-For");
-        if (xff == null || xff.isBlank()) {
-            return fallback;
-        }
-        String[] parts = xff.split(",");
-        for (int i = parts.length - 1; i >= 0; i--) {
-            String candidate = parts[i].trim();
-            if (candidate.isEmpty()) continue;
-            InetAddress addr = parseIpLiteral(candidate);
-            if (addr == null) {
-                return fallback;
-            }
-            if (!SecurityHeadersFilter.isTrustedProxy(addr)) {
-                return addr.getHostAddress();
-            }
-        }
-        return fallback;
+        String ip = TrustedProxyPolicy.active().resolveClientIp(request);
+        return ip != null ? ip : "unknown";
     }
 
-    /**
-     * Parses strictly numeric IPv4/IPv6 literals via {@link InetAddress#ofLiteral(String)} so
-     * attacker-supplied hostnames in {@code X-Forwarded-For} can never trigger blocking DNS
-     * lookups on the Netty event loop.
-     */
     static @Nullable InetAddress parseIpLiteral(@Nullable String raw) {
-        if (raw == null) {
-            return null;
-        }
-        String s = raw.strip();
-        if (s.length() > 2 && s.charAt(0) == '[' && s.charAt(s.length() - 1) == ']') {
-            s = s.substring(1, s.length() - 1);
-        }
-        if (s.isEmpty() || s.length() > MAX_IP_LITERAL_LEN || s.indexOf('%') >= 0) {
-            return null;
-        }
-        try {
-            return InetAddress.ofLiteral(s);
-        } catch (IllegalArgumentException ignored) {
-            return null;
-        }
+        return TrustedProxyPolicy.parseIpLiteral(raw);
     }
 }

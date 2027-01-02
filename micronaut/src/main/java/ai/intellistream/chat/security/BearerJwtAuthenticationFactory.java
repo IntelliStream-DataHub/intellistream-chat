@@ -28,9 +28,15 @@ import jakarta.inject.Singleton;
 import java.util.Optional;
 
 /**
- * Wraps fully validated JWT authentications in {@link BearerJwtAuthentication} with pre-parsed
- * Keycloak organization memberships so downstream filters can verify Bearer-JWT provenance strictly
- * via {@code instanceof}, only after every signature, expiration, and claims validator has succeeded.
+ * Wraps fully validated Bearer JWT authentications in {@link BearerJwtAuthentication} with
+ * pre-parsed Keycloak organization memberships so downstream filters can verify Bearer-JWT
+ * provenance strictly via {@code instanceof}, only after every signature, expiration, issuer,
+ * client, and Bearer token-type ({@code typ}) check has succeeded.
+ *
+ * <p>Invoked exclusively on the Bearer JWT path ({@code NimbusReactiveJsonWebTokenValidator}),
+ * never on OIDC login-callback ID tokens, making this the authoritative enforcement point that
+ * rejects Keycloak ID tokens ({@code typ: "ID"}) as API bearer credentials without breaking
+ * browser OIDC sign-in.
  */
 @Singleton
 @Replaces(DefaultJwtAuthenticationFactory.class)
@@ -53,6 +59,7 @@ public class BearerJwtAuthenticationFactory extends DefaultJwtAuthenticationFact
     @Override
     public Optional<Authentication> createAuthentication(JWT token) {
         return super.createAuthentication(token)
+                .filter(auth -> BearerJwtClientValidator.isAllowedBearerTokenType(auth.getAttributes().get("typ")))
                 .map(auth -> new BearerJwtAuthentication(auth, orgClaimsParser.parse(auth.getAttributes())));
     }
 }

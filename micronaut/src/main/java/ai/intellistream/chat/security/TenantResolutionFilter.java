@@ -17,6 +17,7 @@
 package ai.intellistream.chat.security;
 
 import ai.intellistream.chat.config.TrustedProxyHttpHostResolver;
+import ai.intellistream.chat.config.TrustedProxyPolicy;
 import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.service.TenantService;
 import io.micronaut.core.order.Ordered;
@@ -37,12 +38,14 @@ import io.micronaut.security.errors.PriorToLoginPersistence;
 import io.micronaut.security.filters.SecurityFilter;
 import io.micronaut.session.Session;
 import io.micronaut.session.http.SessionForRequest;
+import jakarta.inject.Inject;
 import jakarta.inject.Named;
 import org.jspecify.annotations.Nullable;
 
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -50,14 +53,28 @@ import java.util.regex.Pattern;
 
 /**
  * Resolves the active customer workspace ({@link TenantContext}) for every authenticated request,
- * attaching it at {@link TenantContext#REQUEST_ATTR} strictly AFTER Micronaut's {@link SecurityFilter}
- * and BEFORE {@code SuspensionEnforcementFilter} and {@link CsrfProtectionFilter}.
+ * attaching it at {@link TenantContext#REQUEST_ATTR}.
  *
- * <p>Resolution precedence by authentication type:
+ * <p><b>Explicit security filter chain order:</b>
  * <ol>
+ *   <li>{@link SecurityFilter} ({@code ServerFilterPhase.SECURITY}) — populates {@code Authentication}</li>
+ *   <li><b>{@code TenantResolutionFilter}</b> ({@code SECURITY.after() - 5}) — resolves &amp; attaches {@link TenantContext}</li>
+ *   <li>{@code SuspensionEnforcementFilter} ({@code SECURITY.after()}) — blocks banned users per-tenant</li>
+ *   <li>{@link CsrfProtectionFilter} ({@code SECURITY.after() + 10}) — rejects bogus-Bearer+cookie and enforces CSRF</li>
+ * </ol>
+ *
+ * <p><b>Security invariants:</b>
+ * <ul>
+ *   <li>Every client-supplied tenant selector ({@code X-Tenant} header, {@code ?tenant=} query param,
+ *       or custom-domain {@code Host}/{@code X-Forwarded-Host}) is ALWAYS intersected against the
+ *       caller's cryptographically verified Keycloak organization memberships (or pinned API-key
+ *       tenant). Untrusted headers or hosts can narrow a choice among authorized orgs, never grant access.</li>
+ *   <li>Bogus {@code Authorization: Bearer} requests that fell back to a cookie session are skipped
+ *       without mutating session state or triggering OIDC refresh; {@link CsrfProtectionFilter} rejects
+ *       them with {@code 401} immediately after.</li>
  *   <li>{@link ApiKeyAuthentication}: strictly pinned to {@code apiKeyAuth.getTenantId()};
- *       conflicting {@code X-Tenant} header (or {@code ?tenant=} on {@code /ws}) returns
- *       {@code 403 tenant_mismatch}; never grants {@code tenantAdmin}.</li>
+ *       conflicting {@code X-Tenant} (or {@code ?tenant=} on {@code /ws}) returns {@code 403 tenant_mismatch};
+ *       never grants {@code tenantAdmin}.</li>
  *   <li>{@link BearerJwtAuthentication}: resolves from JWT {@code organization} claims using
  *       {@code X-Tenant} (or {@code ?tenant=} on {@code /ws}) -&gt; custom domain host match -&gt;
  *       single-org auto-select; otherwise fails closed ({@code 400 tenant_required},
@@ -67,7 +84,7 @@ import java.util.regex.Pattern;
  *       or {@code /workspaces} (2+ orgs unselected, preserving prior URI), enforces stale-tab
  *       {@code X-Tenant} guard ({@code 409 tenant_switched}), and enforces {@code /admin/**}
  *       requires {@code ctx.tenantAdmin()}.</li>
- * </ol>
+ * </ul>
  */
 @ServerFilter("/**")
 public final class TenantResolutionFilter implements Ordered {
@@ -88,21 +105,36 @@ public final class TenantResolutionFilter implements Ordered {
     private final KeycloakOrgClaimsParser orgClaimsParser;
     private final OidcSessionRefreshService oidcSessionRefreshService;
     private final HttpServerConfiguration serverConfiguration;
+    private final TrustedProxyPolicy trustedProxyPolicy;
     private final @Nullable PriorToLoginPersistence<HttpRequest<?>, MutableHttpResponse<?>> priorToLoginPersistence;
     private final ExecutorService blockingExecutor;
 
-    @SuppressWarnings("unchecked")
     public TenantResolutionFilter(
             TenantService tenantService,
             KeycloakOrgClaimsParser orgClaimsParser,
             OidcSessionRefreshService oidcSessionRefreshService,
             HttpServerConfiguration serverConfiguration,
             @Nullable PriorToLoginPersistence<?, ?> priorToLoginPersistence,
+            ExecutorService blockingExecutor) {
+        this(tenantService, orgClaimsParser, oidcSessionRefreshService, serverConfiguration,
+                TrustedProxyPolicy.defaults(), priorToLoginPersistence, blockingExecutor);
+    }
+
+    @Inject
+    @SuppressWarnings("unchecked")
+    public TenantResolutionFilter(
+            TenantService tenantService,
+            KeycloakOrgClaimsParser orgClaimsParser,
+            OidcSessionRefreshService oidcSessionRefreshService,
+            HttpServerConfiguration serverConfiguration,
+            TrustedProxyPolicy trustedProxyPolicy,
+            @Nullable PriorToLoginPersistence<?, ?> priorToLoginPersistence,
             @Named(TaskExecutors.BLOCKING) ExecutorService blockingExecutor) {
         this.tenantService = tenantService;
         this.orgClaimsParser = orgClaimsParser;
         this.oidcSessionRefreshService = oidcSessionRefreshService;
         this.serverConfiguration = serverConfiguration;
+        this.trustedProxyPolicy = Objects.requireNonNull(trustedProxyPolicy, "trustedProxyPolicy");
         this.priorToLoginPersistence = (PriorToLoginPersistence<HttpRequest<?>, MutableHttpResponse<?>>) priorToLoginPersistence;
         this.blockingExecutor = blockingExecutor;
     }
@@ -330,8 +362,10 @@ public final class TenantResolutionFilter implements Ordered {
     }
 
     private Optional<Tenant> findTenantByRequestHost(HttpRequest<?> request) {
+        // Host/X-Forwarded-Host is only a hint; callers always intersect the returned Tenant with
+        // the caller's verified Keycloak org list (available) before selecting it.
         var originOpt = TrustedProxyHttpHostResolver.resolveRequestOrigin(
-                request, serverConfiguration.getHostResolution());
+                request, serverConfiguration.getHostResolution(), trustedProxyPolicy);
         if (originOpt.isEmpty()) {
             return Optional.empty();
         }

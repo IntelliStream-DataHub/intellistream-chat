@@ -63,7 +63,8 @@ import java.util.function.LongSupplier;
 
 /**
  * Periodically refreshes browser OIDC session organization memberships and org-admin group status
- * via Keycloak's back-channel {@code grant_type=refresh_token} endpoint on active HTTP requests.
+ * via Keycloak's back-channel {@code grant_type=refresh_token} endpoint on active HTTP requests
+ * AND during in-place WebSocket session revalidation ({@link #revalidateSessionForTenant}).
  *
  * <p>Concurrency &amp; safety invariants:
  * <ul>
@@ -75,7 +76,8 @@ import java.util.function.LongSupplier;
  *       refresh, preventing an in-flight refresh from resurrecting a logged-out session or
  *       silently replacing a newer authentication.</li>
  *   <li>Validates OIDC Core §12.2 subject continuity (at least one refreshed token must carry
- *       {@code sub}, and every present {@code sub} must match the current session's {@code sub}).</li>
+ *       {@code sub}, and every present {@code sub} must match the current session's {@code sub})
+ *       and verifies refreshed token {@code iss} matches the configured Keycloak issuer URI.</li>
  *   <li>Only invalidates the session on {@code invalid_grant} / {@code invalid_token}; client auth
  *       failures ({@code invalid_client}, {@code unauthorized_client}) and transient 5xx/I/O errors
  *       back off for 30s without signing out active users.</li>
@@ -84,9 +86,9 @@ import java.util.function.LongSupplier;
  *       real Keycloak organizations (exempting only the unmigrated V22 literal placeholder
  *       {@link Tenant#DEFAULT_KEYCLOAK_ORG_ID}). If revocation encounters a transient error, the
  *       refresh timestamp is set to retry after 30s so revocation is never permanently lost.
- *       Note: refresh runs on active browser HTTP requests; idle WebSockets or API-key-only
- *       clients without browser activity are revoked immediately when an admin suspends the user
- *       in {@code /admin}.</li>
+ *       Hidden browser tabs with an open WebSocket are also revalidated in place via
+ *       {@link #revalidateSessionForTenant} ahead of their lease deadline; API-key-only clients
+ *       without browser activity are revoked immediately when an admin suspends the user in {@code /admin}.</li>
  * </ul>
  */
 @Singleton
@@ -96,6 +98,9 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(5);
     private static final long TRANSIENT_ERROR_BACKOFF_MS = 30_000L;
     private static final int LOCK_STRIPES = 256;
+    private static final String SESSION_FLASH_KEY = "ichat.flash";
+    private static final String SESSION_ERROR_KEY = "ichat.error";
+    private static final String ATTR_ORG_REFRESH_FAILED = "ichat.orgRefreshFailed";
     private static final Argument<Map<String, Object>> JSON_MAP = Argument.mapOf(String.class, Object.class);
     private static final List<String> PROFILE_CLAIMS = List.of(
             "preferred_username", "email", "email_verified", "name", "zoneinfo", "chat_max_upload_bytes");
@@ -103,6 +108,21 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
     public sealed interface RefreshOutcome {
         record Current(Authentication authentication) implements RefreshOutcome {}
         record Invalidated() implements RefreshOutcome {}
+    }
+
+    /** Outcome of in-place WebSocket session revalidation without dropping healthy sockets/calls. */
+    public enum RevalidationResult {
+        /** Session is still authenticated and authorized for the socket's tenant; safe to extend lease. */
+        VALID,
+        /** Session expired, logged out, rejected by Keycloak, or removed from tenant; close socket. */
+        INVALID,
+        /** Transient lookup/Keycloak error or another tab is mid-refresh; retry after short backoff. */
+        TRANSIENT_ERROR
+    }
+
+    private sealed interface InternalRefreshOutcome {
+        record Current(Authentication authentication, boolean transientFailure) implements InternalRefreshOutcome {}
+        record Invalidated() implements InternalRefreshOutcome {}
     }
 
     private final KeycloakOrgClaimsParser orgClaimsParser;
@@ -113,6 +133,7 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
     private final @Nullable WsHub wsHub;
     private final @Nullable SessionStore<Session> sessionStore;
     private final boolean enabled;
+    private final @Nullable String expectedIssuer;
     private final @Nullable String tokenUrl;
     private final @Nullable String clientBasicAuth;
     private final long refreshIntervalMs;
@@ -180,8 +201,9 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                 && clientSecret != null && !clientSecret.isBlank()
                 && http != null;
         this.enabled = canRefresh;
+        this.expectedIssuer = BearerJwtClientValidator.normalizeIssuer(issuerUri);
         this.tokenUrl = canRefresh
-                ? issuerUri.trim().replaceAll("/+$", "") + "/protocol/openid-connect/token"
+                ? this.expectedIssuer + "/protocol/openid-connect/token"
                 : null;
         this.clientBasicAuth = canRefresh ? basicAuth(clientId.trim(), clientSecret.trim()) : null;
         this.http = canRefresh ? http : null;
@@ -200,9 +222,18 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
     }
 
     /**
-     * Atomically clears authentication and active-tenant session attributes under the same per-session
-     * stripe lock used by {@link #refreshIfDue}, guaranteeing an in-flight refresh can never sign a
-     * user back in after {@code POST /logout}.
+     * Atomically clears authentication, active-tenant, and flash session attributes and destroys
+     * the HTTP session under the same per-session stripe lock used by {@link #refreshIfDue}.
+     *
+     * <p>Security invariants:
+     * <ul>
+     *   <li>Holding the stripe lock guarantees an in-flight {@link #refreshIfDue} cannot commit
+     *       a refreshed {@link Authentication} back into the session after {@code POST /logout}.</li>
+     *   <li>Setting {@code maxInactiveInterval = Duration.ZERO} and deleting the session from
+     *       {@link SessionStore} forces {@code ProxyAwareCookieSessionStrategy} to emit an expired
+     *       {@code SESSION=; Max-Age=0} cookie and prevents session-ID reuse / fixation or flash
+     *       attribute leakage if another user signs in on the same browser.</li>
+     * </ul>
      */
     @Override
     public @Nullable MutableHttpResponse<?> logout(HttpRequest<?> request) {
@@ -213,10 +244,17 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                 session.remove(SecurityFilter.AUTHENTICATION);
                 session.remove(TenantResolutionFilter.SESSION_ACTIVE_TENANT_ID);
                 session.remove(TenantResolutionFilter.SESSION_ACTIVE_TENANT_SLUG);
+                session.remove(SESSION_FLASH_KEY);
+                session.remove(SESSION_ERROR_KEY);
+                session.setMaxInactiveInterval(Duration.ZERO);
+                if (sessionStore != null) {
+                    sessionStore.deleteSession(session.getId());
+                }
             } finally {
                 lock.unlock();
             }
         });
+        request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
         return null;
     }
 
@@ -244,7 +282,108 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
         if (sessionOpt.isEmpty()) {
             return new RefreshOutcome.Current(auth);
         }
-        Session session = sessionOpt.get();
+        var outcome = refreshSessionIfDue(request, sessionOpt.get());
+        return switch (outcome) {
+            case InternalRefreshOutcome.Current c -> new RefreshOutcome.Current(c.authentication());
+            case InternalRefreshOutcome.Invalidated ignored -> new RefreshOutcome.Invalidated();
+        };
+    }
+
+    /**
+     * Revalidates a live browser WebSocket's underlying HTTP session, subject identity, and
+     * Keycloak organization membership IN PLACE so healthy sockets (including active WebRTC calls)
+     * can extend their lease without dropping, while hidden tabs whose user logged out, switched
+     * account on the same session, or was removed from the organization are disconnected promptly.
+     */
+    public RevalidationResult revalidateSessionForTenant(@Nullable String sessionId,
+                                                         long tenantId,
+                                                         @Nullable String expectedSubject) {
+        if (sessionStore == null || sessionId == null || sessionId.isBlank()) {
+            return RevalidationResult.INVALID;
+        }
+        Session session;
+        try {
+            session = sessionStore.findSession(sessionId).join().orElse(null);
+        } catch (RuntimeException ex) {
+            log.warn("Could not look up HTTP session {} during WS revalidation: {}", sessionId, ex.getMessage());
+            return RevalidationResult.TRANSIENT_ERROR;
+        }
+        if (session == null || session.isExpired()) {
+            return RevalidationResult.INVALID;
+        }
+
+        Authentication currentAuth;
+        ReentrantLock lock = stripeFor(sessionId);
+        lock.lock();
+        try {
+            if (session.isExpired()) {
+                return RevalidationResult.INVALID;
+            }
+            currentAuth = session.get(SecurityFilter.AUTHENTICATION, Authentication.class).orElse(null);
+        } finally {
+            lock.unlock();
+        }
+        if (currentAuth == null) {
+            return RevalidationResult.INVALID;
+        }
+        if (expectedSubject != null && !expectedSubject.isBlank()) {
+            String sessionSub = stringAttr(currentAuth.getAttributes(), "sub");
+            if (!expectedSubject.equals(sessionSub)) {
+                return RevalidationResult.INVALID;
+            }
+        }
+
+        if (enabled
+                && !(currentAuth instanceof ApiKeyAuthentication)
+                && !(currentAuth instanceof BearerJwtAuthentication)
+                && stringAttr(currentAuth.getAttributes(), KeycloakOpenIdAuthenticationMapper.ATTR_REFRESH_TOKEN) != null) {
+            if (isDue(currentAuth, clockMillis.getAsLong())) {
+                var outcome = refreshSessionIfDue(null, session);
+                if (outcome instanceof InternalRefreshOutcome.Invalidated) {
+                    return RevalidationResult.INVALID;
+                }
+                var cur = (InternalRefreshOutcome.Current) outcome;
+                if (cur.transientFailure()) {
+                    return RevalidationResult.TRANSIENT_ERROR;
+                }
+                currentAuth = cur.authentication();
+            } else if (Boolean.TRUE.equals(currentAuth.getAttributes().get(ATTR_ORG_REFRESH_FAILED))) {
+                // Previous refresh hit a transient error and is still in its 30s backoff window:
+                // never grant a full lease on stale org claims until a refresh actually succeeds.
+                return RevalidationResult.TRANSIENT_ERROR;
+            }
+            if (expectedSubject != null && !expectedSubject.isBlank()) {
+                String refreshedSub = stringAttr(currentAuth.getAttributes(), "sub");
+                if (!expectedSubject.equals(refreshedSub)) {
+                    return RevalidationResult.INVALID;
+                }
+            }
+        }
+
+        Tenant tenant;
+        try {
+            tenant = tenants.findById(tenantId).orElse(null);
+        } catch (RuntimeException ex) {
+            log.warn("Could not load tenant {} during WS revalidation: {}", tenantId, ex.getMessage());
+            return RevalidationResult.TRANSIENT_ERROR;
+        }
+        if (tenant == null || !tenant.active()) {
+            return RevalidationResult.INVALID;
+        }
+        if (!enabled || Tenant.DEFAULT_KEYCLOAK_ORG_ID.equals(tenant.keycloakOrgId())) {
+            return RevalidationResult.VALID;
+        }
+        List<KeycloakOrgMembership> orgs =
+                KeycloakOpenIdAuthenticationMapper.organizationsOf(currentAuth, orgClaimsParser);
+        for (KeycloakOrgMembership m : orgs) {
+            if (tenant.keycloakOrgId().equals(m.keycloakOrgId())) {
+                return RevalidationResult.VALID;
+            }
+        }
+        return RevalidationResult.INVALID;
+    }
+
+    private InternalRefreshOutcome refreshSessionIfDue(@Nullable HttpRequest<?> request, Session session) {
         String sessionId = session.getId();
 
         Authentication expectedAuth;
@@ -254,31 +393,43 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
         lock.lock();
         try {
             if (session.isExpired()) {
-                request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
-                return new RefreshOutcome.Invalidated();
+                if (request != null) {
+                    request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
+                }
+                return new InternalRefreshOutcome.Invalidated();
             }
             Authentication currentInSession =
                     session.get(SecurityFilter.AUTHENTICATION, Authentication.class).orElse(null);
             if (currentInSession == null) {
                 // Logout already cleared the session authentication — never resurrect it.
-                request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
-                return new RefreshOutcome.Invalidated();
+                if (request != null) {
+                    request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
+                }
+                return new InternalRefreshOutcome.Invalidated();
             }
             checkNow = clockMillis.getAsLong();
             if (!isDue(currentInSession, checkNow)) {
-                request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
-                return new RefreshOutcome.Current(currentInSession);
+                if (request != null) {
+                    request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                }
+                return new InternalRefreshOutcome.Current(currentInSession, false);
             }
             refreshToken = stringAttr(
                     currentInSession.getAttributes(), KeycloakOpenIdAuthenticationMapper.ATTR_REFRESH_TOKEN);
             if (refreshToken == null) {
-                request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
-                return new RefreshOutcome.Current(currentInSession);
+                if (request != null) {
+                    request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                }
+                return new InternalRefreshOutcome.Current(currentInSession, false);
             }
             if (!inFlightSessions.add(sessionId)) {
                 // Another tab of this session is already refreshing; avoid stampeding Keycloak.
-                request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
-                return new RefreshOutcome.Current(currentInSession);
+                // Mark transientFailure=true so WS revalidation retries shortly once the in-flight
+                // refresh commits rather than extending a full lease on pre-refresh claims.
+                if (request != null) {
+                    request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                }
+                return new InternalRefreshOutcome.Current(currentInSession, true);
             }
             expectedAuth = currentInSession;
         } finally {
@@ -292,11 +443,11 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
         }
     }
 
-    private RefreshOutcome executeRefresh(HttpRequest<?> request,
-                                          Session session,
-                                          Authentication expectedAuth,
-                                          String refreshToken,
-                                          long now) {
+    private InternalRefreshOutcome executeRefresh(@Nullable HttpRequest<?> request,
+                                                  Session session,
+                                                  Authentication expectedAuth,
+                                                  String refreshToken,
+                                                  long now) {
         String form = "grant_type=refresh_token&refresh_token="
                 + URLEncoder.encode(refreshToken, StandardCharsets.UTF_8);
         var httpReq = java.net.http.HttpRequest.newBuilder(URI.create(Objects.requireNonNull(tokenUrl)))
@@ -377,6 +528,19 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
             return commitTransientBackoff(request, session, expectedAuth, now);
         }
 
+        // Defense-in-depth (OIDC Core §12.2): verify refreshed ID token (and access token if `iss`
+        // is present) carries the exact configured Keycloak issuer URI (trailing-slash normalized).
+        if (expectedIssuer != null) {
+            String idIss = BearerJwtClientValidator.normalizeIssuer(stringAttr(idClaims, "iss"));
+            String accessIss = BearerJwtClientValidator.normalizeIssuer(stringAttr(accessClaims, "iss"));
+            if ((idClaims != null && !expectedIssuer.equals(idIss))
+                    || (accessIss != null && !expectedIssuer.equals(accessIss))) {
+                log.error("OIDC refresh issuer mismatch for {} (expected {}, id_token {}, access_token {}); backing off",
+                        expectedAuth.getName(), expectedIssuer, idIss, accessIss);
+                return commitTransientBackoff(request, session, expectedAuth, now);
+            }
+        }
+
         // Parse org claims distinguishing cleanly empty from malformed/misconfigured claims.
         KeycloakOrgClaimsParser.ParseResult idOrgResult = idClaims != null
                 ? orgClaimsParser.parseDetailed(idClaims)
@@ -445,6 +609,11 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
         updatedAttrs.put("sub", expectedSub);
         updatedAttrs.put(KeycloakOpenIdAuthenticationMapper.ATTR_ORGANIZATIONS, freshOrgs);
         updatedAttrs.put(KeycloakOpenIdAuthenticationMapper.ATTR_LAST_ORG_REFRESH_AT, nextLastRefreshAt);
+        if (revocationComplete) {
+            updatedAttrs.remove(ATTR_ORG_REFRESH_FAILED);
+        } else {
+            updatedAttrs.put(ATTR_ORG_REFRESH_FAILED, Boolean.TRUE);
+        }
         if (rotatedRefresh != null) {
             updatedAttrs.put(KeycloakOpenIdAuthenticationMapper.ATTR_REFRESH_TOKEN, rotatedRefresh);
         }
@@ -464,21 +633,29 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
         lock.lock();
         try {
             if (session.isExpired()) {
-                request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
-                return new RefreshOutcome.Invalidated();
+                if (request != null) {
+                    request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
+                }
+                return new InternalRefreshOutcome.Invalidated();
             }
             Authentication currentInSession =
                     session.get(SecurityFilter.AUTHENTICATION, Authentication.class).orElse(null);
             if (currentInSession == null) {
-                request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
-                return new RefreshOutcome.Invalidated();
+                if (request != null) {
+                    request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
+                }
+                return new InternalRefreshOutcome.Invalidated();
             }
             if (currentInSession != expectedAuth) {
-                request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
-                return new RefreshOutcome.Current(currentInSession);
+                if (request != null) {
+                    request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                }
+                return new InternalRefreshOutcome.Current(currentInSession, false);
             }
             session.put(SecurityFilter.AUTHENTICATION, refreshed);
-            request.setAttribute(SecurityFilter.AUTHENTICATION, refreshed);
+            if (request != null) {
+                request.setAttribute(SecurityFilter.AUTHENTICATION, refreshed);
+            }
             if (activeTenantDropped
                     && Objects.equals(activeTenantIdSnapshot,
                     session.get(TenantResolutionFilter.SESSION_ACTIVE_TENANT_ID, Long.class).orElse(null))) {
@@ -488,46 +665,55 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
         } finally {
             lock.unlock();
         }
-        return new RefreshOutcome.Current(refreshed);
+        return new InternalRefreshOutcome.Current(refreshed, false);
     }
 
-    private RefreshOutcome commitTransientBackoff(HttpRequest<?> request,
-                                                  Session session,
-                                                  Authentication expectedAuth,
-                                                  long now) {
+    private InternalRefreshOutcome commitTransientBackoff(@Nullable HttpRequest<?> request,
+                                                          Session session,
+                                                          Authentication expectedAuth,
+                                                          long now) {
         long backoffTimestamp = now - Math.max(0L, refreshIntervalMs - TRANSIENT_ERROR_BACKOFF_MS);
         var updatedAttrs = new HashMap<String, Object>(expectedAuth.getAttributes());
         updatedAttrs.put(KeycloakOpenIdAuthenticationMapper.ATTR_LAST_ORG_REFRESH_AT, backoffTimestamp);
+        updatedAttrs.put(ATTR_ORG_REFRESH_FAILED, Boolean.TRUE);
         Authentication updated = Authentication.build(expectedAuth.getName(), expectedAuth.getRoles(), updatedAttrs);
 
         ReentrantLock lock = stripeFor(session.getId());
         lock.lock();
         try {
             if (session.isExpired()) {
-                request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
-                return new RefreshOutcome.Invalidated();
+                if (request != null) {
+                    request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
+                }
+                return new InternalRefreshOutcome.Invalidated();
             }
             Authentication currentInSession =
                     session.get(SecurityFilter.AUTHENTICATION, Authentication.class).orElse(null);
             if (currentInSession == null) {
-                request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
-                return new RefreshOutcome.Invalidated();
+                if (request != null) {
+                    request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
+                }
+                return new InternalRefreshOutcome.Invalidated();
             }
             if (currentInSession != expectedAuth) {
-                request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
-                return new RefreshOutcome.Current(currentInSession);
+                if (request != null) {
+                    request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                }
+                return new InternalRefreshOutcome.Current(currentInSession, false);
             }
             session.put(SecurityFilter.AUTHENTICATION, updated);
-            request.setAttribute(SecurityFilter.AUTHENTICATION, updated);
-            return new RefreshOutcome.Current(updated);
+            if (request != null) {
+                request.setAttribute(SecurityFilter.AUTHENTICATION, updated);
+            }
+            return new InternalRefreshOutcome.Current(updated, true);
         } finally {
             lock.unlock();
         }
     }
 
-    private RefreshOutcome commitInvalidation(HttpRequest<?> request,
-                                              Session session,
-                                              Authentication expectedAuth) {
+    private InternalRefreshOutcome commitInvalidation(@Nullable HttpRequest<?> request,
+                                                      Session session,
+                                                      Authentication expectedAuth) {
         boolean invalidatedThisAuth = false;
         ReentrantLock lock = stripeFor(session.getId());
         lock.lock();
@@ -536,18 +722,24 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                     session.get(SecurityFilter.AUTHENTICATION, Authentication.class).orElse(null);
             if (currentInSession != null && currentInSession != expectedAuth) {
                 // Another user signed in on this session while refresh was in flight — do not nuke them.
-                request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
-                return new RefreshOutcome.Current(currentInSession);
+                if (request != null) {
+                    request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                }
+                return new InternalRefreshOutcome.Current(currentInSession, false);
             }
             invalidatedThisAuth = true;
             session.remove(SecurityFilter.AUTHENTICATION);
             session.remove(TenantResolutionFilter.SESSION_ACTIVE_TENANT_ID);
             session.remove(TenantResolutionFilter.SESSION_ACTIVE_TENANT_SLUG);
+            session.remove(SESSION_FLASH_KEY);
+            session.remove(SESSION_ERROR_KEY);
             session.setMaxInactiveInterval(Duration.ZERO);
             if (sessionStore != null) {
                 sessionStore.deleteSession(session.getId());
             }
-            request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
+            if (request != null) {
+                request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
+            }
         } finally {
             lock.unlock();
         }
@@ -567,7 +759,7 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                 }
             }
         }
-        return new RefreshOutcome.Invalidated();
+        return new InternalRefreshOutcome.Invalidated();
     }
 
     /**

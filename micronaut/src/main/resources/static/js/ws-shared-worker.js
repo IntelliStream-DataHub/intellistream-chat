@@ -16,8 +16,18 @@
 
 /*
  * SharedWorker native JSON-over-WebSocket multiplexer (zero STOMP dependency): holds ONE
- * WebSocket connection per browser profile strictly partitioned by (tenantSlug, username) and
- * fans subscriptions/events out to every open tab in that same workspace.
+ * WebSocket connection per browser profile strictly partitioned by `ichat-ws-v3:{tenantSlug}:{username}`
+ * and fans subscriptions/events out to every open tab in that same workspace.
+ *
+ * Key invariants:
+ * - `ownerKey` locks this worker instance to its first `{tenantSlug}:{username}`; mismatched tabs
+ *   are rejected immediately.
+ * - `socket.onopen` clears `destSubs` and every port's `meta.subs` BEFORE broadcasting `connected`
+ *   so tabs re-establish clean server-side subscriptions after reconnect (preventing stale sub IDs).
+ * - Close code `1008` never auto-reconnects blindly; for `1008 token_expired`, the worker probes
+ *   `GET /api/session` (triggering server-side OIDC org refresh), reconnects immediately if still
+ *   authenticated in `ownerTenantSlug`, stops only on definitive `401`/`403` or parsed signed-out /
+ *   switched responses, and retries the probe with capped backoff on transient network/5xx errors.
  */
 
 const IDLE_GRACE_MS = 3000;
@@ -59,11 +69,15 @@ const destSubs = new Map();
 let ws = null;
 let brokerUrl = null;
 let ownerKey = null;
+let ownerTenantSlug = '';
+let ownerUsername = '';
 let isConnected = false;
 let wantActive = false;
 let reconnectDelayMs = 4000;
+let probeRetryDelayMs = 4000;
 let heartbeatIntervalMs = 25000;
 let reconnectTimer = null;
+let probeRetryTimer = null;
 let heartbeatTimer = null;
 let disconnectTimer = null;
 let lastActivityAtMs = 0;
@@ -103,6 +117,56 @@ function stopTimers() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  if (probeRetryTimer) {
+    clearTimeout(probeRetryTimer);
+    probeRetryTimer = null;
+  }
+}
+
+function probeSessionAndReconnect() {
+  if (!wantActive) return;
+  const scheduleProbeRetry = () => {
+    if (!wantActive || probeRetryTimer) return;
+    const delay = probeRetryDelayMs;
+    probeRetryDelayMs = Math.min(30000, Math.max(reconnectDelayMs, probeRetryDelayMs * 2));
+    probeRetryTimer = setTimeout(() => {
+      probeRetryTimer = null;
+      probeSessionAndReconnect();
+    }, delay);
+  };
+  fetch('/api/session', { credentials: 'same-origin', cache: 'no-store' })
+    .then((res) => {
+      if (!wantActive) return;
+      if (res.status === 401 || res.status === 403) {
+        broadcastActivated({ type: 'session-expired' });
+        return;
+      }
+      if (!res.ok) {
+        // Transient 5xx/proxy error: retry with capped backoff so shared tabs never stall offline.
+        scheduleProbeRetry();
+        return;
+      }
+      return res.json().then((info) => {
+        if (!wantActive) return;
+        if (!info || typeof info !== 'object' || typeof info.authenticated !== 'boolean') {
+          scheduleProbeRetry();
+          return;
+        }
+        if (info.authenticated === true && info.hasTenant === true
+            && (!ownerTenantSlug || info.tenantSlug === ownerTenantSlug)
+            && (!ownerUsername || info.username === ownerUsername)) {
+          probeRetryDelayMs = reconnectDelayMs;
+          openSocket();
+        } else {
+          broadcastActivated({ type: 'session-expired' });
+        }
+      }, () => {
+        scheduleProbeRetry();
+      });
+    })
+    .catch(() => {
+      scheduleProbeRetry();
+    });
 }
 
 function appendIdleParam(url, idleMs) {
@@ -131,6 +195,8 @@ function openSocket() {
     if (socket !== ws) return;
     isConnected = true;
     missedPongs = 0;
+    // Reset subscription tables on every fresh socket open so tabs re-subscribe cleanly via
+    // onConnect rather than assuming server-side subscriptions survived a reconnect.
     destSubs.clear();
     for (const meta of portMeta.values()) {
       meta.subs.clear();
@@ -202,6 +268,11 @@ function openSocket() {
     const code = evt ? evt.code : 1006;
     const reason = evt ? evt.reason : '';
     broadcastActivated({ type: 'ws-close', code: code, reason: reason });
+    if (wantActive && code === 1008 && reason === 'token_expired') {
+      probeRetryDelayMs = reconnectDelayMs;
+      probeSessionAndReconnect();
+      return;
+    }
     // Do not auto-reconnect on 1008 Policy Violation (suspended / forbidden / tenant_required).
     if (wantActive && code !== 1008) {
       scheduleReconnect();
@@ -393,6 +464,12 @@ self.onconnect = (event) => {
           break;
         }
         ownerKey = key;
+        if (typeof msg.tenantSlug === 'string' && msg.tenantSlug) {
+          ownerTenantSlug = msg.tenantSlug;
+        }
+        if (typeof msg.username === 'string' && msg.username) {
+          ownerUsername = msg.username;
+        }
         const reportedIdle = Math.max(0, Number(msg.idleMs) || 0);
         const reportedActivityAt = Date.now() - reportedIdle;
         if (reportedActivityAt > lastActivityAtMs) {

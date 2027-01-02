@@ -38,18 +38,31 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Compact per-connection state held by {@link WsHub}. Pins an immutable {@code tenantId} and
- * {@code tenantSlug} alongside the tenant-scoped {@link User}, stores the Netty {@link Channel}
- * directly for zero-copy {@code retainedDuplicate()} room fan-out, tracks active subscriptions up
- * to {@link #MAX_ACTIVE_SUBSCRIPTIONS}, embeds a primitive sliding-window subscribe rate limiter,
- * and provides a lazily-allocated bounded FIFO serial queue (up to {@link #MAX_PENDING_SUB_TASKS}
- * pending {@code sub}/{@code unsub} frames and {@link #MAX_PENDING_SEND_TASKS} pending blocking
- * {@code send} frames counted independently) so frames never overtake each other.
+ * Compact per-connection state held by {@link WsHub}. Pins an immutable {@code tenantId},
+ * {@code tenantSlug}, tenant-scoped {@link User}, and credential {@code expiresAtEpochMs}
+ * (enforced on every inbound frame and by {@link WsHub#sweepReadIdleClients}).
+ *
+ * <p><b>Concurrency &amp; memory invariants:</b>
+ * <ul>
+ *   <li><b>Strict lock ordering:</b> {@code synchronized (this)} -&gt; {@code synchronized (serialLock)}
+ *       (used in {@link #markClosedAndDrainDestinations}). Code holding {@code serialLock} MUST NEVER
+ *       acquire {@code this} (or call back into {@link WsHub}) to guarantee deadlock freedom.</li>
+ *   <li><b>Independent serial queue caps:</b> {@link #pendingSubCount} (max {@link #MAX_PENDING_SUB_TASKS})
+ *       and {@link #pendingSendCount} (max {@link #MAX_PENDING_SEND_TASKS}) are tracked separately on
+ *       one FIFO queue so a burst of {@code sub} frames cannot starve {@code send} or let an
+ *       {@code unsub} overtake an in-flight {@code sub}.</li>
+ *   <li><b>Netty {@link ByteBuf} ownership:</b> {@link #writeSharedFrame} retains one duplicate per
+ *       recipient before handing it to {@code writeAndFlush} (caller releases the master buffer);
+ *       {@link #sendText} allocates a direct buffer and transfers ownership to {@code writeAndFlush}
+ *       (releasing in {@code finally} only if allocation/encoding fails before handoff).</li>
+ * </ul>
  */
 public final class WsClient {
 
+    public static final long NO_EXPIRY = 0L;
     public static final int MAX_ACTIVE_SUBSCRIPTIONS = 512;
     public static final int SUBSCRIBE_LIMIT_PER_MIN = 2000;
     public static final int MAX_PENDING_SEND_TASKS = 64;
@@ -65,6 +78,9 @@ public final class WsClient {
     private final long userId;
     private final String username;
     private final Instant connectedAt;
+    private final @Nullable String httpSessionId;
+    private volatile long expiresAtEpochMs;
+    private final AtomicBoolean revalidating = new AtomicBoolean(false);
     private volatile Instant lastInputAt;
     private volatile long lastInboundNano = System.nanoTime();
     private volatile @Nullable String offlineUsername;
@@ -95,6 +111,27 @@ public final class WsClient {
                     @Nullable String tenantSlug,
                     User user,
                     Instant lastInputAt) {
+        this(session, nettyChannel, tenantId, tenantSlug, user, lastInputAt, NO_EXPIRY);
+    }
+
+    public WsClient(WebSocketSession session,
+                    @Nullable Channel nettyChannel,
+                    long tenantId,
+                    @Nullable String tenantSlug,
+                    User user,
+                    Instant lastInputAt,
+                    long expiresAtEpochMs) {
+        this(session, nettyChannel, tenantId, tenantSlug, user, lastInputAt, expiresAtEpochMs, null);
+    }
+
+    public WsClient(WebSocketSession session,
+                    @Nullable Channel nettyChannel,
+                    long tenantId,
+                    @Nullable String tenantSlug,
+                    User user,
+                    Instant lastInputAt,
+                    long expiresAtEpochMs,
+                    @Nullable String httpSessionId) {
         this.sessionId = session.getId();
         this.session = session;
         this.nettyChannel = nettyChannel;
@@ -104,7 +141,9 @@ public final class WsClient {
         this.userId = user.id() != null ? user.id() : -1L;
         this.username = user.username();
         this.connectedAt = Instant.now();
+        this.httpSessionId = (httpSessionId != null && !httpSessionId.isBlank()) ? httpSessionId : null;
         this.lastInputAt = lastInputAt != null ? lastInputAt : this.connectedAt;
+        this.expiresAtEpochMs = expiresAtEpochMs > 0L ? expiresAtEpochMs : NO_EXPIRY;
     }
 
     public WsClient(WebSocketSession session,
@@ -116,7 +155,8 @@ public final class WsClient {
                 Objects.requireNonNull(user.tenantId(), "user.tenantId"),
                 "",
                 user,
-                lastInputAt);
+                lastInputAt,
+                NO_EXPIRY);
     }
 
     public String sessionId() {
@@ -163,6 +203,46 @@ public final class WsClient {
 
     public Instant connectedAt() {
         return connectedAt;
+    }
+
+    /** Epoch-millis deadline after which this socket must be closed ({@link #NO_EXPIRY} if unbounded). */
+    public long expiresAtEpochMs() {
+        return expiresAtEpochMs;
+    }
+
+    /**
+     * Associated browser HTTP session id for in-place OIDC lease revalidation, or {@code null} for
+     * stateless Bearer JWT / API-key sockets that hard-expire at {@link #expiresAtEpochMs()}.
+     */
+    public @Nullable String httpSessionId() {
+        return httpSessionId;
+    }
+
+    /** Extends the lease deadline in place after successful server-side OIDC session revalidation. */
+    public void extendExpiry(long nextExpiresAtEpochMs) {
+        if (nextExpiresAtEpochMs > NO_EXPIRY) {
+            this.expiresAtEpochMs = nextExpiresAtEpochMs;
+        }
+    }
+
+    /** True once this socket's underlying JWT, API key, or bounded browser WS window has elapsed. */
+    public boolean isExpired(long nowEpochMs) {
+        long deadline = expiresAtEpochMs;
+        return deadline > NO_EXPIRY && nowEpochMs >= deadline;
+    }
+
+    /** True when an in-place OIDC session revalidation should run ahead of {@link #expiresAtEpochMs()}. */
+    public boolean isRevalidationDue(long nowEpochMs, long leadMs) {
+        long deadline = expiresAtEpochMs;
+        return httpSessionId != null && deadline > NO_EXPIRY && nowEpochMs >= (deadline - leadMs);
+    }
+
+    public boolean tryStartRevalidation() {
+        return revalidating.compareAndSet(false, true);
+    }
+
+    public void finishRevalidation() {
+        revalidating.set(false);
     }
 
     public Instant lastInputAt() {
@@ -433,6 +513,7 @@ public final class WsClient {
     }
 
     synchronized Set<String> markClosedAndDrainDestinations() {
+        // Lock order: `this` (monitor) -> `serialLock`. Never acquire `this` while holding `serialLock`.
         synchronized (serialLock) {
             serialClosed = true;
             pendingSendCount = 0;

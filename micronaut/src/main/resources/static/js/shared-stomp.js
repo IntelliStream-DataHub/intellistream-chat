@@ -16,9 +16,21 @@
 
 /*
  * Native JSON-over-WebSocket client facade (zero STOMP dependency) preserving the exact
- * window.SharedStomp API used across chat, DM, presence, and calls scripts. Shares ONE socket per
- * browser profile via SharedWorker (/js/ws-shared-worker.js) partitioned by (tenantSlug, username),
- * falling back to a direct native WebSocket on browsers without SharedWorker (e.g. iOS Safari).
+ * window.SharedStomp API used across chat, DM, presence, and calls scripts.
+ *
+ * Architecture & security invariants:
+ * - SharedWorker partitioning: names workers `ichat-ws-v3:{tenantSlug}:{username}` so two tabs in
+ *   different workspaces (or signed in as different users after reload) NEVER share a socket.
+ * - Unversioned WORKER_URL (`/js/ws-shared-worker.js` without `?v=`): StaticAssetCacheFilter serves
+ *   unversioned static files with a 60s revalidation cache rather than `immutable`, allowing
+ *   SharedWorker code updates to take effect after deploys.
+ * - Close code 1008 contract: server-enforced 1008 Policy Violation (suspended, origin denied,
+ *   tenant_required, tenant_switched) NEVER auto-reconnects and triggers `ChatSession.check()`.
+ *   The sole exception is `1008 token_expired`: the client probes `GET /api/session` (triggering
+ *   server-side Keycloak org refresh) and reconnects immediately if still authenticated in the same
+ *   workspace, stops only on definitive 401/403 or parsed unauthenticated/switched responses, and
+ *   retries the probe with capped backoff on transient network/5xx errors so tabs never stall offline.
+ * - Falls back to a direct per-tab WebSocket on browsers without SharedWorker (e.g. iOS Safari).
  */
 window.SharedStomp = (() => {
   const WORKER_URL = '/js/ws-shared-worker.js';
@@ -97,9 +109,10 @@ window.SharedStomp = (() => {
     return '0';
   }
 
-  function createDirect(options, tenantSlug) {
+  function createDirect(options, tenantSlug, username) {
     const opts = options || {};
     const slug = typeof tenantSlug === 'string' ? tenantSlug : currentTenantSlug();
+    const expectedUsername = typeof username === 'string' ? username : currentUsername();
     const reconnectDelay = opts.reconnectDelay || 4000;
     const heartbeatMs = opts.heartbeatIncoming || DEFAULT_HEARTBEAT_MS;
     const listenersByDest = new Map();
@@ -109,6 +122,8 @@ window.SharedStomp = (() => {
     let active = false;
     let connected = false;
     let reconnectTimer = null;
+    let probeRetryTimer = null;
+    let probeRetryDelayMs = reconnectDelay;
     let heartbeatTimer = null;
     let heartbeatWorker = null;
     let heartbeatWorkerUrl = null;
@@ -211,6 +226,55 @@ window.SharedStomp = (() => {
         heartbeatWorkerUrl = null;
       }
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      if (probeRetryTimer) { clearTimeout(probeRetryTimer); probeRetryTimer = null; }
+    }
+
+    function probeSessionAndReconnect() {
+      if (!active) return;
+      const scheduleProbeRetry = () => {
+        if (!active || probeRetryTimer) return;
+        const delay = probeRetryDelayMs;
+        probeRetryDelayMs = Math.min(30000, Math.max(reconnectDelay, probeRetryDelayMs * 2));
+        probeRetryTimer = setTimeout(() => {
+          probeRetryTimer = null;
+          probeSessionAndReconnect();
+        }, delay);
+      };
+      fetch('/api/session', { credentials: 'same-origin', cache: 'no-store' })
+        .then((res) => {
+          if (!active) return;
+          if (res.status === 401 || res.status === 403) {
+            if (window.ChatSession && typeof window.ChatSession.check === 'function') {
+              window.ChatSession.check();
+            }
+            return;
+          }
+          if (!res.ok) {
+            // Transient 5xx/proxy error: keep retrying with backoff rather than leaving the tab dead.
+            scheduleProbeRetry();
+            return;
+          }
+          return res.json().then((info) => {
+            if (!active) return;
+            if (!info || typeof info !== 'object' || typeof info.authenticated !== 'boolean') {
+              scheduleProbeRetry();
+              return;
+            }
+            if (info.authenticated === true && info.hasTenant === true
+                && (!slug || info.tenantSlug === slug)
+                && (!expectedUsername || info.username === expectedUsername)) {
+              probeRetryDelayMs = reconnectDelay;
+              open();
+            } else if (window.ChatSession && typeof window.ChatSession.check === 'function') {
+              window.ChatSession.check();
+            }
+          }, () => {
+            scheduleProbeRetry();
+          });
+        })
+        .catch(() => {
+          scheduleProbeRetry();
+        });
     }
 
     function startHeartbeat(socket) {
@@ -314,6 +378,11 @@ window.SharedStomp = (() => {
         const reason = evt ? evt.reason : '';
         if (typeof client.onWebSocketClose === 'function') {
           client.onWebSocketClose({ code: code, reason: reason });
+        }
+        if (code === 1008 && reason === 'token_expired' && active) {
+          probeRetryDelayMs = reconnectDelay;
+          probeSessionAndReconnect();
+          return;
         }
         if (code === 1008 && window.ChatSession && typeof window.ChatSession.check === 'function') {
           window.ChatSession.check();
@@ -420,7 +489,7 @@ window.SharedStomp = (() => {
         try { port.close(); } catch (_) { /* ignore */ }
         port = null;
       }
-      fallback = createDirect(options, tenantSlug);
+      fallback = createDirect(options, tenantSlug, username);
       fallback.onConnect = (f) => { if (typeof proxy.onConnect === 'function') proxy.onConnect(f); };
       fallback.onWebSocketClose = (e) => { if (typeof proxy.onWebSocketClose === 'function') proxy.onWebSocketClose(e); };
       fallback.onWebSocketError = (e) => { if (typeof proxy.onWebSocketError === 'function') proxy.onWebSocketError(e); };
@@ -517,7 +586,13 @@ window.SharedStomp = (() => {
             if (typeof proxy.onWebSocketClose === 'function') {
               proxy.onWebSocketClose({ code: msg.code, reason: msg.reason });
             }
-            if (msg.code === 1008 && window.ChatSession && typeof window.ChatSession.check === 'function') {
+            if (msg.code === 1008 && msg.reason !== 'token_expired'
+                && window.ChatSession && typeof window.ChatSession.check === 'function') {
+              window.ChatSession.check();
+            }
+            break;
+          case 'session-expired':
+            if (window.ChatSession && typeof window.ChatSession.check === 'function') {
               window.ChatSession.check();
             }
             break;
@@ -586,7 +661,7 @@ window.SharedStomp = (() => {
         // Fall through to direct per-tab native WebSocket client.
       }
     }
-    return createDirect(options, tenantSlug);
+    return createDirect(options, tenantSlug, username);
   }
 
   return { create: create };
