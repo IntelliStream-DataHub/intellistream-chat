@@ -1,8 +1,8 @@
 # IntelliStream Chat — quick start (Docker/Podman Compose)
 
 The fastest way to a running IntelliStream Chat: Postgres 18 and Keycloak 26 come up in containers
-with everything pre-configured (realm, OIDC client, two test users); the app itself runs from
-Gradle on the host.
+with everything pre-configured (realm, OIDC client, two demo organizations, four test users); the
+app itself runs from Gradle on the host.
 
 Works with Podman (`podman compose`) or Docker (`docker compose`) — the commands below use
 `podman compose`; substitute `docker compose` 1:1 if that's what you have.
@@ -51,7 +51,15 @@ on the `coturn` service in `docker-compose.yml` spell out what else has to chang
 
 Keycloak imports the `ichat-realm` realm from `keycloak/realm.json` on first boot (takes
 15–30 s — watch `podman compose logs -f keycloak` for `Imported realm ichat-realm`). The realm
-ships an OIDC client (`ichat-client`) and two test users: **`alice`/`alice`** and **`bob`/`bob`**.
+ships an OIDC client (`ichat-client`), two demo organizations (`acme` / `Acme Corp` and
+`globex` / `Globex Inc`), and four seeded demo accounts (password matches username):
+
+| Account | Password | Organizations & role (Micronaut multi-tenant) |
+|---|---|---|
+| `alice` | `alice` | **`acme`** admin (`/workspace-admins`) + **`globex`** member (`/members`) |
+| `bob` | `bob` | **`acme`** member (`/members`) |
+| `carol` | `carol` | **`globex`** admin (`/workspace-admins`) |
+| `outsider` | `outsider` | **None** (0 organizations — fails closed to `/no-workspace`) |
 
 > **Note — bind address:** the compose file binds Keycloak to a LAN IP so phones on the same
 > network can log in during mobile testing. If you don't need that, change the `keycloak`
@@ -101,6 +109,10 @@ than offering a control that cannot work.
 ## 3. Sign in and smoke-test
 
 1. Open http://localhost:8080 → **Sign in with Keycloak** → `alice` / `alice`.
+   *(When running the multi-tenant `:micronaut` runtime via `./gradlew :micronaut:run`, `alice`
+   lands on `/workspaces` to pick between **Acme Corp** and **Globex Inc**, and gets a top-bar
+   workspace switcher. Sign in as `carol`/`carol` to test Globex admin isolation, or
+   `outsider`/`outsider` to verify the 0-organization `/no-workspace` fail-closed state.)*
 2. Create a channel, post a message.
 3. Open a second browser (or private window) as `bob` / `bob`, join the channel — bob sees
    alice's messages appear live over WebSocket without a reload.
@@ -128,7 +140,8 @@ podman compose down -v     # also wipe the volume — chat history gone, fresh s
 ```
 
 That volume is the only difference between the two. Keycloak keeps no volume of its own, so the
-realm re-imports on either form and `alice` / `bob` come back regardless.
+realm re-imports on either form and the four demo accounts (`alice`, `bob`, `carol`, `outsider`)
+come back regardless.
 
 Neither touches `data/` on the host (attachments, avatars, Lucene index), so delete that too if you
 want `down -v` to leave nothing behind.

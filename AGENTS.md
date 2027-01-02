@@ -43,7 +43,7 @@ podman compose down
 gradle wrapper --gradle-version 9.0.0
 ```
 
-App: http://localhost:8080 · Keycloak: http://localhost:8081 · Test users: `alice/alice`, `bob/bob`.
+App: http://localhost:8080 · Keycloak: http://localhost:8081 · Demo users: `alice/alice` (acme admin + globex member), `bob/bob` (acme member), `carol/carol` (globex admin), `outsider/outsider` (0 orgs).
 
 ## Layout
 
@@ -89,7 +89,7 @@ src/main/java/ai/intellistream/chat/
 
 src/main/resources/
 ├── application.yml
-├── db/migration/V1__init.sql             Flyway — consolidated initial schema; through V16 today, add the next number
+├── db/migration/V1__init.sql             Flyway — V1..V21 shared in src/main/resources/db/migration/; V22+ multi-tenant migrations live in micronaut/src/main/resources/db/migration/ (never reuse V22 in root)
 ├── META-INF/spring.factories             registers VaultEnvironmentPostProcessor
 ├── templates/                            landing, channels, conversation, profile, admin, secrets, secret-view
 └── static/{css/app.css, js/, img/}       chat/{index,shared,chrome,presence-menu}.js (ES modules),
@@ -198,6 +198,17 @@ Several autoconfigurations that lived inside `spring-boot-autoconfigure` in 3.x 
   - **`LinkUrls.firstPreviewable` skips `/s/{22 chars}` on any host** — an unfurl would store the fragment in `link_previews.url`.
   - **Display is capped at five minutes** (`ichat.secrets.display-seconds` refuses more at startup); the page wipes on a deadline, on `visibilitychange` to hidden, and on `pagehide`, and shows the don't-screenshot banner with its "Why this matters" dialog the moment a secret is revealed.
 - **Conversation notification levels are not quite channel ones.** In a channel, ALL / MENTIONS / NONE mean what they say. In a conversation **only NONE silences** — ALL and MENTIONS both deliver. MENTIONS is the shipped account-wide default, so honouring it strictly would make this control's first act on every existing install be to stop delivering DMs, and "mentions only" has no coherent meaning in a 1:1. The picker therefore offers three options, not four.
+
+## Micronaut multi-tenancy invariants (`:micronaut`)
+
+The Micronaut 5 module (`:micronaut`) implements single-realm multi-tenancy powered by Keycloak 26.8+ Organizations and Organization Groups (`scope=organization:*`). Legacy root `src/` stays single-tenant; all multi-tenant schema migrations and runtime invariants live in `:micronaut`:
+
+- **Migrations & schema (`tenants` + per-tenant `users`):** `V1..V21` are shared in `src/main/resources/db/migration/`; `V22__multi_tenant.sql` and any subsequent multi-tenant migrations live in `micronaut/src/main/resources/db/migration/` (never reuse `V22` in root). `tenants` maps each Keycloak organization UUID (`keycloak_org_id`) and `slug` to a local `bigint id` (seeding `id=1`, `keycloak_org_id='default'` for live single-tenant upgrades; set `ICHAT_DEFAULT_ORG_ID` to relink on first login). One Keycloak subject (`sub`) belonging to *N* organizations gets one `users` row per tenant (`UNIQUE (tenant_id, subject)`, `UNIQUE (tenant_id, lower(username))`), `app_settings` is keyed by `tenant_id`, and composite `(tenant_id, <fk>)` foreign keys enforce same-tenant ownership at the database layer.
+- **`TenantContext` via `TenantResolutionFilter`:** `TenantResolutionFilter` (`ServerFilterPhase.SECURITY.after() - 5`, running after `SecurityFilter` and before `SuspensionEnforcementFilter` and `CsrfProtectionFilter`) resolves an immutable `TenantContext` onto `HttpRequest` attribute `ichat.tenant` (injected into controllers via `TenantContextBinder`). Resolution precedence: (1) personal API keys (`ichat_...`) are strictly pinned to `api_keys.tenant_id` (`403 tenant_mismatch` on conflicting `X-Tenant`); (2) stateless Bearer JWTs resolve via `X-Tenant` (or `?tenant=` on `/ws`) → custom-domain `Host` match → single-org auto-select (`400 tenant_required` / `403 no_organization` / `403 tenant_access_denied`); (3) OIDC browser sessions store the active tenant in `Session`, auto-select 1-org users, fail closed for 0-org users (`303 /no-workspace` or `403 no_organization`), and send 2+ org users without a selection to `303 /workspaces` (switched via CSRF-protected `POST /workspaces/switch`). `OidcSessionRefreshService` periodically refreshes OIDC tokens (`ichat.security.oidc.org-refresh-interval`, default `5m`) to propagate revoked orgs or admin demotions.
+- **`X-Tenant` stale-tab guard:** Browser JS (`session-watch.js`, `chat-kit.js`, `shared.js`, `conversation.js`) attaches `X-Tenant` from `<meta name="me-tenant-slug">` on `/api/**` calls and uploads. If another tab switches the session's active workspace, `TenantResolutionFilter` rejects the stale tab with `409 {"code":"tenant_switched"}` and `session-watch.js` (coordinated via `BroadcastChannel('ichat-session')`) tears down the old socket and shows a non-dismissible reload banner. Admin POST forms carry a hidden `expectedTenant` field for the same guard.
+- **Per-tenant `/admin` via Keycloak org admin group:** `KeycloakRolesFinder` in `:micronaut` grants `ROLE_USER` to every authenticated token, maps optional `ichat-platform-admin` → `ROLE_PLATFORM_ADMIN`, and ignores legacy realm-wide `ichat-admin` (plus bare `admin`). Workspace admin authority (`TenantContext.tenantAdmin()`) comes exclusively from membership in the active organization's admin group (`ichat.security.keycloak.org-admin-group`, default `/workspace-admins`), enforced by `TenantResolutionFilter` on `/admin/**` (and refused for API keys).
+- **Tenant-partitioned real-time, search, and storage:** `WsHub` partitions presence broadcasts by `tenantId`, routes alerts/calls/revocations strictly by tenant-scoped `userId` (never bare `username`, so colliding `@alice` handles across workspaces never cross-deliver), and scopes the browser `SharedWorker` by tenant slug. `ChannelService` checks `channel.tenantId().equals(user.tenantId())` **before** the `PUBLIC` read short-circuit. Lucene (`SCHEMA_VERSION` 4) indexes `LongPoint("tenant_id")` and unconditionally applies an exact `tenant_id` `FILTER` clause on every search. New attachments, avatars, link previews, and branding logos are stored under `{root}/{tenantId}/...` (with flat V21 fallback on reads); per-tenant logos are served at `/branding/logo/{slug}` with `Cache-Control: private`.
+- **Tenant-local bans without realm-wide Keycloak disable:** `SuspensionRegistry` and `SuspensionEnforcementFilter` scope bans to `(tenantId, subject)` / `userId`. `BanService` suspends a user only inside the active tenant (disconnecting that tenant's WebSockets with `1008` and revoking that tenant's personal API keys) and never disables the user's realm-wide Keycloak account, so banning a user in one organization cannot lock them out of unrelated workspaces.
 
 ## Testing
 

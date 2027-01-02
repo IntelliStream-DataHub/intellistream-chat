@@ -13,19 +13,41 @@ info:
 
     ## Authentication
 
-    IntelliStream Chat supports three authentication mechanisms across three dedicated Spring Security filter chains:
+    IntelliStream Chat supports three authentication mechanisms:
 
     1. **Personal API Key (`Authorization: Bearer ichat_...`)** — Recommended for AI agents, CI/CD pipelines, and automation scripts.
        Create keys under **Profile → API keys & MCP** with a strict lifetime of **1, 7, or 30 days**.
        - Only the SHA-256 hash is stored on the server; the plaintext token is displayed once at creation.
-       - Keys carry `ROLE_API_KEY` only (never `ROLE_ADMIN`), even when owned by a workspace administrator.
+       - In multi-tenant deployments, keys are permanently scoped to the single workspace (tenant) in which they were created; passing a conflicting `X-Tenant` header returns `403 Forbidden` (`code: "tenant_mismatch"`).
+       - Keys carry non-admin permissions only (never workspace admin), even when owned by a workspace administrator.
        - Keys are explicitly refused (`403 Forbidden`) on `/api/profile/api-keys/**`, `/ws/**`, and `/admin/**`.
        - File uploads made with an API key are capped at **50 MiB per file** and metered against the account's storage quota.
-       - Suspending an account permanently revokes all of its active API keys.
+       - Suspending an account permanently revokes all of its active API keys in that workspace.
     2. **Keycloak Bearer JWT (`Authorization: Bearer <jwt>`)** — Stateless OAuth2/OIDC access tokens issued by Keycloak.
-       Works on `/api/**`, `/mcp`, and the `/ws` STOMP WebSocket handshake.
-    3. **Browser Session Cookie (`JSESSIONID` + `X-XSRF-TOKEN`)** — Stateful OIDC browser sessions with `SameSite=Strict` cookies
+       Works on `/api/**`, `/mcp`, and the `/ws` WebSocket handshake.
+       - In multi-tenant deployments (Keycloak Organizations), request `scope=organization:*` (multi-org) or `scope=organization:<alias>` (single-org).
+       - Single-org tokens auto-select their workspace; multi-org tokens select the target workspace via the optional `X-Tenant: <slug>` header (or `?tenant=<slug>` on `/ws`, or a matching custom-domain `Host` header).
+    3. **Browser Session Cookie (`JSESSIONID` / `SESSION` + `X-XSRF-TOKEN`)** — Stateful OIDC browser sessions with `SameSite=Strict` cookies
        and CSRF protection (required to create, list, or revoke personal API keys in `/profile`).
+       - In multi-tenant deployments, the web client attaches `X-Tenant: <slug>` automatically as a stale-tab guard.
+
+    ## Multi-Tenancy & Tenant Selection
+
+    In multi-tenant deployments (`:micronaut` with single-realm Keycloak Organizations), every workspace-scoped endpoint (`/api/**`, `/mcp`, `/ws`) operates inside a resolved workspace (`TenantContext`).
+
+    - **Header parameter (`X-Tenant`):** Optional workspace slug header (e.g. `X-Tenant: acme`).
+      - **Multi-org Bearer JWT callers:** Required unless the request targets a tenant's custom domain (`Host` / `X-Forwarded-Host`) or the token carries exactly one organization (`scope=organization:<alias>`).
+      - **Personal API Key callers:** Optional; keys are pinned to their workspace and a mismatched `X-Tenant` header is rejected.
+      - **Browser OIDC sessions:** Sent automatically by browser scripts to prevent a stale tab from mutating another workspace after a workspace switch.
+    - **Multi-tenant error codes** (`400`/`403` return `{ "code", "error", "message" }` and `409 tenant_switched` returns `{ "code", "activeTenant", "error" }`, all with `Cache-Control: no-store`):
+      | HTTP Status | `code` | Meaning |
+      |---|---|---|
+      | `400 Bad Request` | `tenant_required` | Caller belongs to 2+ organizations and no workspace was selected (pass `X-Tenant: <slug>` or switch workspaces). |
+      | `403 Forbidden` | `no_organization` | Authenticated caller belongs to zero enabled Keycloak organizations (fails closed). |
+      | `403 Forbidden` | `tenant_access_denied` | Requested `X-Tenant` workspace does not exist, is inactive, or the caller is not a member. |
+      | `403 Forbidden` | `tenant_mismatch` | Personal API key was presented with a conflicting `X-Tenant` header. |
+      | `403 Forbidden` | `tenant_disabled` | Personal API key belongs to a workspace deactivated between authentication and tenant resolution (keys for already-inactive workspaces normally return `401 Unauthorized`). |
+      | `409 Conflict` | `tenant_switched` | Browser session's active workspace changed in another tab; reload before retrying (`activeTenant` names the current workspace). |
 
     ## Connecting an AI Agent via MCP
 
@@ -148,6 +170,8 @@ paths:
   # MCP SERVER
   # ===========================================================================
   /mcp:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [MCP Server]
       operationId: mcpHandleJsonRpc
@@ -227,11 +251,13 @@ paths:
         '202':
           description: JSON-RPC notification accepted (no response body)
         '400':
-          description: Malformed JSON (`-32700`) or invalid JSON-RPC envelope (`-32600`)
+          description: 'Malformed JSON (`-32700`), invalid JSON-RPC envelope (`-32600`), or missing `X-Tenant` header for a multi-org Bearer JWT (`code: "tenant_required"`)'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/JsonRpcResponse'
+                oneOf:
+                  - $ref: '#/components/schemas/JsonRpcResponse'
+                  - $ref: '#/components/schemas/ErrorEnvelope'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -295,6 +321,8 @@ paths:
   # PERSONAL API KEYS
   # ===========================================================================
   /api/profile/api-keys:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [API Keys]
       operationId: listApiKeys
@@ -316,6 +344,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     post:
       tags: [API Keys]
       operationId: createApiKey
@@ -348,8 +378,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/profile/api-keys/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     delete:
       tags: [API Keys]
       operationId: revokeApiKey
@@ -369,11 +403,15 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # CHANNELS
   # ===========================================================================
   /api/channels:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Channels]
       operationId: listPublicChannels
@@ -390,11 +428,13 @@ paths:
                   $ref: '#/components/schemas/ChannelDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     post:
       tags: [Channels]
       operationId: createChannel
       summary: Create a channel
-      description: Creates a new `PUBLIC` or `PRIVATE` channel and makes the creator its initial `ADMIN` member. Respects the workspace `channelCreationPolicy` (`EVERYONE` vs `ADMINS_ONLY`, checked against live `ROLE_ADMIN`).
+      description: Creates a new `PUBLIC` or `PRIVATE` channel and makes the creator its initial `ADMIN` member. Respects the workspace `channelCreationPolicy` (`EVERYONE` vs `ADMINS_ONLY`, checked against workspace administrator status).
       requestBody:
         required: true
         content:
@@ -420,6 +460,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
 
   /api/channels/mine:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Channels]
       operationId: listMyChannels
@@ -436,8 +478,12 @@ paths:
                   $ref: '#/components/schemas/ChannelDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/browse:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Channels]
       operationId: browseChannels
@@ -456,8 +502,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/search:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Channels]
       operationId: searchChannels
@@ -486,8 +536,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     patch:
       tags: [Channels]
       operationId: updateChannel
@@ -522,7 +576,7 @@ paths:
       tags: [Channels]
       operationId: deleteChannel
       summary: Permanently delete a channel
-      description: Permanently deletes the channel, its messages, attachments, and search index entries. Restricted to workspace administrators (live `ROLE_ADMIN`) and requires passing the exact channel name in `?name=` as a confirmation safeguard.
+      description: Permanently deletes the channel, its messages, attachments, and search index entries. Restricted to workspace administrators and requires passing the exact channel name in `?name=` as a confirmation safeguard.
       parameters:
         - $ref: '#/components/parameters/IdPath'
         - name: name
@@ -541,13 +595,17 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/archive:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Channels]
       operationId: archiveChannel
       summary: Archive a channel (read-only)
-      description: Marks a channel read-only so no new messages, reactions, or joins are allowed. Requires channel `ADMIN` or live `ROLE_ADMIN`.
+      description: Marks a channel read-only so no new messages, reactions, or joins are allowed. Requires channel `ADMIN` or workspace administrator status.
       parameters:
         - $ref: '#/components/parameters/IdPath'
       responses:
@@ -563,13 +621,17 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/unarchive:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Channels]
       operationId: unarchiveChannel
       summary: Unarchive a channel
-      description: Restores an archived channel to writable state. Requires channel `ADMIN` or live `ROLE_ADMIN`.
+      description: Restores an archived channel to writable state. Requires channel `ADMIN` or workspace administrator status.
       parameters:
         - $ref: '#/components/parameters/IdPath'
       responses:
@@ -585,8 +647,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/join:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Channels]
       operationId: joinChannel
@@ -603,8 +669,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/leave:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Channels]
       operationId: leaveChannel
@@ -619,8 +689,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/invite:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Channels]
       operationId: inviteChannelMember
@@ -645,8 +719,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/invite-candidates:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Channels]
       operationId: listChannelInviteCandidates
@@ -678,8 +756,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/members:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Channels]
       operationId: listChannelMembers
@@ -702,8 +784,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/members/{username}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     delete:
       tags: [Channels]
       operationId: removeChannelMember
@@ -721,8 +807,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/members/{username}/role:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     put:
       tags: [Channels]
       operationId: setChannelMemberRole
@@ -748,8 +838,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/messages:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Channels]
       operationId: listChannelMessages
@@ -785,6 +879,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     post:
       tags: [Channels]
       operationId: postChannelMessage
@@ -815,8 +911,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/messages/around:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Channels]
       operationId: getChannelMessagesAround
@@ -846,8 +946,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/pins:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Channels]
       operationId: listChannelPins
@@ -870,8 +974,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/favourite:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     put:
       tags: [Channels]
       operationId: setChannelFavourite
@@ -900,8 +1008,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/read:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Channels]
       operationId: markChannelRead
@@ -916,8 +1028,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{channelId}/files:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Attachments & Files]
       operationId: listChannelFiles
@@ -948,11 +1064,15 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # MESSAGES
   # ===========================================================================
   /api/messages/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     patch:
       tags: [Messages]
       operationId: editChannelMessage
@@ -981,6 +1101,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     delete:
       tags: [Messages]
       operationId: deleteChannelMessage
@@ -997,8 +1119,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/messages/{id}/thread:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Messages]
       operationId: getChannelThread
@@ -1019,8 +1145,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/messages/{id}/replies:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Messages]
       operationId: replyInChannelThread
@@ -1051,8 +1181,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/messages/{id}/reactions:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Messages]
       operationId: addChannelMessageReaction
@@ -1083,8 +1217,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/messages/{id}/reactions/{emoji}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     delete:
       tags: [Messages]
       operationId: removeChannelMessageReaction
@@ -1104,8 +1242,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/messages/{id}/pin:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Messages]
       operationId: pinChannelMessage
@@ -1126,6 +1268,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     delete:
       tags: [Messages]
       operationId: unpinChannelMessage
@@ -1146,8 +1290,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/messages/{id}/forward:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Messages]
       operationId: forwardChannelMessage
@@ -1190,11 +1338,15 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # DIRECT MESSAGES & CONVERSATIONS
   # ===========================================================================
   /api/conversations:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Direct Messages]
       operationId: listConversations
@@ -1211,8 +1363,12 @@ paths:
                   $ref: '#/components/schemas/ConversationDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/direct:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Direct Messages]
       operationId: startDirectConversation
@@ -1237,8 +1393,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/group:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Direct Messages]
       operationId: createGroupConversation
@@ -1261,8 +1421,12 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/{id}/members:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Direct Messages]
       operationId: listConversationMembers
@@ -1285,6 +1449,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     post:
       tags: [Direct Messages]
       operationId: addGroupConversationMember
@@ -1313,8 +1479,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/{id}/leave:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Direct Messages]
       operationId: leaveConversation
@@ -1333,8 +1503,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/{id}/messages:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Direct Messages]
       operationId: listConversationMessages
@@ -1361,6 +1535,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     post:
       tags: [Direct Messages]
       operationId: sendConversationMessage
@@ -1391,8 +1567,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/{id}/read:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Direct Messages]
       operationId: markConversationRead
@@ -1409,8 +1589,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/messages/{messageId}/thread:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Direct Messages]
       operationId: getConversationThread
@@ -1431,8 +1615,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/messages/{messageId}/replies:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Direct Messages]
       operationId: replyInConversationThread
@@ -1463,8 +1651,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/messages/{messageId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     patch:
       tags: [Direct Messages]
       operationId: editConversationMessage
@@ -1493,11 +1685,13 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     delete:
       tags: [Direct Messages]
       operationId: deleteConversationMessage
       summary: Delete a direct message
-      description: Permanently deletes a DM message authored by the caller (or any message in a conversation the caller belongs to when holding live `ROLE_ADMIN` — never granted to API keys).
+      description: Permanently deletes a DM message authored by the caller (or any message in a conversation the caller belongs to when acting as a workspace administrator — never granted to API keys).
       parameters:
         - $ref: '#/components/parameters/MessageIdPath'
       responses:
@@ -1509,8 +1703,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/messages/{messageId}/reactions:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Direct Messages]
       operationId: addConversationMessageReaction
@@ -1541,8 +1739,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/messages/{messageId}/reactions/{emoji}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     delete:
       tags: [Direct Messages]
       operationId: removeConversationMessageReaction
@@ -1562,11 +1764,15 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # ATTACHMENTS & FILES
   # ===========================================================================
   /api/channels/{channelId}/attachments:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Attachments & Files]
       operationId: uploadChannelAttachment
@@ -1608,8 +1814,12 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '507':
           $ref: '#/components/responses/StorageUnavailable'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/attachments/{id}/download:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Attachments & Files]
       operationId: downloadChannelAttachment
@@ -1632,8 +1842,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/attachments/{id}/markdown:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Attachments & Files]
       operationId: previewChannelAttachmentMarkdown
@@ -1654,8 +1868,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/attachments/{id}/html:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Attachments & Files]
       operationId: previewChannelAttachmentHtml
@@ -1676,8 +1894,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/{conversationId}/attachments:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Attachments & Files]
       operationId: uploadConversationAttachment
@@ -1714,8 +1936,12 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '507':
           $ref: '#/components/responses/StorageUnavailable'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/{conversationId}/attachments/{attachmentId}/download:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Attachments & Files]
       operationId: downloadConversationAttachment
@@ -1745,8 +1971,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/{conversationId}/attachments/{attachmentId}/markdown:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Attachments & Files]
       operationId: previewConversationAttachmentMarkdown
@@ -1774,8 +2004,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/{conversationId}/attachments/{attachmentId}/html:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Attachments & Files]
       operationId: previewConversationAttachmentHtml
@@ -1803,8 +2037,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/files:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Attachments & Files]
       operationId: listMyFiles
@@ -1827,8 +2065,12 @@ paths:
                 $ref: '#/components/schemas/UserFilePage'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/files/{scope}/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     delete:
       tags: [Attachments & Files]
       operationId: deleteMyFile
@@ -1866,6 +2108,8 @@ paths:
   # SEARCH
   # ===========================================================================
   /api/search:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Search]
       operationId: searchMessages
@@ -1887,7 +2131,7 @@ paths:
           schema: { type: string }
         - name: scope
           in: query
-          description: Optional scope hint (`accessible`, `channel`, `conversation`, `all` — `all` searches every room including private channels and requires live `ROLE_ADMIN`)
+          description: Optional scope hint (`accessible`, `channel`, `conversation`, `all` — `all` searches every room including private channels and requires workspace administrator status)
           schema: { type: string, enum: [accessible, channel, conversation, all] }
         - name: limit
           in: query
@@ -1909,11 +2153,15 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # SAVED MESSAGES
   # ===========================================================================
   /api/saved:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Saved Messages]
       operationId: listSavedMessages
@@ -1937,8 +2185,12 @@ paths:
                   $ref: '#/components/schemas/SavedMessageDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/saved/ids:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Saved Messages]
       operationId: listSavedChannelMessageIds
@@ -1959,8 +2211,12 @@ paths:
                 items: { type: string }
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/saved/conversation-ids:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Saved Messages]
       operationId: listSavedConversationMessageIds
@@ -1981,8 +2237,12 @@ paths:
                 items: { type: string }
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/saved/messages/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     put:
       tags: [Saved Messages]
       operationId: saveChannelMessage
@@ -1999,6 +2259,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     delete:
       tags: [Saved Messages]
       operationId: unsaveChannelMessage
@@ -2011,8 +2273,12 @@ paths:
           description: Bookmark removed
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/saved/conversation-messages/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     put:
       tags: [Saved Messages]
       operationId: saveConversationMessage
@@ -2029,6 +2295,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     delete:
       tags: [Saved Messages]
       operationId: unsaveConversationMessage
@@ -2041,11 +2309,15 @@ paths:
           description: Bookmark removed
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # MENTIONS
   # ===========================================================================
   /api/mentions:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Mentions]
       operationId: listMentionInbox
@@ -2066,8 +2338,12 @@ paths:
                   $ref: '#/components/schemas/MentionInboxItemDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/mentions/count:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Mentions]
       operationId: getUnreadMentionCount
@@ -2084,8 +2360,12 @@ paths:
                   unread: { type: integer, format: int64 }
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/mentions/read-all:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Mentions]
       operationId: markAllMentionsRead
@@ -2102,8 +2382,12 @@ paths:
                   channelsMarkedRead: { type: integer }
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/mention-candidates:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Mentions]
       operationId: listMentionCandidates
@@ -2143,11 +2427,15 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # POLLS
   # ===========================================================================
   /api/polls/{pollId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Polls]
       operationId: getPoll
@@ -2168,8 +2456,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/polls/{pollId}/vote:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Polls]
       operationId: castPollVote
@@ -2198,6 +2490,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     delete:
       tags: [Polls]
       operationId: removePollVote
@@ -2218,11 +2512,15 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # USERS & AVATARS
   # ===========================================================================
   /api/users/{username}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Users]
       operationId: getUserProfile
@@ -2241,8 +2539,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/users/directory:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Users]
       operationId: searchUserDirectory
@@ -2271,8 +2573,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/users/{username}/avatar:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Users]
       operationId: getUserAvatar
@@ -2294,8 +2600,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/profile/avatar:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Users]
       operationId: uploadMyAvatar
@@ -2321,6 +2631,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     delete:
       tags: [Users]
       operationId: clearMyAvatar
@@ -2331,11 +2643,15 @@ paths:
           description: Avatar removed
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # PRESENCE
   # ===========================================================================
   /api/presence:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Presence]
       operationId: listPresence
@@ -2357,8 +2673,12 @@ paths:
                   $ref: '#/components/schemas/PresenceDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/presence/status:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Presence]
       operationId: setCustomStatus
@@ -2381,6 +2701,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     delete:
       tags: [Presence]
       operationId: clearCustomStatus
@@ -2395,8 +2717,12 @@ paths:
                 $ref: '#/components/schemas/PresenceDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/presence/kind:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     put:
       tags: [Presence]
       operationId: setPresenceKind
@@ -2419,6 +2745,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     delete:
       tags: [Presence]
       operationId: clearPresenceKind
@@ -2433,11 +2761,15 @@ paths:
                 $ref: '#/components/schemas/PresenceDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # NOTIFICATIONS
   # ===========================================================================
   /api/channels/{id}/notify:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Notifications]
       operationId: getChannelNotifyLevel
@@ -2456,6 +2788,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     put:
       tags: [Notifications]
       operationId: setChannelNotifyLevel
@@ -2482,8 +2816,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/conversations/{id}/notify:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Notifications]
       operationId: getConversationNotifyLevel
@@ -2502,6 +2840,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     put:
       tags: [Notifications]
       operationId: setConversationNotifyLevel
@@ -2528,8 +2868,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/profile/notify-default:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Notifications]
       operationId: getAccountChannelNotifyDefault
@@ -2544,6 +2888,8 @@ paths:
                 $ref: '#/components/schemas/NotifyLevelDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     put:
       tags: [Notifications]
       operationId: setAccountChannelNotifyDefault
@@ -2566,8 +2912,12 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/profile/notify-dm-default:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Notifications]
       operationId: getAccountDmNotifyDefault
@@ -2582,6 +2932,8 @@ paths:
                 $ref: '#/components/schemas/NotifyLevelDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     put:
       tags: [Notifications]
       operationId: setAccountDmNotifyDefault
@@ -2604,8 +2956,12 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/channels/{id}/email-notify:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Notifications]
       operationId: getChannelEmailNotify
@@ -2624,6 +2980,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     put:
       tags: [Notifications]
       operationId: setChannelEmailNotify
@@ -2650,8 +3008,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/profile/email-notify-default:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Notifications]
       operationId: getAccountEmailNotifyDefault
@@ -2666,6 +3028,8 @@ paths:
                 $ref: '#/components/schemas/EmailNotifyDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     put:
       tags: [Notifications]
       operationId: setAccountEmailNotifyDefault
@@ -2688,11 +3052,15 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # ONE-TIME SECRETS
   # ===========================================================================
   /api/secrets:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [One-Time Secrets]
       operationId: createOneTimeSecret
@@ -2717,6 +3085,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
     get:
       tags: [One-Time Secrets]
       operationId: listMySecrets
@@ -2735,8 +3105,12 @@ paths:
                 $ref: '#/components/schemas/SecretPage'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/secrets/{publicId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     delete:
       tags: [One-Time Secrets]
       operationId: revokeOneTimeSecret
@@ -2758,6 +3132,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/secrets/{publicId}/status:
     post:
@@ -2848,6 +3224,8 @@ paths:
   # CALLS
   # ===========================================================================
   /api/calls/ice:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Calls]
       operationId: getCallIceConfig
@@ -2862,11 +3240,15 @@ paths:
                 $ref: '#/components/schemas/IceConfigDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # MARKDOWN & PASTE
   # ===========================================================================
   /api/preview:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Markdown & Paste]
       operationId: previewMarkdown
@@ -2899,8 +3281,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/paste/markdown:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     post:
       tags: [Markdown & Paste]
       operationId: convertRichPasteToMarkdown
@@ -2931,8 +3317,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /api/link-previews/images/{key}:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [Attachments & Files]
       operationId: getLinkPreviewImage
@@ -2956,6 +3346,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   # ===========================================================================
   # SYSTEM & SESSION
@@ -2965,7 +3357,7 @@ paths:
       tags: [System & Session]
       operationId: getSessionStatus
       summary: Check whether the current session is authenticated (public)
-      description: Always answers `200 OK` (never redirects to OIDC login) with `{ authenticated, username }` so browser tabs can detect expired sessions cleanly.
+      description: Always answers `200 OK` (never redirects to OIDC login) with `{ authenticated, username }` (and in multi-tenant deployments `{ hasTenant, tenantSlug, admin }`) so browser tabs can detect expired sessions and cross-tab workspace switches cleanly.
       security: []
       responses:
         '200':
@@ -2977,13 +3369,18 @@ paths:
                 properties:
                   authenticated: { type: boolean }
                   username: { type: [string, "null"] }
+                  hasTenant: { type: boolean }
+                  tenantSlug: { type: [string, "null"] }
+                  admin: { type: boolean }
 
   /api/about:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
     get:
       tags: [System & Session]
       operationId: getAboutInfo
       summary: Get application build and license metadata
-      description: Returns application version, build time, and license metadata. Both `server` and `components` are populated only for callers holding live `ROLE_ADMIN` (and are `null` for non-admins).
+      description: Returns application version, build time, and license metadata. Both `server` and `components` are populated only for workspace administrators (and are `null` for non-admins and API keys).
       responses:
         '200':
           description: Build and component metadata
@@ -2993,13 +3390,15 @@ paths:
                 $ref: '#/components/schemas/AboutDto'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/TenantSwitched'
 
   /branding/logo:
     get:
       tags: [System & Session]
       operationId: getBrandingLogo
       summary: Fetch custom workspace logo (public)
-      description: Serves the configured custom workspace logo image, or redirects (`302 Found` to `/img/logo.svg`) when using the default built-in emblem.
+      description: 'Serves the configured custom workspace logo image, or redirects (`302 Found` to `/img/logo.svg`) when using the default built-in emblem. In multi-tenant deployments, per-tenant logos are served at `/branding/logo/{slug}` with `Cache-Control: private` to prevent cross-tenant proxy cache poisoning.'
       security: []
       parameters:
         - name: v
@@ -3026,7 +3425,7 @@ paths:
       tags: [System & Session]
       operationId: getHealth
       summary: Liveness and readiness health probe (public)
-      description: Spring Boot Actuator health endpoint for load balancers and systemd/container probes.
+      description: Application health endpoint (`/actuator/health`) for load balancers and systemd/container probes.
       security: []
       responses:
         '200':
@@ -3054,20 +3453,37 @@ components:
       bearerFormat: ichat_<base64url>
       description: |
         Personal API key created under **Profile → API keys & MCP** (1, 7, or 30 day lifetime).
-        Pass as `Authorization: Bearer ichat_...`. Carries `ROLE_API_KEY` only (never `ROLE_ADMIN`) and is
-        refused on `/api/profile/api-keys/**`, `/ws/**`, and `/admin/**`.
+        Pass as `Authorization: Bearer ichat_...`. In multi-tenant deployments, keys are permanently
+        bound to the single workspace in which they were created (`403 tenant_mismatch` if a
+        conflicting `X-Tenant` header is sent). Carries non-admin permissions only and is refused on
+        `/api/profile/api-keys/**`, `/ws/**`, and `/admin/**`.
     KeycloakJwt:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: Stateless OAuth2/OIDC bearer JWT issued by Keycloak.
+      description: |
+        Stateless OAuth2/OIDC bearer JWT issued by Keycloak. In multi-tenant deployments, single-org
+        tokens auto-select their workspace; multi-org tokens (`scope=organization:*`) select the
+        target workspace via the `X-Tenant` header (or custom-domain `Host` header).
     SessionCookie:
       type: apiKey
       in: cookie
       name: JSESSIONID
-      description: Browser OIDC session cookie (`SameSite=Strict`). Mutating requests also require the `X-XSRF-TOKEN` header matching the `XSRF-TOKEN` cookie.
+      description: Browser OIDC session cookie (`JSESSIONID` on Spring Boot, `SESSION` on Micronaut; `SameSite=Strict`). Mutating requests also require the `X-XSRF-TOKEN` header matching the `XSRF-TOKEN` cookie. In multi-tenant deployments, browser scripts also attach `X-Tenant` as a stale-tab guard.
 
   parameters:
+    TenantHeader:
+      name: X-Tenant
+      in: header
+      required: false
+      description: |
+        Optional target workspace slug for multi-tenant deployments (e.g. `acme`).
+        - **Multi-org Bearer JWT (`scope=organization:*`):** Required unless the request targets a tenant's custom domain (`Host` / `X-Forwarded-Host`) or the token contains exactly one organization (`scope=organization:<alias>`). Missing with 2+ orgs → `400 tenant_required`; unknown/unauthorized org → `403 tenant_access_denied`.
+        - **Personal API Key (`ichat_...`):** Optional; keys are strictly bound to one workspace and a conflicting `X-Tenant` value returns `403 tenant_mismatch`.
+        - **Browser OIDC session:** Attached automatically by web clients as a stale-tab guard; mismatches against the session's active workspace return `409 tenant_switched`.
+      schema:
+        type: string
+        example: acme
     IdPath:
       name: id
       in: path
@@ -3127,7 +3543,7 @@ components:
 
   responses:
     BadRequest:
-      description: Validation error or invalid request parameters
+      description: 'Validation error, invalid request parameters, or missing `X-Tenant` header for a multi-org caller (`code: "tenant_required"`)'
       content:
         application/json:
           schema:
@@ -3142,7 +3558,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
     Forbidden:
-      description: 'Insufficient permissions, endpoint disallowed for API keys, or account suspended (`code: "account_suspended"`)'
+      description: 'Insufficient permissions, endpoint disallowed for API keys, account suspended (`code: "account_suspended"`), or multi-tenant access denial (`code: "no_organization"`, `"tenant_access_denied"`, `"tenant_mismatch"`, or `"tenant_disabled"`)'
       content:
         application/json:
           schema:
@@ -3154,11 +3570,34 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
     Conflict:
-      description: Conflicting resource state (e.g. duplicate channel slug or non-deletable file)
+      description: 'Conflicting resource state (e.g. duplicate channel slug, non-deletable file, or stale browser tab after switching workspaces: `code: "tenant_switched"`)'
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ErrorEnvelope'
+            anyOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  code: { type: string, example: tenant_switched }
+                  activeTenant: { type: string, example: globex }
+                  error: { type: string, example: "Active workspace changed to 'globex'; please reload." }
+    TenantSwitched:
+      description: 'Stale browser tab: the `X-Tenant` header disagrees with the session active workspace (`code: "tenant_switched"`). Reload the tab before retrying.'
+      headers:
+        Cache-Control:
+          schema: { type: string, example: no-store }
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              code: { type: string, example: tenant_switched }
+              activeTenant: { type: string, example: globex }
+              error: { type: string, example: "Active workspace changed to 'globex'; please reload." }
+          example:
+            code: tenant_switched
+            activeTenant: globex
+            error: "Active workspace changed to 'globex'; please reload."
     PayloadTooLarge:
       description: Upload exceeds per-file cap (`upload_too_large`) or account storage quota (`storage_quota_exceeded`)
       content:

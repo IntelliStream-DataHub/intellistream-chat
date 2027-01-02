@@ -37,11 +37,12 @@ Flyway creates the schema on first start. No manual DDL.
 
 ## 2. Keycloak
 
-Install Keycloak 26 under `/opt/keycloak` — Keycloak needs Java 21+, so the Java 25 install this
-guide already assumes is fine:
+Install Keycloak 26.8+ under `/opt/keycloak` (26.8+ is required for Organization Groups in the
+bundled `keycloak/realm.json`) — Keycloak needs Java 21+, so the Java 25 install this guide
+already assumes is fine:
 
 ```bash
-KC_VERSION=26.0.5
+KC_VERSION=26.8.0
 curl -L https://github.com/keycloak/keycloak/releases/download/${KC_VERSION}/keycloak-${KC_VERSION}.tar.gz \
   | tar -xz -C /opt --transform 's|^keycloak-'"${KC_VERSION}"'|keycloak|'
 ```
@@ -56,8 +57,14 @@ Then either import the bundled realm, or build it by hand.
 ```
 
 Then **regenerate the client secret** — the one in the repo is a public dev value:
-admin console → `ichat-realm` → Clients → `ichat-client` → Credentials → Regenerate. Delete the
-demo users `alice` and `bob` too.
+admin console → `ichat-realm` → Clients → `ichat-client` → Credentials → Regenerate. **Delete all
+four seeded demo users** (`alice`, `bob`, `carol`, and `outsider`) and the two demo organizations
+(`acme` and `globex`) before exposing the realm:
+
+- `alice` (`alice`/`alice`): `/workspace-admins` in `acme`, `/members` in `globex` (also holds legacy `ichat-admin` for single-tenant Spring Boot)
+- `bob` (`bob`/`bob`): `/members` in `acme`
+- `carol` (`carol`/`carol`): `/workspace-admins` in `globex`
+- `outsider` (`outsider`/`outsider`): 0 organizations (fail-closed demo account)
 
 ### Or build it by hand
 
@@ -183,10 +190,10 @@ account is created in `ichat-realm`, added as a member of the organisation, and 
 in **default-roles-ichat-realm** — so keep `ichat-user` in that set, and never `ichat-admin`. From
 the app's point of view a brokered account is just another user.
 
-**Roles for brokered accounts.** Membership of an organisation grants nothing — Keycloak
-Organizations has no per-organisation roles — and the IdP's own roles and groups do not cross the
-broker on their own. So `ichat-admin` is either granted by hand as before (**Users → Role
-mappings**), or delegated to the organisation's directory with a mapper on the provider:
+**Roles for brokered accounts.** In the single-tenant Spring Boot runtime, membership of an
+organisation grants nothing on its own and the IdP's own roles and groups do not cross the broker
+automatically, so `ichat-admin` is either granted by hand as before (**Users → Role mappings**),
+or delegated to the organisation's directory with a mapper on the provider:
 Identity providers → the provider → **Mappers → Add mapper**, type **Advanced Claim to Role**
 (SAML: *Advanced Attribute to Role*), the claim and value the IdP sends for its admins (an Entra
 group id in `groups`, an Okta group name — or, when the upstream is another Keycloak realm that
@@ -197,6 +204,14 @@ stay an administrator here forever; Force re-evaluates on every login and takes 
 the claim no longer matches. Never put `ichat-admin` in a *Hardcoded Role* mapper — that makes
 the whole company administrators. A *Hardcoded Role* mapper is fine for `ichat-user`, or a marker
 role of your own, if you would rather not rely on the realm's default set.
+
+> **Multi-tenant Micronaut runtime (`:micronaut`):** On Keycloak 26.8+, per-workspace admin access
+> is granted via **Organization Groups** (`/workspace-admins`, configurable via
+> `ICHAT_ORG_ADMIN_GROUP`) rather than the realm-wide `ichat-admin` role, using both
+> `oidc-organization-membership-mapper` (`addOrganizationId=true`) and
+> `oidc-organization-group-membership-mapper` on the `organization` scope with
+> `scope=organization:*`. See [`UPGRADING-MICRONAUT.md`](UPGRADING-MICRONAUT.md#configuring-keycloak-268-organizations--organization-groups)
+> for the full single-realm multi-tenant setup.
 
 Two things worth knowing:
 

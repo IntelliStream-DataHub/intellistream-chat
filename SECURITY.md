@@ -43,11 +43,67 @@ development but **must** be changed before exposing an instance:
 - **Rotate the bundled Keycloak client secret.** `keycloak/realm.json` ships a well-known
   dev secret. Regenerate it in Keycloak and supply the new value via `KEYCLOAK_CLIENT_SECRET`
   (the app fails fast if it's unset in the `prod` profile).
-- **Remove the demo users** (`alice`, `bob`) and the `admin/admin` Keycloak bootstrap account.
+- **Remove the demo users and demo organizations.** `keycloak/realm.json` seeds four demo
+  accounts — `alice` (admin in `acme`, member in `globex`), `bob` (member in `acme`), `carol`
+  (admin in `globex`), and `outsider` (0 organizations, fail-closed demo) — plus the `acme` and
+  `globex` demo organizations. Delete all four demo users, remove the demo organizations, and
+  disable or replace the `admin/admin` Keycloak bootstrap account before exposing an instance.
 - **Terminate TLS in front of the app** and keep it bound to loopback (`SERVER_ADDRESS=127.0.0.1`)
   behind the proxy — see [`frontend.md`](frontend.md). The app trusts `X-Forwarded-*` from its upstream.
 - **Set a concrete upload body cap** at the edge (`client_max_body_size`) — workspace admins have
   no application-side upload ceiling.
 - **Back up** the database and the `data/` directory (attachments, avatars, Lucene index).
 
-See `README.md` and `QUICKSTART-MANUAL.md` for the full production checklist.
+## Multi-tenant security boundaries (`:micronaut`)
+
+When running the multi-tenant Micronaut runtime (`:micronaut`), tenant isolation is enforced across
+authentication, HTTP/WebSocket routing, database foreign keys, search, caching, and moderation:
+
+- **Single-realm Keycloak Organizations & Organization Groups:** Workspace membership and
+  workspace administrator rights are derived exclusively from Keycloak 26.8+ `organization` claims
+  (`oidc-organization-membership-mapper` with `addOrganizationId=true` plus
+  `oidc-organization-group-membership-mapper`, requested via `scope=organization:*`).
+  - Authenticated principals belonging to zero enabled organizations **fail closed** (`303
+    /no-workspace` in browsers, `403 no_organization` on `/api/**`, `/mcp`, and `/ws` HTTP
+    upgrades, with WebSocket close `1008` as an endpoint backstop).
+  - `/admin` access requires membership in the active organization's admin group
+    (`ICHAT_ORG_ADMIN_GROUP`, default `/workspace-admins`). Realm-wide `ichat-admin` does **not**
+    grant cross-tenant `/admin` access in Micronaut.
+  - Browser sessions periodically refresh organization claims via back-channel OIDC refresh on
+    active HTTP requests (`ICHAT_OIDC_ORG_REFRESH_INTERVAL`, default `5m`), automatically demoting
+    removed admins and tearing down WebSocket sessions and personal API keys in any dropped
+    workspace. Because refresh runs on active browser requests — and personal API keys do not
+    re-check Keycloak organization membership per request — an idle WebSocket or API-key-only
+    client is not cut off within that interval by a Keycloak-only removal. For immediate
+    offboarding of regular members, **suspend the user in `/admin`**. For a departing workspace
+    administrator whose stored `users.admin` flag is still `true` (because they have not made a
+    subsequent browser or JWT request after leaving `/workspace-admins`), `/admin` refuses
+    suspension until `users.admin` is cleared; operators requiring immediate API-key revocation
+    should revoke their rows in `api_keys` (and clear `users.admin = false` before suspending in
+    `/admin`).
+- **Per-tenant personal API keys:** Personal API keys (`ichat_...`) are bound to a single
+  `(tenant_id, user_id)` at creation, never carry admin privileges, and reject any conflicting
+  `X-Tenant` header with `403 tenant_mismatch`.
+- **Stale-tab protection (`409 tenant_switched`):** Browser API calls and uploads attach
+  `X-Tenant` matching the workspace rendered in that tab. If another tab switches the session's
+  active workspace (`POST /workspaces/switch`), requests from the stale tab are rejected with
+  `409 Conflict` (`{"code":"tenant_switched"}`) rather than mutating the newly selected workspace,
+  and admin POST forms similarly validate `expectedTenant`.
+- **Per-tenant branding & cache safety:** Custom workspace logos are stored under
+  `{brandingDir}/{tenantId}/` and served at `/branding/logo/{slug}` with `Cache-Control: private`
+  (never `public`) so reverse proxies and shared CDNs cannot serve one tenant's logo to another.
+- **Tenant-local user suspension:** Suspending a user in `/admin` marks only that tenant's
+  `users` row (`suspended_at`), disconnects that tenant's WebSocket sessions (`1008`), and revokes
+  that tenant's API keys — without disabling the user's realm-wide Keycloak account or affecting
+  their access to unrelated customer workspaces.
+- **Defense-in-depth data & real-time partitioning:** Composite `(tenant_id, <fk>)` foreign keys
+  on core and child tables (`users`, `channels`, `channel_members`, `messages`, `conversations`,
+  `api_keys`, etc.) enforce same-tenant ownership in PostgreSQL (leaf join tables such as
+  `message_reactions` and `poll_votes` inherit isolation through their tenant-scoped parent rows
+  and service guards); Lucene enforces an unconditional `tenant_id` `FILTER` clause on every
+  query; `ChannelService` checks `tenant_id` before the `PUBLIC` channel read short-circuit; and
+  `WsHub` partitions presence broadcasts by `tenantId` and routes alerts, calls, and subscription
+  revocations by tenant-scoped `userId`.
+
+See `README.md`, `QUICKSTART-MANUAL.md`, and `UPGRADING-MICRONAUT.md` for the full production
+checklist.
