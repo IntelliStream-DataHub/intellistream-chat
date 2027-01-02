@@ -204,16 +204,28 @@ class Phase8OperationalIT {
                         assertThat(cookie.toLowerCase()).contains("secure"));
 
                 // 4d. HAProxy-style proxy (X-Forwarded-Proto: https, NO X-Forwarded-Host) falls back to Host
-                //     and multi-hop comma-separated X-Forwarded-* takes the first (client-facing) hop
+                //     and multi-hop comma-separated X-Forwarded-* takes the rightmost (proxy-appended) hop
                 HttpResponse<String> haproxyOauth = noRedirect.send(
                         HttpRequest.newBuilder(URI.create(base + "/oauth2/authorization/keycloak"))
-                                .header("X-Forwarded-Proto", "https, http")
+                                .header("X-Forwarded-Proto", "http, https")
                                 .GET().build(),
                         HttpResponse.BodyHandlers.ofString());
                 assertThat(haproxyOauth.statusCode()).isIn(302, 303);
                 String haproxyLoc = haproxyOauth.headers().firstValue(HttpHeaders.LOCATION).orElse("");
                 assertThat(haproxyLoc)
                         .contains("redirect_uri=https%3A%2F%2F127.0.0.1%3A" + server.getPort()
+                                + "%2Flogin%2Foauth2%2Fcode%2Fkeycloak");
+
+                // Client-injected leftmost https cannot override proxy-appended rightmost http
+                HttpResponse<String> spoofedLeftProto = noRedirect.send(
+                        HttpRequest.newBuilder(URI.create(base + "/oauth2/authorization/keycloak"))
+                                .header("X-Forwarded-Proto", "https, http")
+                                .GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(spoofedLeftProto.statusCode()).isIn(302, 303);
+                String spoofedLoc = spoofedLeftProto.headers().firstValue(HttpHeaders.LOCATION).orElse("");
+                assertThat(spoofedLoc)
+                        .contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A" + server.getPort()
                                 + "%2Flogin%2Foauth2%2Fcode%2Fkeycloak");
             }
         } finally {

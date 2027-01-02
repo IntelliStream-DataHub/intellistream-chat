@@ -405,18 +405,31 @@ class VaultAndReplicaUnitTest {
         when(haproxyReq.getUri()).thenReturn(java.net.URI.create("/oauth2/authorization/keycloak"));
         assertThat(resolver.resolve(haproxyReq)).isEqualTo("https://haproxy.example.com");
 
-        // 3. Multi-hop comma-separated X-Forwarded-* headers + non-default port
+        // 3. Multi-hop comma-separated X-Forwarded-* headers: rightmost (proxy-appended) hop wins
+        //    so a client-injected leftmost value cannot spoof scheme/host/port.
         HttpRequest<?> multiHopReq = mock(HttpRequest.class);
         HttpHeaders multiHopHeaders = new SimpleHttpRequest<>(io.micronaut.http.HttpMethod.GET, "/", null)
                 .header("Host", "127.0.0.1:8080")
-                .header("X-Forwarded-Proto", "https, http")
-                .header("X-Forwarded-Host", "edge.example.com, internal.lan")
-                .header("X-Forwarded-Port", "8443, 8080")
+                .header("X-Forwarded-Proto", "http, https")
+                .header("X-Forwarded-Host", "spoofed.evil, edge.example.com")
+                .header("X-Forwarded-Port", "80, 8443")
                 .getHeaders();
         when(multiHopReq.getRemoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 54323));
         when(multiHopReq.getHeaders()).thenReturn(multiHopHeaders);
         when(multiHopReq.getUri()).thenReturn(java.net.URI.create("/oauth2/authorization/keycloak"));
         assertThat(resolver.resolve(multiHopReq)).isEqualTo("https://edge.example.com:8443");
+
+        HttpRequest<?> spoofedLeftHopReq = mock(HttpRequest.class);
+        HttpHeaders spoofedLeftHopHeaders = new SimpleHttpRequest<>(io.micronaut.http.HttpMethod.GET, "/", null)
+                .header("Host", "127.0.0.1:8080")
+                .header("X-Forwarded-Proto", "https, http")
+                .header("X-Forwarded-Host", "evil.example.com, internal.lan")
+                .header("X-Forwarded-Port", "8443, 8080")
+                .getHeaders();
+        when(spoofedLeftHopReq.getRemoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 54323));
+        when(spoofedLeftHopReq.getHeaders()).thenReturn(spoofedLeftHopHeaders);
+        when(spoofedLeftHopReq.getUri()).thenReturn(java.net.URI.create("/oauth2/authorization/keycloak"));
+        assertThat(resolver.resolve(spoofedLeftHopReq)).isEqualTo("http://internal.lan:8080");
 
         // 4. Bracketed IPv6 host with embedded port + matching X-Forwarded-Port must not double port
         HttpRequest<?> ipv6Req = mock(HttpRequest.class);
@@ -503,19 +516,31 @@ class VaultAndReplicaUnitTest {
         when(activeSession.isExpired()).thenReturn(false);
         when(activeSession.getId()).thenReturn("sess-123");
 
-        // Trusted loopback proxy with multi-hop X-Forwarded-Proto: https, http -> Secure=true
+        // Trusted loopback proxy with multi-hop X-Forwarded-Proto: http, https -> rightmost hop wins -> Secure=true
         HttpRequest<?> trustedHttps = mock(HttpRequest.class);
         when(trustedHttps.isSecure()).thenReturn(false);
         when(trustedHttps.getRemoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 12345));
         when(trustedHttps.getHeaders()).thenReturn(
                 new SimpleHttpRequest<>(io.micronaut.http.HttpMethod.GET, "/", null)
-                        .header("X-Forwarded-Proto", "https, http")
+                        .header("X-Forwarded-Proto", "http, https")
                         .getHeaders());
         MutableHttpResponse<String> trustedResp = HttpResponse.ok("ok");
         strategy.encodeId(trustedHttps, trustedResp, activeSession);
         String trustedCookie = trustedResp.getHeaders().get(HttpHeaders.SET_COOKIE);
         assertThat(trustedCookie).contains("SESSION=").containsIgnoringCase("httponly")
                 .contains("SameSite=Strict").contains("Secure");
+
+        // Trusted loopback proxy with client-spoofed leftmost https and proxy-appended rightmost http -> Secure NOT set
+        HttpRequest<?> spoofedHttps = mock(HttpRequest.class);
+        when(spoofedHttps.isSecure()).thenReturn(false);
+        when(spoofedHttps.getRemoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 12345));
+        when(spoofedHttps.getHeaders()).thenReturn(
+                new SimpleHttpRequest<>(io.micronaut.http.HttpMethod.GET, "/", null)
+                        .header("X-Forwarded-Proto", "https, http")
+                        .getHeaders());
+        MutableHttpResponse<String> spoofedResp = HttpResponse.ok("ok");
+        strategy.encodeId(spoofedHttps, spoofedResp, activeSession);
+        assertThat(spoofedResp.getHeaders().get(HttpHeaders.SET_COOKIE)).doesNotContain("Secure");
 
         // Untrusted public peer spoofing X-Forwarded-Proto: https -> Secure NOT set
         HttpRequest<?> untrustedSpoof = mock(HttpRequest.class);
@@ -544,13 +569,13 @@ class VaultAndReplicaUnitTest {
     void securityHeadersFilterHardensCookiesForMultiHopTrustedProxyAndIgnoresUntrustedPeer() {
         var filter = new SecurityHeadersFilter("https://auth.example.com/realms/ichat-realm");
 
-        // Trusted proxy with comma-separated X-Forwarded-Proto -> HSTS + Secure appended to Set-Cookie
+        // Trusted proxy with comma-separated X-Forwarded-Proto (rightmost hop is https) -> HSTS + Secure appended
         HttpRequest<?> trustedReq = mock(HttpRequest.class);
         when(trustedReq.isSecure()).thenReturn(false);
         when(trustedReq.getRemoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 55555));
         when(trustedReq.getHeaders()).thenReturn(
                 new SimpleHttpRequest<>(io.micronaut.http.HttpMethod.GET, "/", null)
-                        .header("X-Forwarded-Proto", "https, http")
+                        .header("X-Forwarded-Proto", "http, https")
                         .getHeaders());
         MutableHttpResponse<String> trustedResp = HttpResponse.ok("ok")
                 .cookie(Cookie.of("OAUTH2_STATE", "abc").httpOnly(true));
@@ -559,6 +584,21 @@ class VaultAndReplicaUnitTest {
                 .isEqualTo("max-age=31536000; includeSubDomains");
         assertThat(trustedResp.getHeaders().getAll(HttpHeaders.SET_COOKIE))
                 .singleElement().asString().contains("OAUTH2_STATE=abc").contains("Secure");
+
+        // Trusted proxy where rightmost hop is http (leftmost https was client-injected) -> no HSTS, no Secure
+        HttpRequest<?> downgradedReq = mock(HttpRequest.class);
+        when(downgradedReq.isSecure()).thenReturn(false);
+        when(downgradedReq.getRemoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 55555));
+        when(downgradedReq.getHeaders()).thenReturn(
+                new SimpleHttpRequest<>(io.micronaut.http.HttpMethod.GET, "/", null)
+                        .header("X-Forwarded-Proto", "https, http")
+                        .getHeaders());
+        MutableHttpResponse<String> downgradedResp = HttpResponse.ok("ok")
+                .cookie(Cookie.of("OAUTH2_STATE", "abc").httpOnly(true));
+        filter.addSecurityHeaders(downgradedReq, downgradedResp);
+        assertThat(downgradedResp.getHeaders().get("Strict-Transport-Security")).isNull();
+        assertThat(downgradedResp.getHeaders().getAll(HttpHeaders.SET_COOKIE))
+                .singleElement().asString().contains("OAUTH2_STATE=abc").doesNotContain("Secure");
 
         // Untrusted public peer spoofing X-Forwarded-Proto: https -> no HSTS, no Secure appended
         HttpRequest<?> publicReq = mock(HttpRequest.class);

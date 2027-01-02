@@ -138,9 +138,9 @@ public class ChannelService {
                 .orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + id));
     }
 
-    /** Cached channel lookup for messaging hot paths (WebSocket send / typing). */
+    /** Cached channel lookup for messaging hot paths (WebSocket send / typing). Reads from primary DB on cache miss. */
     public Channel requireByIdForMessaging(Long id) {
-        return accessCache.channel(id, channelId -> txManager.executeRead(status ->
+        return accessCache.channel(id, channelId -> txManager.executeWrite(status ->
                 channelRepository.findById(channelId)
                         .orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + channelId))));
     }

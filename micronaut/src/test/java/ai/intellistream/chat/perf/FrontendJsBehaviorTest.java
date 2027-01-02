@@ -381,6 +381,83 @@ class FrontendJsBehaviorTest {
                 assert.equal(bcEnv.appended.length, 1, 'Stale tab must show banner once /api/session reports globex');
                 assert.equal(bcEnv.appended[0].id, 'session-lost');
 
+                // 4d. session-watch.js 403 account_suspended via check() (multi-tenant: Switch workspace + Reload)
+                const suspCheckEnv = makeSessionEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme', 'me-tenant-name': 'Acme Corp' },
+                  async () => ({
+                    ok: false,
+                    status: 403,
+                    json: async () => ({ code: 'account_suspended', message: 'Suspended' }),
+                  })
+                );
+                const suspCheckResult = await suspCheckEnv.win.ChatSession.check();
+                assert.equal(suspCheckResult, false);
+                assert.equal(suspCheckEnv.bodyClasses.has('has-session-lost'), true);
+                assert.equal(suspCheckEnv.windowEvents.some((e) => e.type === 'chat:signed-out'), true);
+                assert.equal(suspCheckEnv.appended.length, 1);
+                assert.equal(suspCheckEnv.appended[0].id, 'session-lost');
+                assert.equal(suspCheckEnv.appended[0].getAttribute('data-reason'), 'suspended');
+                assert.equal(suspCheckEnv.appended[0]._children.length, 3, 'Multi-tenant suspended banner has text + Switch workspace + Reload');
+                assert.equal(suspCheckEnv.appended[0]._children[1].textContent, 'Switch workspace');
+                assert.equal(suspCheckEnv.appended[0]._children[2].textContent, 'Reload');
+                suspCheckEnv.appended[0]._children[1].click();
+                assert.equal(suspCheckEnv.getNavigatedTo(), '/workspaces');
+                suspCheckEnv.appended[0]._children[2].click();
+                assert.equal(suspCheckEnv.getNavigatedTo(), '<reload>');
+
+                // 4e. session-watch.js 403 account_suspended via wrapped window.fetch (via res.clone())
+                const suspFetchEnv = makeSessionEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme', 'me-tenant-name': 'Acme Corp' },
+                  async () => {
+                    const payload = { code: 'account_suspended' };
+                    return {
+                      ok: false,
+                      status: 403,
+                      clone() { return { json: async () => payload }; },
+                      json: async () => payload,
+                    };
+                  }
+                );
+                await suspFetchEnv.win.fetch('/api/channels/1/messages');
+                await new Promise((r) => setImmediate(r));
+                assert.equal(suspFetchEnv.appended.length, 1);
+                assert.equal(suspFetchEnv.appended[0].getAttribute('data-reason'), 'suspended');
+                assert.equal(suspFetchEnv.windowEvents.some((e) => e.type === 'chat:signed-out'), true);
+
+                // 4f. session-watch.js single-tenant fallback on 403 account_suspended (Reload only, no Switch workspace)
+                const suspSingleEnv = makeSessionEnv(
+                  { 'me-username': 'alice' },
+                  async () => ({
+                    ok: false,
+                    status: 403,
+                    json: async () => ({ code: 'account_suspended' }),
+                  })
+                );
+                assert.equal(await suspSingleEnv.win.ChatSession.check(), false);
+                assert.equal(suspSingleEnv.appended.length, 1);
+                assert.equal(suspSingleEnv.appended[0].getAttribute('data-reason'), 'suspended');
+                assert.equal(suspSingleEnv.appended[0]._children.length, 2, 'Single-tenant suspended banner has text + Reload only');
+                assert.equal(suspSingleEnv.appended[0]._children[1].textContent, 'Reload');
+
+                // 4g. Non-suspension 403 (e.g. forbidden channel) must NOT lock the tab or show suspended banner
+                const nonSuspEnv = makeSessionEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme', 'me-tenant-name': 'Acme Corp' },
+                  async () => {
+                    const payload = { code: 'forbidden', message: 'Not a member' };
+                    return {
+                      ok: false,
+                      status: 403,
+                      clone() { return { json: async () => payload }; },
+                      json: async () => payload,
+                    };
+                  }
+                );
+                assert.equal(await nonSuspEnv.win.ChatSession.check(), null);
+                await nonSuspEnv.win.fetch('/api/channels/99/messages');
+                await new Promise((r) => setImmediate(r));
+                assert.equal(nonSuspEnv.appended.length, 0, 'Non-suspension 403 must not show session-lost banner');
+                assert.equal(nonSuspEnv.windowEvents.length, 0);
+
                 // 5. Test shared-stomp.js multi-tenant partitioning (?tenant= query, SharedWorker name
                 //    ichat-ws-v3:<slug>:<username>, ownerKey, and BroadcastChannel tenant-switch teardown)
                 const sharedStompSrc = fs.readFileSync('src/main/resources/static/js/shared-stomp.js', 'utf8');

@@ -24,6 +24,7 @@ import ai.intellistream.chat.security.AccessDeniedException;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.UnauthenticatedException;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpMethod;
 import io.micronaut.http.HttpRequest;
@@ -469,6 +470,78 @@ class WsInboundGateAndHubTest {
         assertThat(sharedJs).contains("heartbeatStrategy").contains("new Worker(")
                 .contains("missedPongs = 0").contains("startHeartbeat(socket)");
         assertThat(workerJs).contains("missedPongs = 0").contains("(ws || wantActive)");
+    }
+
+    @Test
+    void bearerAndApiKeySocketsHardExpireWithZeroGraceWhileBrowserOidcSocketsRevalidateInPlace() {
+        var hub = new WsHub(JsonMapper.createDefault());
+        var authorizer = mock(WsRoomAuthorizer.class);
+        var gate = new WsInboundGate(hub, authorizer, new RateLimiter(false),
+                new SuspensionRegistry(null, null), List.of());
+
+        long now = System.currentTimeMillis();
+
+        // 1. Bearer JWT / API-key socket (httpSessionId == null) hard-expires at exact deadline with zero grace
+        WebSocketSession bearerSession = mock(WebSocketSession.class);
+        when(bearerSession.getId()).thenReturn("s-bearer-exp");
+        when(bearerSession.isOpen()).thenReturn(true);
+        var bearerClient = new WsClient(bearerSession, null, Tenant.DEFAULT_TENANT_ID, "default",
+                userWithId(90L, "jwtuser"), Instant.now(), now - 1L, null);
+        hub.register(bearerClient);
+
+        assertThat(hub.isPastHardExpiry(bearerClient, now)).isTrue();
+        assertThatThrownBy(() -> gate.handleSubscribe(
+                bearerClient, new WsFrame("sub", "q1", "/topic/presence", null, null, null)))
+                .isInstanceOf(UnauthenticatedException.class);
+        verify(bearerSession).close(WsHub.TOKEN_EXPIRED_CLOSE);
+        assertThat(hub.liveSessionCount()).isZero();
+
+        // 2. API-key socket hard-expires during sweepReadIdleClients with 1008 token_expired
+        WebSocketSession apiKeySession = mock(WebSocketSession.class);
+        when(apiKeySession.getId()).thenReturn("s-apikey-exp");
+        when(apiKeySession.isOpen()).thenReturn(true);
+        var apiKeyClient = new WsClient(apiKeySession, null, Tenant.DEFAULT_TENANT_ID, "default",
+                userWithId(91L, "apikeyuser"), Instant.now(), now + 5_000L, null);
+        hub.register(apiKeyClient);
+        assertThat(hub.sweepReadIdleClients(apiKeyClient.lastInboundNano(), now + 4_999L)).isZero();
+        assertThat(hub.liveSessionCount()).isEqualTo(1);
+        assertThat(hub.sweepReadIdleClients(apiKeyClient.lastInboundNano(), now + 5_000L)).isEqualTo(1);
+        verify(apiKeySession).close(WsHub.TOKEN_EXPIRED_CLOSE);
+        assertThat(hub.liveSessionCount()).isZero();
+
+        // 3. Browser OIDC socket (httpSessionId != null) revalidates in place ahead of expiry without dropping
+        AtomicInteger revalidationCalls = new AtomicInteger();
+        hub.setSessionRevalidator(client -> {
+            revalidationCalls.incrementAndGet();
+            client.extendExpiry(now + 600_000L);
+            client.finishRevalidation();
+        });
+        WebSocketSession browserSession = mock(WebSocketSession.class);
+        when(browserSession.getId()).thenReturn("s-browser-ok");
+        when(browserSession.isOpen()).thenReturn(true);
+        var browserClient = new WsClient(browserSession, null, Tenant.DEFAULT_TENANT_ID, "default",
+                userWithId(92L, "browseruser"), Instant.now(), now + 10_000L, "http-sess-1");
+        hub.register(browserClient);
+
+        // Within 30s lead window -> revalidation runs and extends lease; socket is NOT closed
+        assertThat(hub.isPastHardExpiry(browserClient, now + 10_000L)).isFalse();
+        assertThat(hub.sweepReadIdleClients(browserClient.lastInboundNano(), now)).isZero();
+        assertThat(revalidationCalls.get()).isEqualTo(1);
+        assertThat(browserClient.expiresAtEpochMs()).isEqualTo(now + 600_000L);
+        assertThat(hub.liveSessionCount()).isEqualTo(1);
+        verify(browserSession, never()).close(any());
+
+        // 4. Browser OIDC socket whose revalidator fails to extend past REVALIDATION_GRACE_MS is hard-closed
+        hub.setSessionRevalidator(WsClient::finishRevalidation);
+        WebSocketSession browserStaleSession = mock(WebSocketSession.class);
+        when(browserStaleSession.getId()).thenReturn("s-browser-stale");
+        when(browserStaleSession.isOpen()).thenReturn(true);
+        var browserStale = new WsClient(browserStaleSession, null, Tenant.DEFAULT_TENANT_ID, "default",
+                userWithId(93L, "staleuser"), Instant.now(), now, "http-sess-2");
+        hub.register(browserStale);
+        assertThat(hub.sweepReadIdleClients(browserStale.lastInboundNano(), now + WsHub.REVALIDATION_GRACE_MS))
+                .isEqualTo(1);
+        verify(browserStaleSession).close(WsHub.TOKEN_EXPIRED_CLOSE);
     }
 
     private static HttpRequest<?> upgradeReq(InetAddress peer, String host, String origin,

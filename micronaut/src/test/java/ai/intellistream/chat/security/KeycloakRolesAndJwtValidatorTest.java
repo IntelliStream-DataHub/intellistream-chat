@@ -59,6 +59,8 @@ class KeycloakRolesAndJwtValidatorTest {
 
     private static Claims claims(Object azp, Object aud) {
         Claims c = mock(Claims.class);
+        when(c.get("iss")).thenReturn("http://localhost:8081/realms/ichat-realm");
+        when(c.get("sub")).thenReturn("sub-alice");
         when(c.get("azp")).thenReturn(azp);
         when(c.get("aud")).thenReturn(aud);
         return c;
