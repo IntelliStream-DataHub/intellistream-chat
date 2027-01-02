@@ -167,55 +167,61 @@ public class HomeController {
                                                      TenantContext tenant,
                                                      HttpRequest<?> request) {
         var me = currentUser.resolve(auth, tenant);
-        var model = new HashMap<String, Object>();
-        timeFormats.into(model, me, request);
         var channel = channelService.requireById(me.tenantId(), id);
         var membershipOpt = channelService.membership(channel, me);
         boolean member = membershipOpt.isPresent();
+        if (!member && channel.type() == ChannelType.PRIVATE) {
+            // Return 404 identical to nonexistent/cross-tenant channel IDs so the HTML page
+            // never echoes private channel names or queries member counts for non-members.
+            throw new ResourceNotFoundException("Channel not found: " + id);
+        }
         boolean admin = membershipOpt.map(m -> m.role() == ChannelRole.ADMIN).orElse(false);
+
+        var model = new HashMap<String, Object>();
+        timeFormats.into(model, me, request);
 
         List<MessageDto> messages = List.of();
         boolean centeredOnAnchor = false;
         long pinCount = 0L;
-        if (member || channel.type() == ChannelType.PUBLIC) {
-            try {
-                List<Message> rows = (anchorMessageId != null)
-                        ? safeAround(channel, me, anchorMessageId)
-                        : null;
-                if (rows == null) {
-                    rows = messageService.recent(channel, me, 50);
-                } else {
-                    centeredOnAnchor = true;
-                }
-                var rowIds = rows.stream().map(Message::id).toList();
-                var attachments = attachmentService.findForMessages(rowIds);
-                var reactions = reactionService.groupingsFor(rowIds, me);
-                var replyCounts = messageService.threadReplyCounts(rowIds);
-                var polls = pollService.pollsForMessages(rowIds, me);
-                var knownMentions = markdown.resolveMentionUsernames(me.tenantId(),
-                        rows.stream().map(Message::bodyMarkdown).toList());
-                var authorIds = new HashSet<Long>();
-                for (var r : rows) authorIds.add(r.authorId());
-                var authors = userService.findByIdMapInTenant(me.tenantId(), authorIds);
-                var built = new ArrayList<MessageDto>(rows.size());
-                for (var m : rows) {
-                    var author = authors.get(m.authorId());
-                    if (author == null) continue;
-                    built.add(MessageDto.from(m, author,
-                            markdown.render(m.bodyMarkdown(), knownMentions),
-                            attachments.getOrDefault(m.id(), List.of()).stream()
-                                    .map(AttachmentDto::from).toList(),
-                            reactions.getOrDefault(m.id(), List.of()),
-                            replyCounts.getOrDefault(m.id(), 0L),
-                            List.of(),
-                            polls.get(m.id()),
-                            null));
-                }
-                messages = linkPreviews.decorate(me.tenantId(), built);
-                pinCount = messageService.pinnedCount(channel);
-            } catch (AccessDeniedException ignored) {
-                // private channel, not a member -> render join screen
+        try {
+            List<Message> rows = (anchorMessageId != null)
+                    ? safeAround(channel, me, anchorMessageId)
+                    : null;
+            if (rows == null) {
+                rows = messageService.recent(channel, me, 50);
+            } else {
+                centeredOnAnchor = true;
             }
+            var rowIds = rows.stream().map(Message::id).toList();
+            var attachments = attachmentService.findForMessages(rowIds);
+            var reactions = reactionService.groupingsFor(rowIds, me);
+            var replyCounts = messageService.threadReplyCounts(rowIds);
+            var polls = pollService.pollsForMessages(rowIds, me);
+            var knownMentions = markdown.resolveMentionUsernames(me.tenantId(),
+                    rows.stream().map(Message::bodyMarkdown).toList());
+            var authorIds = new HashSet<Long>();
+            for (var r : rows) authorIds.add(r.authorId());
+            var authors = userService.findByIdMapInTenant(me.tenantId(), authorIds);
+            var built = new ArrayList<MessageDto>(rows.size());
+            for (var m : rows) {
+                var author = authors.get(m.authorId());
+                if (author == null) continue;
+                built.add(MessageDto.from(m, author,
+                        markdown.render(m.bodyMarkdown(), knownMentions),
+                        attachments.getOrDefault(m.id(), List.of()).stream()
+                                .map(AttachmentDto::from).toList(),
+                        reactions.getOrDefault(m.id(), List.of()),
+                        replyCounts.getOrDefault(m.id(), 0L),
+                        List.of(),
+                        polls.get(m.id()),
+                        null));
+            }
+            messages = linkPreviews.decorate(me.tenantId(), built);
+            pinCount = messageService.pinnedCount(channel);
+        } catch (AccessDeniedException denied) {
+            // Concurrent leave/kick race on a private channel between the membership check
+            // and message load: fail closed with 404 rather than leaking metadata.
+            throw new ResourceNotFoundException("Channel not found: " + id);
         }
 
         if (member) {

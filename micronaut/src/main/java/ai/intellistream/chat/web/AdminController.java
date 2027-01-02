@@ -79,9 +79,19 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Per-workspace admin console gated on active-organization admin membership (enforced by
- * {@code TenantResolutionFilter} and defensively re-checked here; never granted to personal API
- * keys).
+ * Per-workspace admin console gated strictly on active-organization admin membership
+ * ({@link TenantContext#tenantAdmin()}, derived from the org's Keycloak admin group such as
+ * {@code /workspace-admins}) — never a global {@code ROLE_ADMIN} / {@code ichat-admin} realm role
+ * and never granted to personal API keys.
+ *
+ * <p><strong>Tenant isolation invariants:</strong>
+ * <ul>
+ *   <li>Every lookup and mutation is scoped to {@code tenant.tenantId()} via
+ *       {@code findByIdAndTenantId(...)}; cross-tenant IDs return {@code 404}.</li>
+ *   <li>Every mutating POST accepts {@code expectedTenant} and runs
+ *       {@link #checkExpectedTenant} so a stale {@code /admin} tab opened before a workspace
+ *       switch in another tab cannot mutate the newly selected workspace.</li>
+ * </ul>
  */
 @Controller("/admin")
 @Secured(SecurityRule.IS_AUTHENTICATED)
@@ -584,12 +594,23 @@ public class AdminController {
         return HttpResponse.seeOther(ADMIN_URI);
     }
 
+    /**
+     * Defense-in-depth workspace-admin check: {@code TenantResolutionFilter} gates {@code /admin}
+     * before dispatch, and this guard guarantees no global {@code ROLE_ADMIN} realm role or
+     * personal API key can invoke an admin handler even if called directly.
+     */
     private static void requireWorkspaceAdmin(Authentication auth, @Nullable TenantContext tenant) {
         if (tenant == null || !tenant.tenantAdmin() || auth instanceof ApiKeyAuthentication) {
             throw new AccessDeniedException("Workspace admin access required.");
         }
     }
 
+    /**
+     * Stale-tab guard for mutating {@code /admin} POSTs: compares the form's hidden
+     * {@code expectedTenant} slug against the session's current active {@link TenantContext}.
+     * Browser form submissions flash an error and redirect {@code 303 /admin} (never applying
+     * changes to the wrong workspace); non-HTML callers receive {@code 409 tenant_switched}.
+     */
     private static @Nullable HttpResponse<?> checkExpectedTenant(@Nullable String expectedTenant,
                                                                  TenantContext tenant,
                                                                  HttpRequest<?> request,

@@ -604,7 +604,7 @@
           <li><a href="#config-secrets">One-time secrets</a></li>
           <li><a href="#config-ratelimit">Rate limits</a></li>
           <li><a href="#config-dev">Assets and dev tools</a></li>
-          <li><a href="#config-profiles">Spring profiles</a></li>
+          <li><a href="#config-profiles">Environments &amp; profiles</a></li>
           <li><a href="#config-vault">Vault and OpenBao</a></li>
           <li><a href="#config-keycloak">The Keycloak realm</a></li>
           <li><a href="#config-login-theme">The login theme</a></li>
@@ -669,7 +669,8 @@
   </p>
   <p>
     Sessions last <b>8 hours</b> and the two clocks are kept in step deliberately: Keycloak's SSO
-    session idle timeout and the servlet session timeout are both 8h. The browser also watches for
+    session idle timeout and the HTTP session timeout (<code>micronaut.session.max-inactive-interval</code>)
+    are both 8h. The browser also watches for
     mouse, key, scroll, touch and focus events, and after 8 hours of genuine inactivity it posts to
     <code>/logout</code> itself rather than leaving a stale tab open until someone clicks something.
   </p>
@@ -681,8 +682,9 @@
     nothing. Each open tab now checks once a minute (only while you are looking at it) and puts a
     bar at the bottom of the page with a <b>Reload</b> button when the answer changes. Reloading is
     the whole fix: if your single sign-on session is still alive you come straight back to the page
-    you were on. The same bar appears if you sign in as somebody else in another tab, which leaves
-    this one showing a view that is no longer yours.
+    you were on. The same bar appears if you sign in as somebody else in another tab, switch
+    workspaces in another tab, or are suspended mid-session (in which case multi-tenant workspaces
+    also offer a <b>Switch workspace</b> action).
   </p>
 </section>
 
@@ -697,8 +699,9 @@
   </p>
   <p>
     Private channels are invisible to non-members: not readable, not searchable, and not returned
-    by channel search. A non-member who reaches one by link gets a short notice telling them to ask
-    an admin for an invitation.
+    by channel search. A non-member who follows a link to a private channel page or its files page
+    receives <code>404 Not Found</code> so the HTML page discloses neither existence nor the
+    channel's name.
   </p>
 
   <h4>Creating one</h4>
@@ -711,10 +714,9 @@
     collides with an existing channel.
   </p>
   <p>
-    Whoever creates a channel becomes its first channel admin. There is a workspace-level policy
-    controlling who may create channels at all, either everyone or admins only, defaulting to
-    everyone; it is stored in the database and has no admin screen yet, so changing it today means
-    changing the row.
+    Whoever creates a channel becomes its first channel admin. A per-workspace policy controls who
+    may create channels — either everyone or workspace admins only, defaulting to everyone — and is
+    configurable from <a href="#admin">the admin console</a> (<code>/admin</code>).
   </p>
 
   <h4>Members, invites and roles</h4>
@@ -752,7 +754,7 @@
   <p>
     The Delete control lives in the channel's settings panel, which only members see. A workspace
     admin who is not in a <b>private</b> channel therefore cannot delete it from the channel page —
-    it cannot be joined, and its page shows only "ask an admin for an invitation". The
+    it cannot be joined, and its page returns <code>404 Not Found</code> for non-members. The
     <a href="#admin">admin console</a>'s channel table has the same Delete, with the same typed-name
     confirmation, for exactly that case.
   </p>
@@ -1857,22 +1859,27 @@
 <section class="doc" id="admin">
   <h3><span class="marker"></span>The admin console</h3>
   <p>
-    <code>/admin</code>, reachable from the avatar menu, and gated on the Keycloak realm role
-    <code>ichat-admin</code>. It has four sections:
+    <code>/admin</code>, reachable from the avatar menu, is scoped strictly to the active workspace
+    and gated on membership in that organization's Keycloak admin group
+    (<code>ICHAT_ORG_ADMIN_GROUP</code>, default <code>/workspace-admins</code>) &mdash; never a
+    global realm role and never granted to personal API keys. Every admin form also carries an
+    <code>expectedTenant</code> guard so a stale tab cannot mutate another workspace after a
+    workspace switch. It covers seven areas:
   </p>
   <ul>
     <li>
-      <b>Branding.</b> The workspace title, and a logo (PNG, JPEG or WEBP, up to 256 KB) used in the
-      top bar, on the landing page and as the favicon. SVG is rejected on purpose, an uploaded SVG
+      <b>Branding.</b> Per-workspace title and logo (PNG, JPEG or WEBP, up to 256 KB) used in the
+      top bar, on the landing page and as the favicon, served with <code>Cache-Control: private</code>
+      so shared proxies cannot cache across tenants. SVG is rejected on purpose, an uploaded SVG
       is a script-execution surface. A reset button appears once a custom logo is set.
     </li>
     <li>
-      <b>Channels.</b> Every channel there is — including archived ones, which are out of the sidebar
-      and out of channel search, so this is the one place they are listed — with type, member count,
-      message count, creation date and status. Two actions per row: <b>Unarchive</b>, and
-      <b>Delete</b> behind a type-the-name field. Both exist for the private channel a workspace admin
-      is not a member of, whose page offers nothing; delete is the same irreversible action as the
-      channel page's, and the name is checked server-side too.
+      <b>Channels.</b> Every channel in this workspace — including archived ones, which are out of
+      the sidebar and out of channel search, so this is the one place they are listed — with type,
+      member count, message count, creation date and status. Two actions per row: <b>Unarchive</b>,
+      and <b>Delete</b> behind a type-the-name field. Both exist for the private channel a workspace
+      admin is not a member of; delete is the same irreversible action as the channel page's, and
+      the name is checked server-side too.
     </li>
     <li>
       <b>Privacy.</b> One checkbox controlling whether the user table below shows full email
@@ -1893,31 +1900,38 @@
       secret of that kind asks for sign-in before it opens. Nothing is deleted, so switching it back
       on restores the links that have not expired.
     </li>
-    <li><b>Users.</b> A read-only table: username, display name, email, last active, joined.</li>
+    <li>
+      <b>Channel creation policy.</b> Switch between <i>Everyone</i> and <i>Admins only</i> for
+      creating new channels in this workspace.
+    </li>
+    <li>
+      <b>Users &amp; moderation.</b> Lists every workspace user with username, display name, email,
+      last active, joined date, and storage usage against the effective quota. Admins can
+      <b>set or reset per-user storage quotas</b>, <b>suspend or unsuspend</b> a user in this
+      workspace (with an optional note), and <b>purge or restore</b> a user's messages (reversible
+      until the retention window expires).
+    </li>
+    <li>
+      <b>Audit log.</b> An append-only trail of the 50 most recent admin and moderation actions in
+      the workspace (suspensions/unsuspensions, message purges/restores, per-user quota changes,
+      and scheduled retention purges).
+    </li>
   </ul>
   <p>
     Admins also see more in the <b>About</b> dialog: Java and JVM version, OS and architecture, CPU
     count, maximum heap, uptime, timezone, and the exact version of every bundled library. That is
     deliberately admin-only, it is a fingerprint of your deployment.
   </p>
-  <div class="warn">
-    <span class="tag">Backend without a screen</span>
-    <p>
-      Several capabilities exist in the service layer with no controller and no UI: account
-      suspension, reversible message removal with its retention purge, the admin audit trail,
-      per-user storage quota reporting, the channel creation policy, and admin-wide search. They are
-      configured and operated outside the application today. If you fork this, they are the most
-      obvious thing to wire up, and the reason they are listed here is so nobody spends an afternoon
-      looking for the button.
-    </p>
-  </div>
   <p>
-    One consequence is visible to users: a suspended account (a <code>users.suspended_at</code>
-    that is set) gets a plain <em>Account suspended</em> page, and API calls get a JSON error, from a
-    filter that runs before anything else. Note that this is the application's own suspension, not
-    Keycloak's: disabling an account in Keycloak stops it minting new tokens, but does not close a
-    WebSocket connection that is already open — suspend the account here too if you need the
-    session cut immediately.
+    Suspending a user in <code>/admin</code> is <b>tenant-local</b>: it sets
+    <code>users.suspended_at</code> for that workspace only, revokes their personal API keys in that
+    workspace, and disconnects their active WebSocket connections with close code <code>1008</code>
+    (live tabs immediately surface a suspension banner with a <b>Switch workspace</b> action),
+    without disabling their realm-wide Keycloak account or affecting unrelated organizations.
+    Subsequent HTTP requests in that workspace get a plain <em>Account suspended</em> page (or
+    <code>403 {"code":"account_suspended"}</code> on APIs) from <code>SuspensionEnforcementFilter</code>,
+    while <code>/workspaces</code> stays reachable so multi-org users can switch to an active
+    workspace.
   </p>
 
   <figure class="doc-shot">
@@ -1933,12 +1947,13 @@
   <h2>Configuration</h2>
   <p>
     Every setting the application reads, with its default and the reason you would touch it. Keys
-    are Spring properties under the <code>ichat.</code> prefix; the ones with an environment
+    are Micronaut configuration properties under the <code>ichat.</code> prefix (plus standard
+    <code>micronaut.*</code> and <code>datasources.*</code> keys); the ones with an environment
     variable listed can also be set that way, which is what a systemd unit or a container will use.
   </p>
   <p>
     Properties without an environment variable can still be set from the command line, for example
-    <code>-Dichat.ws.inbound-threads=48</code>, or by adding them to a profile file.
+    <code>-Dichat.ws.inbound-threads=48</code>, or by adding them to an environment configuration file.
   </p>
 </div>
 
@@ -1947,25 +1962,24 @@
   <p>Later entries win over earlier ones:</p>
   <ol>
     <li><code>application.yml</code>, the defaults compiled into the jar.</li>
-    <li>The active Spring profile's <code>application-&lt;profile&gt;.properties</code>.</li>
+    <li>Active Micronaut environment overlays (<code>application-&lt;env&gt;.yml</code>, selected via <code>MICRONAUT_ENVIRONMENTS</code>).</li>
     <li>Environment variables and <code>-D</code> system properties.</li>
-    <li>Vault or OpenBao, if enabled, which is layered on top of everything for the ten keys it owns.</li>
+    <li>Vault or OpenBao, if enabled, which is layered on top of everything for the 23 keys it owns (database, read replica, Keycloak OIDC, and SMTP mail).</li>
   </ol>
   <div class="note">
     <span class="tag">Worth knowing</span>
     <p>
-      Spring Boot does <b>not</b> read a <code>.env</code> file. The <code>.env.example</code> in
-      the repository is a template for the mechanisms that do: systemd's
+      The server does <b>not</b> read a <code>.env</code> file directly. The <code>.env.example</code>
+      in the repository is a template for the mechanisms that do: systemd's
       <code>EnvironmentFile=</code>, <code>podman run --env-file</code>, or
       <code>set -a; . ./.env; set +a</code> in a shell.
     </p>
   </div>
   <p>
-    Two settings are non-negotiable and have no knob. <code>spring.jpa.hibernate.ddl-auto</code> is
-    <code>validate</code>, so the application refuses to start against a schema that does not match
-    the entities; schema changes go through Flyway migrations. And
-    <code>spring.jpa.open-in-view</code> is <code>false</code>, which is why lazy associations have
-    to be touched inside a service transaction.
+    The Micronaut runtime uses <b>Micronaut Data JDBC</b> (no ORM lazy loading or
+    <code>open-in-view</code>) with explicit SQL repositories and Flyway migrations
+    (<code>classpath:db/migration</code>) executed automatically at startup. Schema changes always
+    go through versioned Flyway migrations.
   </p>
 </section>
 
@@ -2016,7 +2030,7 @@
   <pre><code>sudo systemctl daemon-reload
 sudo systemctl enable --now intellistream-chat
 systemctl status intellistream-chat
-journalctl -u intellistream-chat -f     # Flyway migrations, then Tomcat on :8080</code></pre>
+journalctl -u intellistream-chat -f     # Flyway migrations, then Netty on :8080</code></pre>
   <p>
     Relocating from <code>/opt/intellistream-chat</code> moves four things together:
     <code>WorkingDirectory</code>, <code>ReadWritePaths</code>, wherever the jar is installed, and
@@ -2100,11 +2114,11 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
   <p>
     Not needed: <code>-XX:MaxRAMPercentage</code> (only useful in a cgroup with no fixed
     <code>-Xmx</code>), <code>-XX:+UseCompressedOops</code> (already on below 32 GiB), or
-    <code>--enable-preview</code> (Spring Boot 4 uses no preview language features here). Virtual
-    threads are already on via <code>spring.threads.virtual.enabled=true</code>, so servlet and
-    WebSocket handlers run on Project Loom green threads &mdash; the OS thread count stays flat
-    regardless of WebSocket fan-out, and the bottleneck shifts from thread-pool exhaustion to GC
-    throughput.
+    <code>--enable-preview</code> (Micronaut 5 on Java 25 uses no preview language features here).
+    Virtual threads are already on for blocking and I/O executors via
+    <code>micronaut.executors.{io,blocking}.virtual=true</code>, while Netty event loops drive
+    HTTP and WebSocket sockets &mdash; the OS thread count stays flat regardless of WebSocket
+    fan-out, and the bottleneck shifts from thread-pool exhaustion to GC throughput.
   </p>
   <div class="note">
     <span class="tag">G1 vs. ZGC</span>
@@ -2134,11 +2148,11 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
     <thead><tr><th>Key</th><th>Env</th><th>Default</th><th>What it does</th></tr></thead>
     <tbody>
       <tr>
-        <td><code>server.port</code></td><td><code>SERVER_PORT</code></td><td><code>8080</code></td>
-        <td>The port Tomcat binds.</td>
+        <td><code>micronaut.server.port</code></td><td><code>SERVER_PORT</code></td><td><code>8080</code></td>
+        <td>The port Netty binds.</td>
       </tr>
       <tr>
-        <td><code>server.address</code></td><td><code>SERVER_ADDRESS</code></td><td><code>127.0.0.1</code></td>
+        <td><code>micronaut.server.host</code></td><td><code>SERVER_ADDRESS</code></td><td><code>127.0.0.1</code></td>
         <td>
           The interface it binds. Loopback by default so that a deploy which forgets to set it is
           not accidentally on the internet. Keep it loopback and put nginx in front; change it only
@@ -2146,19 +2160,21 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
         </td>
       </tr>
       <tr>
-        <td><code>ichat.allowed-origins</code></td><td>via profile</td><td><code>http://localhost:8080,http://127.0.0.1:8080</code></td>
+        <td>WebSocket <code>Origin</code> check</td><td>(same-origin)</td><td>resolved request host/scheme</td>
         <td>
-          Comma-separated origins accepted for the WebSocket handshake. The <code>prod</code> profile
-          reads it from <code>ICHAT_ALLOWED_ORIGINS</code> and defaults it to empty, which is the safe
-          default: set it to your real public origin or the socket will not open.
+          Micronaut's <code>WsEndpoint</code> enforces strict same-origin on WebSocket handshakes
+          against the resolved request host and scheme (using <code>X-Forwarded-Host</code> /
+          <code>X-Forwarded-Proto</code> from a trusted proxy). Ensure your reverse proxy forwards
+          both headers cleanly so browser sockets match the public origin. (The legacy Spring Boot
+          runtime uses <code>ichat.allowed-origins</code> / <code>ICHAT_ALLOWED_ORIGINS</code>.)
         </td>
       </tr>
       <tr>
-        <td><code>server.servlet.session.timeout</code></td><td>&mdash;</td><td><code>8h</code></td>
+        <td><code>micronaut.session.max-inactive-interval</code></td><td>&mdash;</td><td><code>8h</code></td>
         <td>
           Matches Keycloak's SSO session idle timeout. Keycloak is the authority; change it there
           first (Realm settings &rarr; Sessions &rarr; <b>SSO Session Idle</b>), then bump this to
-          agree, or the servlet session will expire underneath a valid SSO session. The browser also
+          agree, or the HTTP session will expire underneath a valid SSO session. The browser also
           watches for activity (<code>mousemove</code>/<code>keydown</code>/<code>scroll</code>/
           <code>touchstart</code>/<code>focus</code>) and proactively signs out at the
           <code>IDLE_TIMEOUT_MS</code> constant in <code>static/js/idle-logout.js</code> &mdash;
@@ -2169,23 +2185,19 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
   </table>
   </div>
   <p>
-    <code>server.forward-headers-strategy</code> is set to <code>framework</code>, which is what
-    makes the rest of the proxy story work. A request arriving with
-    <code>X-Forwarded-Proto: https</code> is treated as secure, so the session and CSRF cookies get
-    their <code>Secure</code> flag automatically and no separate setting is needed. If your proxy
-    strips that header you must force it with
-    <code>server.servlet.session.cookie.secure=true</code>.
+    <code>micronaut.server.host-resolution</code> reads <code>X-Forwarded-Proto</code>,
+    <code>X-Forwarded-Host</code>, and <code>X-Forwarded-Port</code> only when the peer is a
+    trusted proxy (loopback, RFC 1918 private networks, link-local, CGNAT, or IPv6 ULA). A request
+    arriving from a trusted proxy with <code>X-Forwarded-Proto: https</code> is treated as secure,
+    so session and CSRF cookies get their <code>Secure</code> flag automatically.
   </p>
   <p>
-    The same filter takes the client's address from the <b>leftmost</b> <code>X-Forwarded-For</code>
-    entry. A proxy that <em>appends</em> to that header (nginx's <code>$proxy_add_x_forwarded_for</code>,
-    haproxy's <code>option forwardfor</code>) leaves whatever the client sent in first place, so any
-    client could choose the address the application sees. That is the address recorded when someone
-    without an account opens a <a href="#secrets">one-time secret</a>, and the one per-address rate
-    limits count. Have the proxy <em>set</em> the header to the connecting address instead:
+    Have your reverse proxy <em>overwrite</em> <code>X-Forwarded-For</code> rather than appending
+    blindly to client-supplied values (e.g.
     <code>proxy_set_header X-Forwarded-For $remote_addr;</code> in nginx,
-    <code>http-request set-header X-Forwarded-For %[src]</code> in haproxy. The configurations in
-    <code>frontend.md</code> do.
+    <code>http-request set-header X-Forwarded-For %[src]</code> in haproxy), so clients cannot
+    spoof the address recorded for anonymous <a href="#secrets">one-time secret</a> opens or
+    per-address rate limits. The configurations in <code>frontend.md</code> do.
   </p>
 </section>
 
@@ -2195,27 +2207,28 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
   <table class="nowrap-1 cfg">
     <thead><tr><th>Key</th><th>Env</th><th>Default</th></tr></thead>
     <tbody>
-      <tr><td><code>spring.datasource.url</code></td><td><code>ICHAT_DB_URL</code></td><td><code>jdbc:postgresql://localhost:5432/intellistream_chat</code></td></tr>
-      <tr><td><code>spring.datasource.username</code></td><td><code>ICHAT_DB_USERNAME</code></td><td><code>ichat_role</code></td></tr>
-      <tr><td><code>spring.datasource.password</code></td><td><code>ICHAT_DB_PASSWORD</code></td><td><code>ichat_role</code>, rotate it</td></tr>
-      <tr><td><code>spring.datasource.hikari.maximum-pool-size</code></td><td>&mdash;</td><td><b>unset</b>, so Boot's default of <b>10</b></td></tr>
+      <tr><td><code>datasources.default.url</code></td><td><code>ICHAT_DB_URL</code></td><td><code>jdbc:postgresql://localhost:5432/intellistream_chat</code></td></tr>
+      <tr><td><code>datasources.default.username</code></td><td><code>ICHAT_DB_USERNAME</code></td><td><code>ichat_role</code></td></tr>
+      <tr><td><code>datasources.default.password</code></td><td><code>ICHAT_DB_PASSWORD</code></td><td><code>ichat_role</code>, rotate it</td></tr>
+      <tr><td><code>datasources.default.maximum-pool-size</code></td><td><code>ICHAT_DB_POOL_SIZE</code></td><td><code>20</code> (<code>ichat-writer</code>)</td></tr>
     </tbody>
   </table>
   </div>
   <div class="note">
     <span class="tag">Worth knowing</span>
     <p>
-      The connection pool is <b>not</b> configured in the shipped files. Every profile therefore
-      runs on HikariCP's Spring Boot default of ten connections. The 50 quoted in
-      <code>scalability.md</code> is what the benchmark harness passes on the command line, not what
-      you get out of the box. Ten is enough for a very large chat workload, see
-      <a href="#pg-connections">connections and the pool</a>, but it is worth knowing which number
-      you are actually running.
+      PostgreSQL <b>16+</b> is supported (PostgreSQL <b>18</b> and <b>19</b> are both supported;
+      PostgreSQL <b>19</b> is recommended for new deployments). The default Micronaut HikariCP
+      writer pool is <b>20</b> connections (<code>ICHAT_DB_POOL_SIZE</code>, with
+      <code>reWriteBatchedInserts=true</code> enabled for the write-behind path). See
+      <a href="#pg-connections">connections and the pool</a> for why raising this far above
+      20&ndash;50 rarely helps.
     </p>
   </div>
   <p>
-    Flyway is enabled and reads <code>classpath:db/migration</code>. Migrations run before Hibernate
-    validates the schema, and a mismatch is a startup failure rather than a silent difference.
+    Flyway is enabled and runs <code>classpath:db/migration</code> automatically at startup
+    (including the multi-tenant <code>V22+</code> migrations). An optional read replica can be
+    configured via <code>ichat.datasource.replica.*</code>.
   </p>
 </section>
 
@@ -2242,33 +2255,43 @@ sudo semodule -i intellistream-chat-local.pp</code></pre>
         </td>
       </tr>
       <tr>
+        <td><code>ichat.security.keycloak.org-admin-group</code></td><td><code>ICHAT_ORG_ADMIN_GROUP</code></td><td><code>/workspace-admins</code></td>
+        <td>
+          Keycloak Organization Group path that grants workspace administrator privileges
+          (<code>/admin</code>, moderation, channel deletion, quota overrides) strictly inside the
+          active organization.
+        </td>
+      </tr>
+      <tr>
+        <td><code>ichat.security.oidc.org-refresh-interval</code></td><td><code>ICHAT_OIDC_ORG_REFRESH_INTERVAL</code></td><td><code>5m</code></td>
+        <td>
+          How often active browser sessions run a back-channel OIDC refresh against Keycloak so
+          organization membership changes and removed <code>/workspace-admins</code> privileges take
+          effect without waiting for full session expiry (and tear down WebSockets/API keys in any
+          dropped organization).
+        </td>
+      </tr>
+      <tr>
+        <td><code>ichat.tenancy.default-org-id</code></td><td><code>ICHAT_DEFAULT_ORG_ID</code></td><td><code>default</code></td>
+        <td>
+          Keycloak organization UUID to bind to the seeded tenant #1 row when upgrading a legacy
+          single-tenant V21 database into multi-tenant Micronaut. Set explicitly to your target
+          organization UUID during migration; otherwise leave at its default.
+        </td>
+      </tr>
+      <tr>
         <td><code>ichat.identity.link-by-verified-email</code></td><td><code>ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL</code></td><td><code>true</code></td>
         <td>
-          Accounts are keyed on the OIDC subject, which an identity provider promises not to change
-          for a person &mdash; per realm. Move the app to a dedicated realm with the old one brokered
-          in, and everyone arrives with a new subject and their old email. With this on, a never-seen
-          subject whose email is <b>verified</b> and matches exactly one existing account re-keys that
-          account instead of creating a second; the history stays put. Unverified emails never link
-          (an open self-registration typing someone else's address must not inherit their account),
-          and neither does an email two accounts already share. Turn it off where an address can be
-          reassigned to a different person. Brokered accounts count as verified only if the identity
-          provider in Keycloak has <b>Trust Email</b> on, or the realm verifies email itself.
+          Accounts are keyed on <code>(tenant_id, subject)</code>, which an identity provider
+          promises not to change for a person per realm. When migrating a realm so existing users
+          arrive with a new subject and their old email, enabling this re-keys a single matching
+          same-tenant account when the email is <b>verified</b> instead of creating a duplicate
+          account. Unverified emails never link, and neither does an email two accounts already
+          share. Set <code>ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL=false</code> in deployments where
+          email addresses can be reassigned to a different person (or outside planned realm
+          migrations). Brokered accounts count as verified only if the identity provider in Keycloak
+          has <b>Trust Email</b> enabled or the realm verifies email itself.
         </td>
-      </tr>
-      <tr>
-        <td><code>ichat.moderation.keycloak-writethrough.enabled</code></td><td>&mdash;</td><td><code>false</code></td>
-        <td>
-          When on, suspending an account in the chat also disables it in Keycloak. Requires the
-          issuer, client id and secret, and fails to start without them.
-        </td>
-      </tr>
-      <tr>
-        <td><code>&hellip;keycloak-writethrough.server-url</code></td><td>&mdash;</td><td>empty</td>
-        <td>Base URL override, for deployments where the admin API is on a different hostname from the issuer.</td>
-      </tr>
-      <tr>
-        <td><code>&hellip;keycloak-writethrough.timeout-millis</code></td><td>&mdash;</td><td><code>5000</code></td>
-        <td></td>
       </tr>
     </tbody>
   </table>
@@ -2525,6 +2548,11 @@ ICHAT_TURN_SECRET=&lt;something unguessable&gt; \
 
 <section class="doc" id="config-ws">
   <h3><span class="marker"></span>WebSocket tuning</h3>
+  <p>
+    The Micronaut 5 runtime uses a native Netty JSON WebSocket hub (<code>WsHub</code>) with
+    per-client bounded queues and tenant-partitioned topics. The STOMP broker keys below apply to
+    the Spring Boot runtime:
+  </p>
   <div class="tw">
   <table class="nowrap-1">
     <thead><tr><th>Key</th><th>Default</th><th>What it does</th></tr></thead>
@@ -2722,7 +2750,7 @@ ICHAT_TURN_SECRET=&lt;something unguessable&gt; \
       <tr><td>Typing pings, reaction toggles, link previews, message-context loads</td><td>60 / min</td></tr>
       <tr><td>Search</td><td>30 / min</td></tr>
       <tr><td>Channel search from the sidebar, profile lookups</td><td>120 / min</td></tr>
-      <tr><td>Create a channel</td><td>10 / hour (and 20 / min, so the hourly limit binds first)</td></tr>
+      <tr><td>Create a channel</td><td>10 / hour</td></tr>
       <tr><td>Username lookups for invites</td><td>20 / min</td></tr>
       <tr><td>Attachment upload</td><td>10 / min</td></tr>
       <tr><td>Attachment download</td><td>200 / min</td></tr>
@@ -2759,7 +2787,7 @@ ICHAT_TURN_SECRET=&lt;something unguessable&gt; \
       </tr>
       <tr>
         <td><code>ichat.dev-tools.enabled</code></td><td>&mdash;</td><td><code>false</code></td>
-        <td>Loads an in-browser smoke-test runner. On in <code>dev</code>, explicitly off in <code>prod</code> and <code>bench</code>.</td>
+        <td>Loads an in-browser smoke-test runner when enabled (off by default across Micronaut environments; never enable in production).</td>
       </tr>
     </tbody>
   </table>
@@ -2767,33 +2795,31 @@ ICHAT_TURN_SECRET=&lt;something unguessable&gt; \
 </section>
 
 <section class="doc" id="config-profiles">
-  <h3><span class="marker"></span>Spring profiles</h3>
-  <p>Three, and they are small on purpose. Each one overrides a handful of keys, nothing more.</p>
-
-  <h4><code>dev</code></h4>
+  <h3><span class="marker"></span>Environments &amp; profiles</h3>
   <p>
-    Activated automatically by <code>./gradlew bootRun</code> when
-    <code>SPRING_PROFILES_ACTIVE</code> is unset. Not activated by <code>java -jar</code> and not by
-    the tests. It points the issuer at a local Keycloak, allows the localhost origins, turns on
-    dev tools and serves unbundled assets. The file itself is gitignored and there is a committed
-    <code>.example</code> beside it, because it is where a maintainer keeps machine-specific values
-    such as a LAN address for testing on a phone.
+    Production runs the default Micronaut configuration (<code>application.yml</code>) with no
+    extra environment required; supply <code>KEYCLOAK_ISSUER_URI</code>,
+    <code>KEYCLOAK_CLIENT_SECRET</code> (validated non-empty at startup by
+    <code>OidcClientSecretCheck</code>), and <code>ICHAT_DB_*</code> via the environment or Vault.
+    Two optional Micronaut environment overlays (<code>MICRONAUT_ENVIRONMENTS</code>) exist for
+    local development and benchmarking:
   </p>
 
-  <h4><code>prod</code></h4>
+  <h4><code>dev</code> (<code>application-dev.yml</code>)</h4>
   <p>
-    Binds loopback, turns dev tools off, and takes the issuer URI, the allowed origins and the
-    client secret from the environment. Two of those, the issuer and the secret, have <b>no
-    default</b>, so a production start with either missing fails immediately rather than coming up
-    pointed at a development Keycloak.
+    Local development overlay: points at local PostgreSQL and Keycloak defaults and enables
+    <code>ichat.assets.unbundled=true</code> so edits to static JS/CSS show immediately on refresh
+    without rebuilding bundles.
   </p>
 
-  <h4><code>bench</code></h4>
+  <h4><code>bench</code> (<code>application-bench.yml</code>)</h4>
   <p>
-    For the load harness, and labelled in the file itself as never for production. It disables rate
-    limiting, binds all interfaces, raises the Tomcat connection and accept limits far above stock,
-    uses a separate Lucene directory, and exposes the health and metrics actuator endpoints
-    read-only. Every one of those is a reason not to run it anywhere real.
+    For the load harness only, and labelled in the file itself as <b>never for production</b>. It
+    binds <code>127.0.0.1:8090</code> by default, disables OAuth2
+    (<code>micronaut.security.oauth2.enabled: false</code>), disables rate limiting
+    (<code>ichat.ratelimit.enabled: false</code>), disables write-behind batching
+    (<code>ichat.write-behind.enabled: false</code>), and enables Netty
+    <code>so-keepalive</code> and <code>tcp-nodelay</code>.
   </p>
 </section>
 
@@ -2805,20 +2831,28 @@ ICHAT_TURN_SECRET=&lt;something unguessable&gt; \
     did not sit in a file on the host.
   </p>
   <p>
-    It runs before Spring builds any beans, fetches one KV v2 record, and layers it above everything
-    else, so what Vault says wins over the environment, the profile and <code>application.yml</code>
-    alike. It reads ten fields, each optional, and ignores anything else in the record:
+    It runs before Micronaut builds application beans, fetches one KV v2 record, and layers it above
+    everything else, so what Vault says wins over the environment, the profile and
+    <code>application.yml</code> alike. It reads 23 optional fields (database, read replica,
+    Keycloak OIDC, and SMTP mail) and ignores anything else in the record:
   </p>
-<pre><code>db.url                   -&gt; spring.datasource.url
-db.username              -&gt; spring.datasource.username
-db.password              -&gt; spring.datasource.password
-db.replica-enabled       -&gt; ichat.datasource.replica.enabled
-db.replica-url           -&gt; ichat.datasource.replica.url
-db.replica-username      -&gt; ichat.datasource.replica.username
-db.replica-password      -&gt; ichat.datasource.replica.password
-keycloak.client-id       -&gt; OIDC client id
-keycloak.client-secret   -&gt; OIDC client secret
-keycloak.issuer-uri      -&gt; both the OIDC client and the resource server issuer</code></pre>
+<pre><code>db.url                             -&gt; datasources.default.url
+db.username                        -&gt; datasources.default.username
+db.password                        -&gt; datasources.default.password
+db.replica-enabled                 -&gt; ichat.datasource.replica.enabled
+db.replica-url                     -&gt; ichat.datasource.replica.url
+db.replica-username                -&gt; ichat.datasource.replica.username
+db.replica-password                -&gt; ichat.datasource.replica.password
+keycloak.client-id                 -&gt; ichat.security.keycloak.client-id
+keycloak.client-secret             -&gt; OIDC client secret
+keycloak.issuer-uri                -&gt; ichat.security.keycloak.issuer-uri (OIDC client + JWT JWKS/issuer)
+mail.enabled, mail.host, mail.port -&gt; ichat.mail.{enabled,host,port}
+mail.username, mail.password       -&gt; ichat.mail.{username,password}
+mail.security, mail.ssl-trust      -&gt; ichat.mail.{security,ssl-trust}
+mail.from, mail.from-name          -&gt; ichat.mail.{from,from-name}
+mail.subject, mail.base-url        -&gt; ichat.mail.{subject,base-url}
+mail.default-unread-delay-minutes  -&gt; ichat.mail.default-unread-delay-minutes
+mail.default-repeat-delay-minutes  -&gt; ichat.mail.default-repeat-delay-minutes</code></pre>
   <div class="tw">
   <table class="nowrap-1 cfg">
     <thead><tr><th>Key</th><th>Env</th><th>Default</th></tr></thead>
@@ -2846,7 +2880,7 @@ keycloak.issuer-uri      -&gt; both the OIDC client and the resource server issu
     credential, or both kinds of credential is a startup crash, not a fallback, because a silent
     fallback is how a production instance ends up running on a development password. A transport
     error, a refused login or a malformed record is likewise fatal. The one soft
-    case is a record that fetched cleanly but contained none of the ten field names: that logs a
+    case is a record that fetched cleanly but contained none of the 23 recognised field names: that logs a
     warning listing what it expected and carries on with the environment, since it is far more
     likely to be a typo in the path than an attack.
   </p>
@@ -2861,19 +2895,25 @@ keycloak.issuer-uri      -&gt; both the OIDC client and the resource server issu
 </section>
 
 <section class="doc" id="config-keycloak">
-  <h3><span class="marker"></span>The Keycloak realm</h3>
+  <h3><span class="marker"></span>The Keycloak realm (Keycloak 26.8+)</h3>
   <div class="tw">
   <table class="nowrap-1">
     <thead><tr><th>Item</th><th>Value</th></tr></thead>
     <tbody>
+      <tr><td>Keycloak version</td><td><b>26.8+</b> (<b>26.8.4</b> recommended; requires 26.8+ for Organization Groups)</td></tr>
       <tr><td>Realm</td><td><code>ichat-realm</code></td></tr>
-      <tr><td>Client</td><td><code>ichat-client</code>, confidential, authorization code flow</td></tr>
-      <tr><td>Redirect URIs</td><td><code>http://localhost:8080/*</code>, <code>http://127.0.0.1:8080/*</code></td></tr>
+      <tr><td>Client</td><td><code>ichat-client</code>, confidential, authorization code flow (<code>scope=openid profile email organization:*</code>)</td></tr>
+      <tr><td>Redirect URIs</td><td>Dev defaults: <code>http://localhost:8080/*</code>, <code>http://127.0.0.1:8080/*</code> (tighten to exact HTTPS callback paths in production)</td></tr>
       <tr><td>Web origins</td><td><code>http://localhost:8080</code>, <code>http://127.0.0.1:8080</code></td></tr>
-      <tr><td>Session idle and max</td><td>8 hours, matching the servlet session</td></tr>
+      <tr><td>Session idle and max</td><td>8 hours, matching <code>micronaut.session.max-inactive-interval</code></td></tr>
       <tr><td>Brute-force protection</td><td>On. Temporary lockout after 10 failures, backing off to a 15 minute cap, counter decaying after 12 hours.</td></tr>
-      <tr><td>Organizations</td><td>Feature on, no organisations defined. See <a href="#config-keycloak-orgs">below</a>.</td></tr>
-      <tr><td>Test users</td><td><code>alice</code> / <code>alice</code> (admin), <code>bob</code> / <code>bob</code></td></tr>
+      <tr><td>Organizations</td><td>Feature on; seeds two demo organizations (<code>acme</code> / Acme Corp and <code>globex</code> / Globex Inc.), each with <code>/workspace-admins</code> and <code>/members</code> organization groups. See <a href="#config-keycloak-orgs">below</a>.</td></tr>
+      <tr><td>Demo users</td><td>
+        <code>alice</code> / <code>alice</code> (<code>acme</code> <code>/workspace-admins</code> + <code>globex</code> <code>/members</code>),
+        <code>bob</code> / <code>bob</code> (<code>acme</code> <code>/members</code>),
+        <code>carol</code> / <code>carol</code> (<code>globex</code> <code>/workspace-admins</code>),
+        <code>outsider</code> / <code>outsider</code> (0 organizations &mdash; fail-closed demo)
+      </td></tr>
     </tbody>
   </table>
   </div>
@@ -2882,61 +2922,76 @@ keycloak.issuer-uri      -&gt; both the OIDC client and the resource server issu
     Keycloak rejects the login with <code>400 invalid_redirect_uri</code>.
   </p>
 
-  <h4>Roles</h4>
+  <h4>Organization groups &amp; roles</h4>
   <div class="tw">
   <table class="nowrap-1">
-    <thead><tr><th>Realm role</th><th>Effect in the chat</th></tr></thead>
+    <thead><tr><th>Claim / role</th><th>Effect in IntelliStream Chat</th></tr></thead>
     <tbody>
       <tr>
-        <td><code>ichat-user</code></td>
-        <td>None. It is a marker for filtering in Keycloak, and a sensible thing to add to the realm's default role set.</td>
+        <td>Org group <code>/workspace-admins</code><br>(<code>ICHAT_ORG_ADMIN_GROUP</code>)</td>
+        <td>Grants workspace administrator rights <b>only inside that organization</b>: <code>/admin</code> console, moderation, per-user quotas, channel deletion, workspace-wide search, and unlimited uploads.</td>
       </tr>
       <tr>
-        <td><code>ichat-admin</code></td>
-        <td>Grants Spring's <code>ROLE_ADMIN</code>: the admin console, workspace-wide search, unlimited uploads, quota exemption, deleting anyone's message.</td>
+        <td>Org group <code>/members</code></td>
+        <td>Standard workspace membership (any enabled organization membership grants access to that workspace).</td>
       </tr>
       <tr>
-        <td><code>admin</code></td>
-        <td><b>Deliberately ignored.</b> Read on to see why.</td>
+        <td>Realm role <code>ichat-user</code></td>
+        <td>Marker role for filtering in Keycloak; grants no workspace access on its own without an organization membership.</td>
+      </tr>
+      <tr>
+        <td>Realm role <code>ichat-admin</code></td>
+        <td><b>Does not grant cross-tenant <code>/admin</code> access</b> in multi-tenant Micronaut. Workspace admin rights are derived solely from the active organization's admin group (<code>/workspace-admins</code>).</td>
+      </tr>
+      <tr>
+        <td>Realm role <code>admin</code></td>
+        <td><b>Deliberately ignored.</b> Whoever administers Keycloak is not automatically an administrator of customer chat workspaces.</td>
       </tr>
     </tbody>
   </table>
   </div>
   <p>
-    The role converter grants <code>ROLE_ADMIN</code> on an exact match for <code>ichat-admin</code>
-    and on nothing else. Keycloak's own <code>admin</code> role, which administers the identity
-    provider, is not treated as a grant here, and that is the entire point: whoever operates your
-    Keycloak is not thereby an administrator of your chat. The realm ships the <code>admin</code>
-    role defined and assigned to nobody, so the negative case has something to test against. Both
-    directions are pinned by a unit test.
-  </p>
-  <p>
-    Promote a person by assigning <code>ichat-admin</code> to them individually. It should never be
-    in the default role set.
+    Promote a person to workspace admin by adding them to that organization's
+    <code>/workspace-admins</code> organization group in Keycloak (never a realm-wide default
+    role). Active browser sessions pick up organization and group changes automatically on the
+    back-channel refresh interval (<code>ichat.security.oidc.org-refresh-interval</code>, default
+    <code>5m</code>).
   </p>
 
-  <h4 id="config-keycloak-orgs">Organisations: each company signs in with its own IdP</h4>
+  <h4 id="config-keycloak-orgs">Organisations: isolated multi-tenant workspaces &amp; per-company IdPs</h4>
   <p>
-    The bundled realm has Keycloak's <b>Organizations</b> feature switched on. It lets an instance
-    shared by several companies send each of them to the identity provider they already have
-    &mdash; Entra ID, Okta, Google Workspace, any SAML or OIDC IdP &mdash; while the application
-    keeps talking to one realm. A person types their work email on the login page; Keycloak matches
-    the domain to an organisation and, if that organisation has a linked provider with redirect
-    enabled, sends them straight to it. An address that matches nothing gets the ordinary
-    username/password form. Nothing changes in the application or its configuration: it still sees
-    a single OIDC issuer, the same <code>KEYCLOAK_*</code> variables, and a brokered account is
-    just another user. Belonging to no organisation is a normal state, not an error.
+    IntelliStream Chat uses Keycloak 26.8+'s <b>Organizations</b> and <b>Organization Groups</b>
+    within a single realm (<code>ichat-realm</code>) so each company or customer gets an isolated
+    workspace tenant &mdash; with separate channels, messages, files, search scope, branding,
+    moderation, and admin group &mdash; while optionally brokering each organization to its own
+    identity provider (Entra ID, Okta, Google Workspace, SAML/OIDC). The <code>organization</code>
+    optional client scope carries two mappers on <code>ichat-client</code>:
+    <code>oidc-organization-membership-mapper</code> (with <code>addOrganizationId=true</code>) and
+    <code>oidc-organization-group-membership-mapper</code>.
   </p>
   <p>
-    Organisations are added in the admin console, once each, and never live in
-    <code>realm.json</code>. The shape is three objects and one link:
+    <b>Fail-closed tenancy:</b> authenticated users who belong to <b>zero</b> enabled organizations
+    cannot enter any workspace &mdash; browsers land on <code>/no-workspace</code> and API / MCP /
+    WebSocket callers receive <code>403 no_organization</code>. Users in one organization enter it
+    automatically; users in two or more organizations pick and switch workspaces via
+    <code>/workspaces</code> or the topbar switcher (and multi-org Bearer JWT callers pass
+    <code>X-Tenant: &lt;slug&gt;</code> or target the workspace's custom domain). Key multi-tenant
+    settings are <code>ichat.security.keycloak.org-admin-group</code>
+    (<code>ICHAT_ORG_ADMIN_GROUP</code>), <code>ichat.security.oidc.org-refresh-interval</code>
+    (<code>ICHAT_OIDC_ORG_REFRESH_INTERVAL</code>), and <code>ichat.tenancy.default-org-id</code>
+    (<code>ICHAT_DEFAULT_ORG_ID</code>, used when upgrading a legacy single-tenant V21 database).
+  </p>
+  <p>
+    Adding a new customer organization with its own corporate IdP takes three objects and one link
+    in Keycloak:
   </p>
   <ol>
     <li><b>Identity providers &rarr; Add provider.</b> The company's IdP, with an alias you will
       recognise later (<code>acme-entra</code>) and whatever their IdP admin gives you. Hand them
       back the redirect URI Keycloak shows on that page.</li>
     <li><b>Organizations &rarr; Create organization.</b> Name, alias, and every email domain the
-      company signs in with.</li>
+      company signs in with, plus a <code>/workspace-admins</code> organization group for their
+      workspace administrators.</li>
     <li>On the organisation, <b>Identity providers &rarr; Link identity provider</b>: pick the
       provider, set the domain, turn on <b>Redirect when email domain matches</b>. Turn on
       <b>Hide on login page</b> too unless you want the company's button shown to everyone.</li>
@@ -2946,40 +3001,29 @@ keycloak.issuer-uri      -&gt; both the OIDC client and the resource server issu
   </ol>
   <p>
     Past the redirect it is Keycloak's ordinary first-broker-login: the account is created in
-    <code>ichat-realm</code>, added to the organisation, and given the realm's default roles &mdash;
-    so <code>ichat-user</code> belongs in that set and <code>ichat-admin</code> still never does.
-    Two settings decide whether that account is a first-class one. <b>Trust Email</b> on the
-    provider marks the email verified, which is what lets the app recognise a person who already
-    had an account under a previous subject instead of minting a second (see
-    <code>ichat.identity.link-by-verified-email</code> in <a href="#config-identity">Identity and
-    Keycloak</a>). And the realm's <b>realm-roles-in-ID-token</b> mapper on <code>ichat-client</code>
-    is what carries <code>ichat-admin</code> to the app for brokered accounts exactly as for local
-    ones &mdash; the bundled realm has it, a hand-built one has to add it. Membership of an
-    organisation grants no role by itself and the IdP's groups do not cross the broker on their own:
-    to let the organisation's directory decide who is admin, add an <i>Advanced Claim to Role</i>
-    mapper on the provider (their admin group's claim &rarr; <code>ichat-admin</code>) with sync
-    mode <b>Force</b>, so a person removed from the group upstream loses the role at their next
-    login rather than keeping it forever. Never a <i>Hardcoded Role</i> mapper for
-    <code>ichat-admin</code>.
-    Once the first organisation exists the login page becomes <i>identity-first</i>, email on one
-    screen and password on the next — the feature alone, with no organisation defined, leaves the
-    classic form in place — which is what lets the domain lookup happen before the password field
-    is the right one. The bundled login theme handles that without changes because it inherits every
-    template from the base theme (<a href="#config-login-theme">next section</a>); a
-    <b>custom browser flow</b>, if you have one, needs the <i>Organization</i> step added by hand or
-    the lookup never runs. The step-by-step, and a recipe to rehearse it against a second realm
-    standing in for a corporate IdP, is in <code>QUICKSTART-MANUAL.md</code>.
+    <code>ichat-realm</code> and added to the organisation. Enable <b>Trust Email</b> on the
+    provider if you rely on verified emails during a planned realm migration
+    (<code>ichat.identity.link-by-verified-email</code>). Once at least one organisation exists,
+    the login page becomes <i>identity-first</i> (email first, then password or IdP redirect). The
+    bundled login theme handles that without changes because it inherits every template from the
+    base theme (<a href="#config-login-theme">next section</a>); a <b>custom browser flow</b>, if
+    you have one, needs the <i>Organization</i> step added by hand or the lookup never runs. See
+    <code>QUICKSTART-MANUAL.md</code> and <code>UPGRADING-MICRONAUT.md</code> for the step-by-step
+    setup.
   </p>
 
   <div class="warn">
     <span class="tag">Before exposing an instance</span>
     <p>
-      Self-registration is on in the bundled realm, which is right for evaluation and wrong for the
-      public internet. A ban button is whack-a-mole if the same person can register again in ten
-      seconds. In rough order of value: turn registration off and invite people instead, require
-      email verification (which needs SMTP configured), add a captcha to the registration flow, and
-      set a password policy. None of that is enforced by the application, because none of it belongs
-      there. Also rotate the client secret, the one in the repository is public.
+      <code>keycloak/realm.json</code> is a local quickstart with permissive dev defaults. Before
+      exposing an instance: rotate <code>KEYCLOAK_CLIENT_SECRET</code>, delete the demo users
+      (<code>alice</code>, <code>bob</code>, <code>carol</code>, <code>outsider</code>), demo
+      organizations (<code>acme</code>, <code>globex</code>), and bootstrap <code>admin/admin</code>
+      account, tighten <code>redirectUris</code> from wildcards (<code>/*</code>) to exact HTTPS
+      callback paths (<code>/login/oauth2/code/keycloak</code> and <code>/</code>), disable
+      <code>directAccessGrantsEnabled</code> (ROPC), enable <code>verifyEmail: true</code> with
+      SMTP configured, and disable self-registration unless you pair it with CAPTCHA and a password
+      policy. See <code>SECURITY.md</code> for the full checklist.
     </p>
   </div>
   <div class="note">
@@ -3269,9 +3313,10 @@ kcadm.sh update realms/ichat-realm -s loginTheme=intellistream</code></pre>
 <section class="doc" id="pg-connections">
   <h3><span class="marker"></span>Connections and the pool</h3>
   <p>
-    Postgres defaults to <code>max_connections = 100</code>. The application ships with no pool
-    configuration at all, so it runs on HikariCP's Spring Boot default of <b>10</b>. The benchmark
-    harness raises that to 50, which is where the number in <code>scalability.md</code> comes from.
+    Postgres defaults to <code>max_connections = 100</code>. The Micronaut runtime configures
+    HikariCP with <b>20</b> writer connections by default (<code>ICHAT_DB_POOL_SIZE</code>). The
+    benchmark harness raises that to 50, which is where the number in <code>scalability.md</code>
+    comes from.
   </p>
   <p>
     Neither number was ever the limit. At 13,000 messages a second, acquiring a connection took
@@ -3466,7 +3511,7 @@ kcadm.sh update realms/ichat-realm -s loginTheme=intellistream</code></pre>
       <tr><td><code>effective_cache_size</code></td><td>768 MB</td><td>5 GB</td><td>22 GB</td><td>~70% of RAM, a hint only</td></tr>
       <tr><td><code>work_mem</code></td><td>4 MB</td><td>8 MB</td><td>16 MB</td><td>Per node. Stay small.</td></tr>
       <tr><td><code>maintenance_work_mem</code></td><td>128 MB</td><td>512 MB</td><td>1 GB</td><td>Times <code>autovacuum_max_workers</code> for the worst case</td></tr>
-      <tr><td><code>max_connections</code></td><td>100</td><td>100</td><td>100</td><td>The default. The app asks for 10.</td></tr>
+      <tr><td><code>max_connections</code></td><td>100</td><td>100</td><td>100</td><td>The default. The app asks for 20.</td></tr>
       <tr><td><code>max_wal_size</code></td><td>2 GB</td><td>4 GB</td><td>16 GB</td><td>Disk, not RAM. Check you have it.</td></tr>
       <tr><td><code>min_wal_size</code></td><td>512 MB</td><td>1 GB</td><td>2 GB</td><td></td></tr>
       <tr><td><code>checkpoint_timeout</code></td><td>15min</td><td>15min</td><td>15min</td><td>Independent of RAM</td></tr>
@@ -3669,7 +3714,7 @@ zfs create -o recordsize=128K -o compression=zstd-1 -o atime=off -o xattr=sa  ta
     <tbody>
       <tr>
         <td>Raising <code>max_connections</code></td>
-        <td><b>Actively harmful.</b> The app asks for 10. More backends cost memory and contention and buy nothing.</td>
+        <td><b>Actively harmful.</b> The app asks for 20. More backends cost memory and contention and buy nothing.</td>
       </tr>
       <tr>
         <td>Putting PgBouncer in front</td>
@@ -3692,7 +3737,7 @@ zfs create -o recordsize=128K -o compression=zstd-1 -o atime=off -o xattr=sa  ta
         <td><b>Barely applies.</b> It drives prefetch for bitmap heap scans, which this schema's keyset-paginated index scans do not produce.</td>
       </tr>
       <tr>
-        <td><code>io_method</code>, new in Postgres 18</td>
+        <td><code>io_method</code> (PostgreSQL 18+)</td>
         <td><b>Leave the default.</b> Asynchronous I/O targets large read-heavy scans. This workload's reads are fifty rows off an index.</td>
       </tr>
       <tr>
@@ -3799,7 +3844,7 @@ WHERE relname = 'messages';</code></pre>
     <!-- TODO: replace href with the real GitHub URL -->
     <a href="https://github.com/IntelliStream-DataHub/intellistream-chat" rel="noopener">GitHub</a>
     <span class="sep">&bull;</span>
-    Built with Spring Boot 4 + Java 25
+    Built with Micronaut 5 + Java 25
   </div>
 </footer>
 

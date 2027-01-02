@@ -20,6 +20,7 @@ import ai.intellistream.chat.domain.ChannelType;
 import ai.intellistream.chat.i18n.TimeFormats;
 import ai.intellistream.chat.moderation.StorageQuotaService;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.service.ChannelService;
 import io.micronaut.http.HttpRequest;
@@ -78,12 +79,17 @@ public class FilesController {
                                                           TenantContext tenant,
                                                           HttpRequest<?> request) {
         var me = currentUser.resolve(auth, tenant);
+        var channel = channels.requireById(me.tenantId(), channelId);
+        if (channel.type() == ChannelType.PRIVATE && !channels.isMember(channel, me)) {
+            // Return 404 identical to nonexistent/cross-tenant channel IDs so the HTML page
+            // never echoes private channel names in <title>/<h1> for non-members.
+            throw new ResourceNotFoundException("Channel not found: " + channelId);
+        }
         var model = new HashMap<String, Object>();
         timeFormats.into(model, me, request);
-        var channel = channels.requireById(me.tenantId(), channelId);
         model.put("me", me);
         model.put("channel", channel);
-        model.put("canRead", channel.type() == ChannelType.PUBLIC || channels.isMember(channel, me));
+        model.put("canRead", true);
         return new ModelAndView<>("channel-files", model);
     }
 }

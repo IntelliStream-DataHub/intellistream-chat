@@ -48,6 +48,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
 
+/**
+ * Serves per-workspace branding logos ({@code /branding/logo/{tenantSlug}} and legacy
+ * {@code /branding/logo}).
+ *
+ * <p><strong>Proxy-poisoning prevention:</strong> Every response — including {@code 302} fallback
+ * redirects, {@code 304}, {@code 403}, {@code 404}, and versioned {@code immutable} logos — sets
+ * {@code Cache-Control: private, ...} (never {@code public}) so reverse proxies and shared CDNs
+ * never cache one tenant's logo or redirect and serve it across tenant boundaries. The legacy
+ * unkeyed {@code /branding/logo} route additionally enforces {@code private, no-store} because its
+ * URL does not include the tenant slug.
+ */
 @Controller
 @Secured(SecurityRule.IS_ANONYMOUS)
 @ExecuteOn(TaskExecutors.BLOCKING)
@@ -129,10 +140,13 @@ public class BrandingRestController {
         var etag = "\"" + tenantId + "-" + s.logoPath() + "-" + version + "\"";
         String cacheControl;
         if (slugKeyed) {
+            // Always "private" (never "public") so shared reverse proxies/CDNs cannot cache one
+            // tenant's logo for another caller; browser caching is still allowed on versioned URLs.
             cacheControl = (versionParam != null && version > 0 && versionParam.longValue() == version)
                     ? "private, max-age=31536000, immutable"
                     : "private, max-age=86400";
         } else {
+            // Legacy /branding/logo is not tenant-keyed in the URL, so forbid even browser caching.
             cacheControl = "private, no-store";
         }
         if (slugKeyed && UploadParts.etagMatches(request, etag)) {
@@ -152,6 +166,8 @@ public class BrandingRestController {
                 .header(HttpHeaders.CACHE_CONTROL, cacheControl)
                 .header("X-Content-Type-Options", "nosniff");
         if (isSvg) {
+            // Admin uploads reject SVG, but force download if a legacy SVG ever exists on disk
+            // so inline scripts cannot execute in the application origin.
             resp.header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"logo.svg\"");
         }
         return resp;

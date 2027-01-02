@@ -164,9 +164,8 @@ public class ChannelRestController {
                              Authentication auth,
                              TenantContext tenant) {
         var me = currentUser.resolve(auth, tenant);
-        if (!rateLimiter.tryAcquire(me, "channel-create", 20, Duration.ofMinutes(1))) {
-            throw new RateLimitExceededException("channel create rate exceeded");
-        }
+        // Channel creation policy and the 10/hour per-user rate limit are enforced inside
+        // ChannelService.create.
         return ChannelDto.from(channelService.create(body.name(), body.description(), body.type(),
                 me, CurrentUser.isWorkspaceAdmin(auth, tenant)));
     }

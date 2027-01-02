@@ -59,7 +59,20 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** Tool registry and execution layer for the IntelliStream Chat MCP server. */
+/**
+ * Tool registry and execution layer for the IntelliStream Chat MCP server.
+ *
+ * <p><strong>Tenant pinning &amp; least privilege:</strong> Every tool executes under the already
+ * resolved, tenant-pinned {@link User} ({@code me.tenantId()}) and {@link TenantContext}. All
+ * channel, conversation, directory, reaction, and Lucene search queries are scoped strictly to
+ * {@code me.tenantId()}, and {@code search_messages} always passes {@code admin = false} so
+ * personal API keys and MCP clients never elevate to {@code ScopeKind.EVERYWHERE} or admin tools.
+ *
+ * <p><strong>Shared rate limits:</strong> Action-specific budgets ({@code http-send},
+ * {@code dm-http-send}, {@code search}, {@code user-search}, {@code reaction-toggle}) reuse the
+ * same {@link RateLimiter} action keys as the REST controllers so MCP clients cannot bypass
+ * per-user REST budgets; {@link McpController} additionally enforces outer HTTP and tool-call caps.
+ */
 @Singleton
 public class McpToolDispatcher {
 
@@ -432,9 +445,10 @@ public class McpToolDispatcher {
         var attachments = attachmentService.findForMessage(message.id()).stream()
                 .map(AttachmentDto::from).toList();
         var reactions = reactionService.groupingsFor(message.id(), me);
+        long replyCount = message.isThreadReply() ? 0L : messageService.threadReplyCount(message.id());
         var dto = linkPreviews.decorate(me.tenantId(), MessageDto.from(message, author,
                 markdown.render(me.tenantId(), message.bodyMarkdown()),
-                attachments, reactions, 0, List.of(), pollService.pollFor(message.id(), me), null));
+                attachments, reactions, replyCount, List.of(), pollService.pollFor(message.id(), me), null));
         wsHub.broadcast("/topic/channels/" + dto.channelId(), MessageEvent.updated(dto));
         var out = new LinkedHashMap<String, Object>();
         out.put("messageId", message.id());

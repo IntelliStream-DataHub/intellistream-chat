@@ -4,7 +4,7 @@
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
     <meta name="theme-color" content="#1e325c"/>
-    <title th:text="${activeChannel != null ? '#' + activeChannel.name + ' · ' + appTitle : appTitle}">IntelliStream Chat</title>
+    <title th:text="${activeChannel != null and (isMember or activeChannel.type.name() == 'PUBLIC') ? '#' + activeChannel.name + ' · ' + appTitle : appTitle}">IntelliStream Chat</title>
     <link rel="icon" th:href="${brandingLogoUrl != null ? brandingLogoUrl : appFaviconUrl}"/>
     <link rel="preload" href="/fonts/figtree-latin.woff2?v=1" as="font" type="font/woff2" crossorigin/>
     <th:block th:replace="~{fragments/assets :: css('app')}"/>
@@ -83,12 +83,6 @@
                     <button type="submit">Create</button>
                 </form>
             </details>
-        </div>
-
-        <div th:if="${activeChannel != null and !isMember and activeChannel.type.name() == 'PRIVATE'}"
-             class="empty-state">
-            <h2>#<span th:text="${activeChannel.name}">channel</span></h2>
-            <p>This is a private channel. Ask an admin for an invitation.</p>
         </div>
 
         <div th:if="${activeChannel != null and (isMember or activeChannel.type.name() == 'PUBLIC')}"

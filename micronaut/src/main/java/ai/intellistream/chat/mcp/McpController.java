@@ -52,7 +52,20 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** Stateless Streamable HTTP Model Context Protocol (MCP) server endpoint at {@code /mcp}. */
+/**
+ * Stateless Streamable HTTP Model Context Protocol (MCP) server endpoint at {@code /mcp}.
+ *
+ * <p><strong>Tenant pinning:</strong> Personal API keys are bound to a single
+ * {@code (tenant_id, user_id)} at authentication time, and multi-org Bearer JWTs resolve one
+ * {@link TenantContext} via {@code X-Tenant} or custom-domain {@code Host} in
+ * {@code TenantResolutionFilter} before reaching this controller. Every JSON-RPC dispatch runs
+ * strictly inside that resolved {@link TenantContext}.
+ *
+ * <p><strong>Layered rate limits:</strong> Enforces an outer HTTP envelope cap
+ * ({@code mcp-http-request}: 300/min, HTTP {@code 429}) and a per-user {@code tools/call} cap
+ * ({@code mcp-tool-call}: 120/min, JSON-RPC {@code isError: true}) on top of the per-action
+ * budgets shared with REST controllers inside {@link McpToolDispatcher}.
+ */
 @Controller("/mcp")
 @Secured(SecurityRule.IS_AUTHENTICATED)
 @ExecuteOn(TaskExecutors.BLOCKING)
@@ -112,11 +125,18 @@ public class McpController {
                                        Authentication auth,
                                        TenantContext tenant) throws IOException {
         if (!enabled) {
+            // Release StreamingNettyByteBody on every early exit before toInputStream().
             request.byteBody().allowDiscard();
             return json(HttpStatus.NOT_FOUND,
                     McpProtocol.errorResponse(null, McpProtocol.METHOD_NOT_FOUND, "MCP server is disabled."));
         }
-        var me = currentUser.resolve(auth, tenant);
+        User me;
+        try {
+            me = currentUser.resolve(auth, tenant);
+        } catch (RuntimeException ex) {
+            request.byteBody().allowDiscard();
+            throw ex;
+        }
         if (!rateLimiter.tryAcquire(me, "mcp-http-request", 300, Duration.ofMinutes(1))) {
             request.byteBody().allowDiscard();
             return HttpResponse.status(HttpStatus.TOO_MANY_REQUESTS)
