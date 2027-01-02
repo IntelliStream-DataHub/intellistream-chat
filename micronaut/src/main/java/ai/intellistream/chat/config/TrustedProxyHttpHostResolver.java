@@ -23,23 +23,29 @@ import io.micronaut.http.HttpRequest;
 import io.micronaut.http.server.HttpServerConfiguration;
 import io.micronaut.http.server.util.DefaultHttpHostResolver;
 import io.micronaut.runtime.server.EmbeddedServer;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import org.jspecify.annotations.Nullable;
 
 import java.net.InetAddress;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
  * Replaces Micronaut's {@link DefaultHttpHostResolver} so {@code X-Forwarded-Proto},
  * {@code X-Forwarded-Host}, and {@code X-Forwarded-Port} are honoured <b>only</b> when the peer is
- * a trusted local/private reverse proxy ({@link SecurityHeadersFilter#isTrustedProxyAddress}).
+ * allowed by {@link TrustedProxyPolicy} ({@code ichat.proxy.trusted-cidrs}).
  *
- * <p>Matches Tomcat's {@code RemoteIpValve} and the repository's documented nginx/HAProxy setups:
+ * <p>Security invariants:
  * <ul>
  *   <li>Ignores RFC 7239 {@code Forwarded} completely, and ignores all {@code X-Forwarded-*}
- *       headers from untrusted public peers.</li>
- *   <li>For trusted proxies, extracts the client-facing (first) value from comma-separated
- *       multi-hop headers.</li>
+ *       headers from untrusted peers.</li>
+ *   <li>For trusted proxies, joins duplicate header lines and extracts the <b>rightmost</b> (last)
+ *       non-blank value from comma-separated {@code X-Forwarded-*} headers so a client-injected
+ *       leftmost value or duplicate header line cannot spoof origin or custom-domain routing behind
+ *       an appending proxy. In multi-proxy chains, the final trusted proxy hop must therefore
+ *       overwrite/forward the external scheme, host, and port.</li>
  *   <li>Falls back to {@code Host} when {@code X-Forwarded-Host} is omitted (HAProxy parity).</li>
  *   <li>Gives explicit {@code X-Forwarded-Port} precedence over an embedded {@code Host:port}
  *       (matching Tomcat's {@code RemoteIpValve}), while never doubling ports when both match.</li>
@@ -52,11 +58,20 @@ import java.util.Optional;
 public final class TrustedProxyHttpHostResolver extends DefaultHttpHostResolver {
 
     private final HttpServerConfiguration serverConfiguration;
+    private final TrustedProxyPolicy trustedProxyPolicy;
 
     public TrustedProxyHttpHostResolver(HttpServerConfiguration serverConfiguration,
                                         BeanProvider<EmbeddedServer> embeddedServer) {
+        this(serverConfiguration, embeddedServer, TrustedProxyPolicy.defaults());
+    }
+
+    @Inject
+    public TrustedProxyHttpHostResolver(HttpServerConfiguration serverConfiguration,
+                                        BeanProvider<EmbeddedServer> embeddedServer,
+                                        TrustedProxyPolicy trustedProxyPolicy) {
         super(serverConfiguration, embeddedServer);
         this.serverConfiguration = serverConfiguration;
+        this.trustedProxyPolicy = Objects.requireNonNull(trustedProxyPolicy, "trustedProxyPolicy");
     }
 
     @Override
@@ -64,25 +79,37 @@ public final class TrustedProxyHttpHostResolver extends DefaultHttpHostResolver 
         if (request == null) {
             return validateHost(getEmbeddedHost());
         }
-        String resolved = resolveRequestOrigin(request, serverConfiguration.getHostResolution())
+        String resolved = resolveRequestOrigin(
+                request, serverConfiguration.getHostResolution(), trustedProxyPolicy)
                 .orElseGet(this::getEmbeddedHost);
         return validateHost(resolved);
     }
 
     /**
      * Resolve the request's external {@code scheme://host[:port]} origin strictly from request
-     * headers (with trusted-proxy {@code X-Forwarded-*} support). Returns {@link Optional#empty()}
-     * when neither {@code X-Forwarded-Host} nor {@code Host} contains a valid authority, allowing
+     * headers using {@link TrustedProxyPolicy#active()}. Returns {@link Optional#empty()} when
+     * neither {@code X-Forwarded-Host} nor {@code Host} contains a valid authority, allowing
      * callers such as WebSocket origin verification to fail closed.
      */
     public static Optional<String> resolveRequestOrigin(
             HttpRequest<?> request,
-            HttpServerConfiguration.HostResolutionConfiguration cfg) {
+            HttpServerConfiguration.@Nullable HostResolutionConfiguration cfg) {
+        return resolveRequestOrigin(request, cfg, TrustedProxyPolicy.active());
+    }
+
+    /**
+     * Resolve the request's external {@code scheme://host[:port]} origin strictly from request
+     * headers using an explicit {@link TrustedProxyPolicy}.
+     */
+    public static Optional<String> resolveRequestOrigin(
+            HttpRequest<?> request,
+            HttpServerConfiguration.@Nullable HostResolutionConfiguration cfg,
+            TrustedProxyPolicy proxyPolicy) {
         if (request == null) {
             return Optional.empty();
         }
         String scheme = request.isSecure() ? "https" : "http";
-        boolean trusted = SecurityHeadersFilter.isTrustedProxyAddress(request.getRemoteAddress());
+        boolean trusted = proxyPolicy != null && proxyPolicy.isTrusted(request.getRemoteAddress());
 
         String rawHost;
         Integer explicitPort = null;
@@ -95,15 +122,21 @@ public final class TrustedProxyHttpHostResolver extends DefaultHttpHostResolver 
             String portHeader = (cfg != null && notBlank(cfg.getPortHeader()))
                     ? cfg.getPortHeader() : "X-Forwarded-Port";
 
-            String forwardedProto = firstHop(request.getHeaders().get(protoHeader));
+            // Always join duplicate header lines and take the rightmost hop added by our trusted
+            // proxy rather than the leftmost entry, which an external client can inject when a
+            // proxy appends rather than overwrites.
+            String forwardedProto = TrustedProxyPolicy.lastHop(
+                    TrustedProxyPolicy.joinedHeader(request, protoHeader));
             if ("http".equalsIgnoreCase(forwardedProto) || "https".equalsIgnoreCase(forwardedProto)) {
                 scheme = forwardedProto.toLowerCase(Locale.ROOT);
             }
-            rawHost = firstHop(request.getHeaders().get(hostHeader));
+            rawHost = TrustedProxyPolicy.lastHop(
+                    TrustedProxyPolicy.joinedHeader(request, hostHeader));
             if (!notBlank(rawHost)) {
-                rawHost = firstHop(request.getHeaders().get(HttpHeaders.HOST));
+                rawHost = trimOrNull(request.getHeaders().get(HttpHeaders.HOST));
             }
-            explicitPort = parsePort(firstHop(request.getHeaders().get(portHeader)));
+            explicitPort = parsePort(TrustedProxyPolicy.lastHop(
+                    TrustedProxyPolicy.joinedHeader(request, portHeader)));
         } else {
             // Untrusted peer: ignore Forwarded / X-Forwarded-* completely; use direct Host + transport scheme.
             rawHost = trimOrNull(request.getHeaders().get(HttpHeaders.HOST));
@@ -177,13 +210,6 @@ public final class TrustedProxyHttpHostResolver extends DefaultHttpHostResolver 
                 || ("http".equals(scheme) && port == 80)
                 || ("https".equals(scheme) && port == 443);
         return isDefault ? scheme + "://" + host : scheme + "://" + host + ":" + port;
-    }
-
-    private static String firstHop(String headerValue) {
-        if (headerValue == null) return null;
-        int comma = headerValue.indexOf(',');
-        String first = (comma >= 0 ? headerValue.substring(0, comma) : headerValue).trim();
-        return first.isEmpty() ? null : first;
     }
 
     private static String trimOrNull(String value) {

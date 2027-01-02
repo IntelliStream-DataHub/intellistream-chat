@@ -17,7 +17,9 @@
 package ai.intellistream.chat.security;
 
 import io.micronaut.security.authentication.Authentication;
+import org.jspecify.annotations.Nullable;
 
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +42,7 @@ public final class ApiKeyAuthentication implements Authentication {
     private final long userId;
     private final String username;
     private final String subject;
+    private final @Nullable Instant expiresAt;
     private final Map<String, Object> attributes;
 
     public ApiKeyAuthentication(long tenantId,
@@ -47,11 +50,21 @@ public final class ApiKeyAuthentication implements Authentication {
                                 long userId,
                                 String username,
                                 String subject) {
+        this(tenantId, tenantSlug, userId, username, subject, null);
+    }
+
+    public ApiKeyAuthentication(long tenantId,
+                                String tenantSlug,
+                                long userId,
+                                String username,
+                                String subject,
+                                @Nullable Instant expiresAt) {
         this.tenantId = tenantId;
         this.tenantSlug = Objects.requireNonNull(tenantSlug, "tenantSlug");
         this.userId = userId;
         this.username = Objects.requireNonNull(username, "username");
         this.subject = Objects.requireNonNull(subject, "subject");
+        this.expiresAt = expiresAt;
         this.attributes = Map.of(
                 "sub", this.subject,
                 "preferred_username", this.username,
@@ -78,6 +91,11 @@ public final class ApiKeyAuthentication implements Authentication {
 
     public String getSubject() {
         return subject;
+    }
+
+    /** Optional key expiration timestamp enforced on long-lived WebSocket connections. */
+    public @Nullable Instant getExpiresAt() {
+        return expiresAt;
     }
 
     @Override

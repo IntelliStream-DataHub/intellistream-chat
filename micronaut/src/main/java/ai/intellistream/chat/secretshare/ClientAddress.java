@@ -16,7 +16,7 @@
 
 package ai.intellistream.chat.secretshare;
 
-import ai.intellistream.chat.config.SecurityHeadersFilter;
+import ai.intellistream.chat.config.TrustedProxyPolicy;
 import io.micronaut.http.HttpRequest;
 import org.jspecify.annotations.Nullable;
 
@@ -29,53 +29,23 @@ public final class ClientAddress {
 
     private ClientAddress() {}
 
-    static final int MAX_LENGTH = 45;
+    static final int MAX_LENGTH = TrustedProxyPolicy.MAX_IP_LITERAL_LEN;
 
     public static @Nullable String literalOrNull(@Nullable String raw) {
-        if (raw == null) return null;
-        var s = raw.strip();
-        if (s.length() > 2 && s.charAt(0) == '[' && s.charAt(s.length() - 1) == ']') {
-            s = s.substring(1, s.length() - 1);
-        }
-        if (s.isEmpty() || s.length() > MAX_LENGTH || s.indexOf('%') >= 0) {
+        InetAddress parsed = TrustedProxyPolicy.parseIpLiteral(raw);
+        if (parsed == null) {
             return null;
         }
-        try {
-            var text = InetAddress.ofLiteral(s).getHostAddress();
-            return text.length() <= MAX_LENGTH ? text : null;
-        } catch (IllegalArgumentException notALiteral) {
-            return null;
-        }
+        String text = parsed.getHostAddress();
+        return text != null && text.length() <= MAX_LENGTH ? text : null;
     }
 
     /**
      * Resolves the client's IP literal, walking {@code X-Forwarded-For} right-to-left past trusted
-     * internal reverse proxies only when the direct socket peer is a trusted proxy (matching
-     * {@code ApiKeyAuthenticationFetcher.resolveClientIp}).
+     * reverse proxies configured via {@link TrustedProxyPolicy} ({@code ichat.proxy.trusted-cidrs})
+     * only when the direct socket peer is trusted.
      */
     public static @Nullable String fromRequest(@Nullable HttpRequest<?> request) {
-        if (request == null) return null;
-        var remote = request.getRemoteAddress();
-        String fallback = (remote != null && remote.getAddress() != null)
-                ? literalOrNull(remote.getAddress().getHostAddress()) : null;
-        if (!SecurityHeadersFilter.isTrustedProxyAddress(remote)) {
-            return fallback;
-        }
-        String xff = request.getHeaders().get("X-Forwarded-For");
-        if (xff == null || xff.isBlank()) {
-            return fallback;
-        }
-        String[] parts = xff.split(",");
-        for (int i = parts.length - 1; i >= 0; i--) {
-            String candidate = literalOrNull(parts[i]);
-            if (candidate == null) {
-                return fallback;
-            }
-            InetAddress addr = InetAddress.ofLiteral(candidate);
-            if (!SecurityHeadersFilter.isTrustedProxy(addr)) {
-                return candidate;
-            }
-        }
-        return fallback;
+        return TrustedProxyPolicy.active().resolveClientIp(request);
     }
 }

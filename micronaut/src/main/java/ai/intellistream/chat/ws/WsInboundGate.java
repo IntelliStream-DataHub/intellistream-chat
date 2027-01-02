@@ -21,6 +21,7 @@ import ai.intellistream.chat.moderation.SuspensionRegistry;
 import ai.intellistream.chat.security.AccessDeniedException;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.UnauthenticatedException;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
 
@@ -38,8 +39,9 @@ import java.util.regex.Pattern;
  *       subscription strings, and non-{@code /app/} sends are always rejected).</li>
  *   <li>Partitions tenant-wide open topics ({@code /topic/presence}, {@code /topic/users}) under
  *       {@code tenant:{tenantId}:{dest}} and user queues under {@code user:{userId}:{dest}}.</li>
- *   <li>Lock-free {@link SuspensionRegistry} check by tenant-scoped {@code userId} on every
- *       {@code sub} and {@code send}, closing suspended sockets immediately with 1008 Policy Violation.</li>
+ *   <li>Lock-free {@link SuspensionRegistry} check by tenant-scoped {@code userId} AND credential
+ *       expiration check ({@link WsHub#isPastHardExpiry(WsClient, long)}) on every {@code sub} and
+ *       {@code send}, closing suspended or expired sockets immediately with 1008 Policy Violation.</li>
  *   <li>Per-session subscribe budget ({@code 2000/min}, inline on {@link WsClient}) AND
  *       cross-session tenant-scoped per-user subscribe budget ({@code 4000/min}, keyed by
  *       {@code user.rateLimitKey()} in {@link RateLimiter}).</li>
@@ -90,6 +92,7 @@ public class WsInboundGate {
 
     public void handleSubscribe(WsClient client, WsFrame frame) {
         refuseIfSuspended(client);
+        refuseIfExpired(client);
 
         String dest = frame.dest();
         if (dest == null || dest.isBlank()) {
@@ -179,6 +182,7 @@ public class WsInboundGate {
 
     public @Nullable WsAppHandler resolveSendHandler(WsClient client, WsFrame frame) {
         refuseIfSuspended(client);
+        refuseIfExpired(client);
         String dest = frame.dest();
         if (dest == null || !dest.startsWith(APP_PREFIX)) {
             throw new AccessDeniedException("Messages are sent to " + APP_PREFIX + "** only");
@@ -193,6 +197,7 @@ public class WsInboundGate {
 
     public void executeSend(WsClient client, WsAppHandler handler, WsFrame frame) {
         refuseIfSuspended(client);
+        refuseIfExpired(client);
         handler.handle(client, frame.dest(), frame.body());
     }
 
@@ -208,6 +213,27 @@ public class WsInboundGate {
         if (suspensions.isSuspendedUserId(client.userId())) {
             hub.closeAllForUser(client.userId(), WsHub.SUSPENDED_CLOSE);
             throw new AccountSuspendedException(client.username());
+        }
+    }
+
+    /**
+     * Enforces bounded WebSocket lifetimes (Bearer JWT {@code exp}, API key expiry, or browser
+     * OIDC refresh window) on every inbound {@code sub}/{@code send}, closing only this expired
+     * socket with {@link WsHub#TOKEN_EXPIRED_CLOSE} so newer tabs/keys for the user remain alive.
+     *
+     * <p>Stateless Bearer JWT and API-key sockets hard-expire immediately with zero grace.
+     * Browser OIDC sockets trigger asynchronous in-place revalidation ahead of deadline and
+     * hard-expire if the lease is not extended within {@link WsHub#REVALIDATION_GRACE_MS}.
+     */
+    private void refuseIfExpired(WsClient client) {
+        long nowMs = System.currentTimeMillis();
+        if (hub.canRevalidateInPlace(client)) {
+            hub.triggerRevalidationIfDue(client, nowMs);
+        }
+        if (hub.isPastHardExpiry(client, nowMs)) {
+            hub.unregister(client);
+            client.closeAndForceDrop(WsHub.TOKEN_EXPIRED_CLOSE);
+            throw new UnauthenticatedException("WebSocket token expired");
         }
     }
 

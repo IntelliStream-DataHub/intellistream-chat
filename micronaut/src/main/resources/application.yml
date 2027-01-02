@@ -192,6 +192,13 @@ endpoints:
 ichat:
   assets:
     unbundled: ${ICHAT_ASSETS_UNBUNDLED:false}
+  proxy:
+    # Comma-separated IP/CIDR allowlist of reverse proxies permitted to supply
+    # X-Forwarded-{For,Host,Proto,Port} (or "none" to disable proxy header trust).
+    # Defaults to Tomcat RemoteIpValve internal-proxy ranges; narrow to your exact proxy CIDR in
+    # production. X-Forwarded-{Proto,Host,Port} use the rightmost hop to prevent client spoofing,
+    # so in multi-proxy chains the final trusted proxy must overwrite/forward external scheme/host/port.
+    trusted-cidrs: ${ICHAT_PROXY_TRUSTED_CIDRS:`127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,::1/128,fe80::/10,fc00::/7`}
   datasource:
     replica:
       enabled: ${ICHAT_DB_REPLICA_ENABLED:false}
@@ -251,10 +258,6 @@ ichat:
     purge-interval-ms: ${ICHAT_PURGE_INTERVAL_MS:3600000}
     purge-batch-size: ${ICHAT_PURGE_BATCH_SIZE:500}
     purge-max-batches: ${ICHAT_PURGE_MAX_BATCHES:200}
-    keycloak-writethrough:
-      enabled: ${ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_ENABLED:false}
-      server-url: ${ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_SERVER_URL:}
-      timeout-millis: ${ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_TIMEOUT_MILLIS:5000}
   cleanup:
     enabled: ${ICHAT_CLEANUP_ENABLED:true}
     dry-run: ${ICHAT_CLEANUP_DRY_RUN:true}
@@ -304,7 +307,8 @@ ichat:
   api-docs:
     enabled: ${ICHAT_API_DOCS_ENABLED:true}
   identity:
-    link-by-verified-email: ${ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL:true}
+    # Opt-in only during realm migrations (default false prevents hijacking recycled corporate emails).
+    link-by-verified-email: ${ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL:false}
   ratelimit:
     enabled: ${ICHAT_RATELIMIT_ENABLED:true}
   write-behind:

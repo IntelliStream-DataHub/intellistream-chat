@@ -16,7 +16,7 @@
 
 package ai.intellistream.chat.security;
 
-import ai.intellistream.chat.config.SecurityHeadersFilter;
+import ai.intellistream.chat.config.TrustedProxyPolicy;
 import io.micronaut.core.order.Ordered;
 import io.micronaut.http.HttpHeaders;
 import io.micronaut.http.HttpMethod;
@@ -37,6 +37,7 @@ import io.micronaut.http.filter.ServerFilterPhase;
 import io.micronaut.http.server.netty.NettyHttpRequest;
 import io.micronaut.security.authentication.Authentication;
 import io.micronaut.security.filters.SecurityFilter;
+import jakarta.inject.Inject;
 import org.jspecify.annotations.Nullable;
 
 import java.net.URLDecoder;
@@ -45,23 +46,33 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiFunction;
 
 /**
  * Double-submit cookie CSRF protection + Bearer-vs-Session isolation (matching Spring's two
- * filter chains):
+ * filter chains).
+ *
+ * <p><b>Filter ordering ({@code SECURITY.after() + 10}):</b> executes strictly after
+ * {@link SecurityFilter}, {@link TenantResolutionFilter} ({@code after() - 5}), and
+ * {@code SuspensionEnforcementFilter} ({@code after()}) so it inspects both the resolved
+ * {@link Authentication} type and the active {@link TenantContext}.
+ *
+ * <p><b>Security invariants:</b>
  * <ul>
- *   <li>Runs after {@link SecurityFilter} and {@code SuspensionEnforcementFilter} so it inspects
- *       the resolved {@link Authentication}, never just a raw {@code Authorization: Bearer} header.</li>
  *   <li>Refuses requests carrying {@code Authorization: Bearer ...} that fell back to a cookie
- *       session (e.g. a bogus/revoked Bearer header + session cookie).</li>
+ *       session (e.g. a bogus/revoked Bearer header + session cookie) with {@code 401}, even on
+ *       safe methods.</li>
+ *   <li>Restricts {@link ApiKeyAuthentication} strictly to programmatic endpoints ({@code /api/**},
+ *       {@code /mcp/**}, {@code /ws/**}, health/docs/assets), never browser UI routes.</li>
  *   <li>Exempts CSRF strictly by Java type ({@link ApiKeyAuthentication} or
  *       {@link BearerJwtAuthentication}) paired with an {@code Authorization: Bearer} header.</li>
  *   <li>Accepts the CSRF token from {@code X-XSRF-TOKEN} header OR (for HTML forms like
  *       {@code POST /logout}) the {@code _csrf} form parameter via non-destructive
- *       {@link ByteBody#split} capped at 64 KiB.</li>
+ *       {@link ByteBody#split} capped at 64 KiB (requiring explicit bounded {@code Content-Length}
+ *       without {@code Transfer-Encoding: chunked} to prevent unbounded memory buffering).</li>
  *   <li>Skips setting {@code XSRF-TOKEN} on static assets, {@code /actuator/health},
  *       {@code /branding/**}, and one-time secret links ({@code /s/**}).</li>
  * </ul>
@@ -90,6 +101,17 @@ public final class CsrfProtectionFilter implements Ordered {
             java.util.regex.Pattern.compile("(?i)(?:^|[;\\s])name=(?:\"_csrf\"|_csrf(?:\\s*;|$|\\r|\\n))");
     private static final SecureRandom RNG = new SecureRandom();
     private static final Base64.Encoder B64_URL = Base64.getUrlEncoder().withoutPadding();
+
+    private final TrustedProxyPolicy trustedProxyPolicy;
+
+    public CsrfProtectionFilter() {
+        this(TrustedProxyPolicy.defaults());
+    }
+
+    @Inject
+    public CsrfProtectionFilter(TrustedProxyPolicy trustedProxyPolicy) {
+        this.trustedProxyPolicy = Objects.requireNonNull(trustedProxyPolicy, "trustedProxyPolicy");
+    }
 
     @Override
     public int getOrder() {
@@ -279,7 +301,7 @@ public final class CsrfProtectionFilter implements Ordered {
                 .path("/")
                 .httpOnly(false)
                 .sameSite(SameSite.Strict)
-                .secure(SecurityHeadersFilter.isEffectivelyHttps(request));
+                .secure(trustedProxyPolicy.isEffectivelyHttps(request));
         response.cookie(cookie);
     }
 

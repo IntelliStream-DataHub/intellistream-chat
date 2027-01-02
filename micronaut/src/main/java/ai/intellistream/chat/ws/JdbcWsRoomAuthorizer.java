@@ -33,8 +33,15 @@ import java.sql.Connection;
 /**
  * Micronaut Data JDBC implementation of {@link WsRoomAuthorizer}, backed by
  * {@link ChannelAccessCache} with strict tenant ownership checks BEFORE any {@code PUBLIC} channel
- * short-circuit. Transactions are opened programmatically ONLY on cache misses so cached
- * public/member subscribes borrow zero Hikari connections during reconnect storms.
+ * short-circuit.
+ *
+ * <p><b>Primary-DB read invariant:</b> every cache-miss lookup and membership existence check runs
+ * inside {@code txManager.executeWrite(...)} (routed to the primary writer pool, NEVER the read
+ * replica). Reading membership from a lagging replica would let a kicked/departed user regain a
+ * live WebSocket subscription during replication lag AND re-poison {@link ChannelAccessCache}'s
+ * 60-second write-access cache (because {@code versionBeforeRead} is captured after eviction
+ * already completed). Transactions are still opened programmatically ONLY on cache misses so
+ * cached subscribes borrow zero Hikari connections during reconnect storms.
  */
 @Singleton
 public class JdbcWsRoomAuthorizer implements WsRoomAuthorizer {
@@ -66,7 +73,8 @@ public class JdbcWsRoomAuthorizer implements WsRoomAuthorizer {
             throw new AccessDeniedException("Not a member of channel " + channelId);
         }
         long versionBeforeRead = accessCache.currentVersion();
-        var channel = accessCache.channel(channelId, id -> txManager.executeRead(status ->
+        // Primary read on cache miss inside this authorizer so WS subscribe misses read fresh channel state.
+        var channel = accessCache.channel(channelId, id -> txManager.executeWrite(status ->
                 channels.findById(id).orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + id))));
         // CRITICAL: enforce tenant isolation BEFORE the PUBLIC channel short-circuit so a user in
         // Tenant B can never subscribe to (or even probe the existence of) Tenant A's channels.
@@ -82,7 +90,8 @@ public class JdbcWsRoomAuthorizer implements WsRoomAuthorizer {
         if (accessCache.hasWriteAccess(channelId, user.id())) {
             return;
         }
-        boolean isMember = txManager.executeRead(status ->
+        // MANDATORY primary read: prevents replica-lag authz bypass AND ChannelAccessCache poisoning.
+        boolean isMember = txManager.executeWrite(status ->
                 channelMembers.existsByChannelIdAndUserId(channelId, user.id()));
         if (!isMember) {
             throw new AccessDeniedException("Not a member of channel " + channelId);
@@ -97,7 +106,8 @@ public class JdbcWsRoomAuthorizer implements WsRoomAuthorizer {
         if (user.id() == null || user.tenantId() == null) {
             throw new AccessDeniedException("Not a member of conversation " + conversationId);
         }
-        txManager.executeRead(status -> {
+        // MANDATORY primary read: prevents departed group-DM members from re-subscribing during replica lag.
+        txManager.executeWrite(status -> {
             var conversation = conversations.findByIdAndTenantId(conversationId, user.tenantId())
                     .orElseThrow(() -> new ResourceNotFoundException("Conversation not found: " + conversationId));
             if (!conversationMembers.existsByConversationIdAndUserId(conversation.id(), user.id())) {
