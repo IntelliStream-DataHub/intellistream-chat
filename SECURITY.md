@@ -90,10 +90,15 @@ authentication, HTTP/WebSocket routing, database foreign keys, search, caching, 
     client is not cut off within that interval by a Keycloak-only removal. For immediate
     offboarding of regular members, **suspend the user in `/admin`**. For a departing workspace
     administrator whose stored `users.admin` flag is still `true` (because they have not made a
-    subsequent browser or JWT request after leaving `/workspace-admins`), `/admin` refuses
-    suspension until `users.admin` is cleared; operators requiring immediate API-key revocation
-    should revoke their rows in `api_keys` (and clear `users.admin = false` before suspending in
-    `/admin`).
+    subsequent browser or JWT request after leaving `/workspace-admins`), `/admin` intentionally
+    refuses direct suspension to prevent mutual admin lockout; instead, remove them in Keycloak and
+    use **Revoke credentials** (`POST /admin/users/{id}/revoke-credentials`) in `/admin`, which
+    immediately revokes their tenant-scoped personal API keys, closes live WebSockets, and forces
+    immediate Keycloak OIDC revalidation on their next request (failing closed on new personal
+    API-key creation until revalidation succeeds). If a demoted admin remains in the Keycloak
+    organization without signing in again and you also want to place a local `suspended_at` ban row
+    on their dormant account, clear `users.admin = false` in PostgreSQL before suspending them in
+    `/admin`.
 - **Per-tenant personal API keys:** Personal API keys (`ichat_...`) are bound to a single
   `(tenant_id, user_id)` at creation, never carry admin privileges, and reject any conflicting
   `X-Tenant` header with `403 tenant_mismatch`.

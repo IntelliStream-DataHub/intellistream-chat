@@ -119,9 +119,14 @@ Before cutting over an existing realm (or when building a new production realm b
      a Keycloak-only removal alone. For immediate offboarding of regular members, suspend the user
      in `/admin`. For a departing workspace administrator whose stored `users.admin` flag is still
      `true` (because they have not made a subsequent browser/JWT request after leaving
-     `/workspace-admins`), `/admin` refuses suspension; revoke their active API keys in PostgreSQL
-     (`UPDATE api_keys SET revoked_at = now() WHERE tenant_id = <id> AND user_id = <uid> AND revoked_at IS NULL`)
-     and clear `users.admin = false` before suspending them in `/admin`.
+     `/workspace-admins`), `/admin` intentionally refuses direct suspension to prevent mutual admin
+     lockout; instead, remove them in Keycloak and click **Revoke credentials**
+     (`POST /admin/users/{id}/revoke-credentials`) in `/admin` to immediately revoke all their
+     tenant-scoped personal API keys, close their live WebSockets, and force immediate Keycloak
+     revalidation on their next request (failing closed on new API-key creation until revalidation
+     succeeds). Clearing `users.admin = false` in PostgreSQL is only needed if a demoted admin
+     remains in the organization without signing in again and you also want to record a local
+     `suspended_at` ban row in `/admin`.
 
 ## Notable operational differences
 

@@ -519,6 +519,25 @@ public class AdminController {
         return HttpResponse.seeOther(ADMIN_URI);
     }
 
+    @Post("/users/{id}/revoke-credentials")
+    @Consumes(MediaType.APPLICATION_FORM_URLENCODED)
+    public HttpResponse<?> revokeUserCredentials(@PathVariable Long id,
+                                                 @Nullable String note,
+                                                 @Nullable String expectedTenant,
+                                                 Authentication auth,
+                                                 TenantContext tenant,
+                                                 HttpRequest<?> request,
+                                                 @Nullable Session session) {
+        requireWorkspaceAdmin(auth, tenant);
+        var conflict = checkExpectedTenant(expectedTenant, tenant, request, session);
+        if (conflict != null) return conflict;
+        var me = currentUser.resolve(auth, tenant);
+        var target = users.findByIdAndTenantId(id, tenant.tenantId())
+                .orElseThrow(() -> new ResourceNotFoundException("No such user: " + id));
+        flash(session, banService.revokeCredentials(me, target, note).summary());
+        return HttpResponse.seeOther(ADMIN_URI);
+    }
+
     @Post("/users/{id}/messages/purge")
     @Consumes(MediaType.ALL)
     public HttpResponse<?> purgeUserMessages(@PathVariable Long id,

@@ -24,7 +24,8 @@
  *   are rejected immediately.
  * - `socket.onopen` clears `destSubs` and every port's `meta.subs` BEFORE broadcasting `connected`
  *   so tabs re-establish clean server-side subscriptions after reconnect (preventing stale sub IDs).
- * - Close code `1008` never auto-reconnects blindly; for `1008 token_expired`, the worker probes
+ * - Close code `1008` never auto-reconnects blindly (including `suspended`, `identity_relinked`,
+ *   `forbidden`, `tenant_required`, `tenant_switched`); for `1008 token_expired`, the worker probes
  *   `GET /api/session` (triggering server-side OIDC org refresh), reconnects immediately if still
  *   authenticated in `ownerTenantSlug`, stops only on definitive `401`/`403` or parsed signed-out /
  *   switched responses, and retries the probe with capped backoff on transient network/5xx errors.
@@ -273,7 +274,7 @@ function openSocket() {
       probeSessionAndReconnect();
       return;
     }
-    // Do not auto-reconnect on 1008 Policy Violation (suspended / forbidden / tenant_required).
+    // Do not auto-reconnect on 1008 Policy Violation (suspended / identity_relinked / forbidden / tenant_required).
     if (wantActive && code !== 1008) {
       scheduleReconnect();
     }

@@ -475,11 +475,48 @@ class MultiTenantHttpAndAdminIsolationIT {
             var daveBrowser = new BrowserClient(port);
             assertThat(daveBrowser.loginSession(DAVE_SUB, "dave", "Dave AcmeAdmin",
                     List.of(OrgSpec.acmeAdmin())).statusCode()).isEqualTo(200);
-            assertThat(daveBrowser.get("/admin", Map.of(HttpHeaders.ACCEPT, "text/html")).statusCode()).isEqualTo(200);
+            var daveAdminPage = daveBrowser.get("/admin", Map.of(HttpHeaders.ACCEPT, "text/html"));
+            assertThat(daveAdminPage.statusCode()).isEqualTo(200);
+            var daveAcme = userRepo.findByTenantIdAndSubject(acme.id(), DAVE_SUB).orElseThrow();
+            assertThat(daveAdminPage.body())
+                    .contains("/admin/users/" + aliceAcme.id() + "/revoke-credentials")
+                    .doesNotContain("/admin/users/" + daveAcme.id() + "/revoke-credentials");
 
             assertThat(daveBrowser.postForm("/admin/users/" + aliceAcme.id() + "/suspend",
                     Map.of("note", "cannot ban admin", "expectedTenant", ACME_SLUG), Map.of()).statusCode())
                     .isEqualTo(400);
+
+            // Departing-admin credential revocation: dave CAN revoke an admin's acme API keys + WS
+            // sessions without hitting the peer-admin suspend guard; alice's pre-revocation Bearer
+            // JWT fails closed on POST /api/profile/api-keys (403), and her non-refreshable browser
+            // session is immediately invalidated (401) so she must sign back in, while globex keys
+            // stay valid and cross-tenant targets still return 404.
+            assertThat(daveBrowser.postForm("/admin/users/" + carolGlobex.id() + "/revoke-credentials",
+                    Map.of("note", "cross-tenant", "expectedTenant", ACME_SLUG), Map.of()).statusCode())
+                    .isEqualTo(404);
+            assertThat(daveBrowser.postForm("/admin/users/" + aliceAcme.id() + "/revoke-credentials",
+                    Map.of("note", "departing admin offboard", "expectedTenant", ACME_SLUG), Map.of()).statusCode())
+                    .isEqualTo(303);
+            assertThat(bearerGet(rawHttp, baseUrl + "/api/channels", aliceAcmeKey, null).statusCode())
+                    .isIn(401, 403);
+            assertThat(bearerPostJson(rawHttp, baseUrl + "/api/profile/api-keys", aliceJwt, ACME_SLUG,
+                    "{\"name\":\"jwt-blocked-after-revoke\",\"expiryDays\":30}").statusCode())
+                    .isEqualTo(403);
+            assertThat(aliceBrowser.postJson("/api/profile/api-keys",
+                    "{\"name\":\"blocked-after-revoke\",\"expiryDays\":30}", Map.of()).statusCode())
+                    .isEqualTo(401);
+            assertThat(bearerGet(rawHttp, baseUrl + "/api/me", aliceGlobexKey, null).statusCode())
+                    .isEqualTo(200);
+            // Alice signs in fresh (post-revocation login) and selects acme for the suspend-in-acme test below
+            assertThat(aliceBrowser.loginSession(ALICE_SUB, "alice", "Alice Anderson",
+                    List.of(OrgSpec.acmeAdmin(), OrgSpec.globexMember()),
+                    null, System.currentTimeMillis() + 1_000L).statusCode()).isEqualTo(200);
+            assertThat(aliceBrowser.postForm("/workspaces/switch", Map.of("tenant", ACME_SLUG), Map.of()).statusCode())
+                    .isEqualTo(303);
+            // Mint a fresh acme key for alice so the suspend test below also verifies ban-time revocation
+            String aliceAcmeKeyForBan = apiKeyService.create(aliceAcme, "acme-pre-ban-key", 7).rawToken();
+            assertThat(bearerGet(rawHttp, baseUrl + "/api/channels", aliceAcmeKeyForBan, null).statusCode())
+                    .isEqualTo(200);
 
             // Demote alice in acme to member, then suspend alice in acme
             userService.upsert(acme.id(), new UserService.ClaimView(
@@ -497,7 +534,7 @@ class MultiTenantHttpAndAdminIsolationIT {
             assertThat(aliceAcmeBrowserBanned.statusCode()).isEqualTo(403);
             assertThat(aliceAcmeBrowserBanned.body()).contains("account_suspended");
 
-            var aliceAcmeKeyAfterBan = bearerGet(rawHttp, baseUrl + "/api/channels", aliceAcmeKey, null);
+            var aliceAcmeKeyAfterBan = bearerGet(rawHttp, baseUrl + "/api/channels", aliceAcmeKeyForBan, null);
             assertThat(aliceAcmeKeyAfterBan.statusCode()).isIn(401, 403);
 
             // MEANWHILE: alice remains 100% ACTIVE in globex (Bearer JWT, globex API key, AND browser switch!)

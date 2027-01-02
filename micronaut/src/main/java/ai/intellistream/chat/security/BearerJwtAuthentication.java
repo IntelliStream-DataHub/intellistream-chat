@@ -67,14 +67,25 @@ public final class BearerJwtAuthentication implements Authentication {
      * {@link Date} (Nimbus default), {@link Instant}, and RFC 7519 numeric epoch seconds.
      */
     public @Nullable Instant getExpiresAt() {
-        Object exp = delegate.getAttributes().get("exp");
-        if (exp instanceof Date d) {
+        return claimInstant(delegate.getAttributes().get("exp"));
+    }
+
+    /**
+     * Returns the JWT's {@code iat} issued-at instant if present in the verified claims, supporting
+     * {@link Date} (Nimbus default), {@link Instant}, and RFC 7519 numeric epoch seconds.
+     */
+    public @Nullable Instant getIssuedAt() {
+        return claimInstant(delegate.getAttributes().get("iat"));
+    }
+
+    private static @Nullable Instant claimInstant(@Nullable Object raw) {
+        if (raw instanceof Date d) {
             return d.toInstant();
         }
-        if (exp instanceof Instant i) {
+        if (raw instanceof Instant i) {
             return i;
         }
-        if (exp instanceof Number n) {
+        if (raw instanceof Number n) {
             return Instant.ofEpochSecond(n.longValue());
         }
         return null;

@@ -58,6 +58,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 
@@ -101,6 +102,11 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
     private static final String SESSION_FLASH_KEY = "ichat.flash";
     private static final String SESSION_ERROR_KEY = "ichat.error";
     private static final String ATTR_ORG_REFRESH_FAILED = "ichat.orgRefreshFailed";
+    private static final String ATTR_LAST_CLEAN_ORG_REFRESH_AT = "ichat.lastCleanOrgRefreshAt";
+    private static final String ATTR_FORCED_REVALIDATION_SEQ = "ichat.forcedRevalidationSeq";
+    private static final String ATTR_FORCED_BACKOFF_SEQ = "ichat.forcedBackoffSeq";
+    private static final String ATTR_FORCED_BACKOFF_UNTIL = "ichat.forcedBackoffUntil";
+    private static final int MAX_SUBJECT_MARKS = 16_384;
     private static final Argument<Map<String, Object>> JSON_MAP = Argument.mapOf(String.class, Object.class);
     private static final List<String> PROFILE_CLAIMS = List.of(
             "preferred_username", "email", "email_verified", "name", "zoneinfo", "chat_max_upload_bytes");
@@ -125,6 +131,8 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
         record Invalidated() implements InternalRefreshOutcome {}
     }
 
+    private record SubjectMark(long seq, long markedAtMs) {}
+
     private final KeycloakOrgClaimsParser orgClaimsParser;
     private final KeycloakRolesFinder rolesFinder;
     private final UserRepository users;
@@ -142,6 +150,9 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
     private final LongSupplier clockMillis;
     private final ReentrantLock[] lockStripes;
     private final Set<String> inFlightSessions = ConcurrentHashMap.newKeySet();
+    private final AtomicLong subjectMarkSeq = new AtomicLong();
+    private final ConcurrentHashMap<String, SubjectMark> forcedRevalidateBySubject = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, SubjectMark> invalidatedBeforeBySubject = new ConcurrentHashMap<>();
 
     @Inject
     public OidcSessionRefreshService(
@@ -259,19 +270,106 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
     }
 
     /**
+     * Marks all existing browser OIDC sessions for {@code subject} as immediately due for a
+     * back-channel Keycloak organization/group revalidation (ignoring the normal
+     * {@code org-refresh-interval} cooldown). Until a clean refresh completes for this mark,
+     * {@link #isForcedRevalidationPending(Authentication)} returns {@code true} so sensitive
+     * operations such as personal API-key creation fail closed even if Keycloak is temporarily
+     * unreachable or the session has no refresh token.
+     */
+    public void forceRevalidationForSubject(@Nullable String subject) {
+        if (subject == null || subject.isBlank()) {
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        pruneMarksIfNeeded(forcedRevalidateBySubject, now);
+        forcedRevalidateBySubject.put(subject, new SubjectMark(subjectMarkSeq.incrementAndGet(), now));
+    }
+
+    /**
+     * Marks all existing browser OIDC sessions holding {@code subject} (issued at or before now)
+     * for immediate invalidation on their next HTTP request or WebSocket revalidation. Used when
+     * verified-email account relinking supersedes {@code subject} with a new OIDC subject so a
+     * stale browser tab probing {@code /api/session} is cleanly signed out instead of triggering a
+     * reverse relink back to the superseded subject.
+     */
+    public void invalidateSessionsForSubject(@Nullable String subject) {
+        if (subject == null || subject.isBlank()) {
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        pruneMarksIfNeeded(invalidatedBeforeBySubject, now);
+        invalidatedBeforeBySubject.put(subject, new SubjectMark(subjectMarkSeq.incrementAndGet(), now));
+    }
+
+    /**
+     * Returns {@code true} when {@code auth} has an unresolved forced revalidation or subject
+     * invalidation mark:
+     * <ul>
+     *   <li>For browser OIDC sessions: returns {@code true} until a clean Keycloak refresh
+     *       completes for the mark (including during transient Keycloak backoff or when the
+     *       session has no refresh token).</li>
+     *   <li>For stateless {@link BearerJwtAuthentication} callers: fails closed when the JWT's
+     *       {@code iat} is missing or not strictly later (in whole RFC 7519 epoch seconds) than
+     *       the subject's latest forced-revalidation/invalidation mark, preventing a pre-revocation
+     *       access token from minting a long-lived replacement API key.</li>
+     * </ul>
+     */
+    public boolean isForcedRevalidationPending(@Nullable Authentication auth) {
+        if (auth == null || auth instanceof ApiKeyAuthentication) {
+            return false;
+        }
+        String sub = stringAttr(auth.getAttributes(), "sub");
+        if (sub == null) {
+            return false;
+        }
+        SubjectMark inv = invalidatedBeforeBySubject.get(sub);
+        SubjectMark forced = forcedRevalidateBySubject.get(sub);
+        if (inv == null && forced == null) {
+            return false;
+        }
+        if (auth instanceof BearerJwtAuthentication bearer) {
+            long latestMarkMs = Math.max(
+                    inv != null ? inv.markedAtMs() : Long.MIN_VALUE,
+                    forced != null ? forced.markedAtMs() : Long.MIN_VALUE);
+            var issuedAt = bearer.getIssuedAt();
+            if (issuedAt == null) {
+                return true;
+            }
+            // JWT `iat` has 1-second granularity (truncated to whole epoch seconds): require an
+            // issued-at second strictly after the mark second so tokens issued before or during
+            // the revocation second cannot mint replacement API keys.
+            return issuedAt.getEpochSecond() <= Math.floorDiv(latestMarkMs, 1000L);
+        }
+        if (inv != null && isMarkUnresolved(auth, inv)) {
+            return true;
+        }
+        return forced != null && isMarkUnresolved(auth, forced);
+    }
+
+    /**
      * Checks whether the browser OIDC session is due for an organization/group claim refresh and,
      * if so, refreshes via Keycloak's token endpoint without holding the session lock during I/O.
+     *
+     * <p>If the session has an unresolved subject-invalidation mark — or an unresolved forced
+     * revalidation mark while back-channel refresh is unavailable (disabled or no refresh token) —
+     * the session is invalidated immediately so the user must re-authenticate via Keycloak.
      */
     public RefreshOutcome refreshIfDue(HttpRequest<?> request, Authentication auth) {
-        if (!enabled
-                || auth == null
+        if (auth == null
                 || auth instanceof ApiKeyAuthentication
                 || auth instanceof BearerJwtAuthentication) {
             return new RefreshOutcome.Current(auth);
         }
+        if (isSessionInvalidatedBySubjectMark(auth)) {
+            return invalidateRequestSession(request, auth);
+        }
         String initialRefreshToken = stringAttr(
                 auth.getAttributes(), KeycloakOpenIdAuthenticationMapper.ATTR_REFRESH_TOKEN);
-        if (initialRefreshToken == null) {
+        if (!enabled || initialRefreshToken == null) {
+            if (isForcedRevalidationPending(auth)) {
+                return invalidateRequestSession(request, auth);
+            }
             return new RefreshOutcome.Current(auth);
         }
         long now = clockMillis.getAsLong();
@@ -287,6 +385,19 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
             case InternalRefreshOutcome.Current c -> new RefreshOutcome.Current(c.authentication());
             case InternalRefreshOutcome.Invalidated ignored -> new RefreshOutcome.Invalidated();
         };
+    }
+
+    private RefreshOutcome invalidateRequestSession(HttpRequest<?> request, Authentication auth) {
+        var sessionOpt = SessionForRequest.find(request);
+        if (sessionOpt.isPresent()) {
+            var outcome = commitInvalidation(request, sessionOpt.get(), auth);
+            return switch (outcome) {
+                case InternalRefreshOutcome.Current c -> new RefreshOutcome.Current(c.authentication());
+                case InternalRefreshOutcome.Invalidated ignored -> new RefreshOutcome.Invalidated();
+            };
+        }
+        request.removeAttribute(SecurityFilter.AUTHENTICATION, Authentication.class);
+        return new RefreshOutcome.Invalidated();
     }
 
     /**
@@ -332,11 +443,16 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                 return RevalidationResult.INVALID;
             }
         }
+        if (isSessionInvalidatedBySubjectMark(currentAuth)) {
+            commitInvalidation(null, session, currentAuth);
+            return RevalidationResult.INVALID;
+        }
 
-        if (enabled
+        boolean canRefresh = enabled
                 && !(currentAuth instanceof ApiKeyAuthentication)
                 && !(currentAuth instanceof BearerJwtAuthentication)
-                && stringAttr(currentAuth.getAttributes(), KeycloakOpenIdAuthenticationMapper.ATTR_REFRESH_TOKEN) != null) {
+                && stringAttr(currentAuth.getAttributes(), KeycloakOpenIdAuthenticationMapper.ATTR_REFRESH_TOKEN) != null;
+        if (canRefresh) {
             if (isDue(currentAuth, clockMillis.getAsLong())) {
                 var outcome = refreshSessionIfDue(null, session);
                 if (outcome instanceof InternalRefreshOutcome.Invalidated) {
@@ -347,9 +463,11 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                     return RevalidationResult.TRANSIENT_ERROR;
                 }
                 currentAuth = cur.authentication();
-            } else if (Boolean.TRUE.equals(currentAuth.getAttributes().get(ATTR_ORG_REFRESH_FAILED))) {
-                // Previous refresh hit a transient error and is still in its 30s backoff window:
-                // never grant a full lease on stale org claims until a refresh actually succeeds.
+            } else if (Boolean.TRUE.equals(currentAuth.getAttributes().get(ATTR_ORG_REFRESH_FAILED))
+                    || isForcedRevalidationPending(currentAuth)) {
+                // Previous refresh hit a transient error and is still in its 30s backoff window
+                // (or a forced revalidation is still pending): never grant a full lease on stale
+                // org claims until a refresh actually succeeds.
                 return RevalidationResult.TRANSIENT_ERROR;
             }
             if (expectedSubject != null && !expectedSubject.isBlank()) {
@@ -358,6 +476,11 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                     return RevalidationResult.INVALID;
                 }
             }
+        } else if (isForcedRevalidationPending(currentAuth)) {
+            // Session has no refresh token (or back-channel refresh is disabled) and a forced
+            // revalidation was requested: invalidate so the user must re-authenticate via Keycloak.
+            commitInvalidation(null, session, currentAuth);
+            return RevalidationResult.INVALID;
         }
 
         Tenant tenant;
@@ -407,33 +530,48 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                 }
                 return new InternalRefreshOutcome.Invalidated();
             }
-            checkNow = clockMillis.getAsLong();
-            if (!isDue(currentInSession, checkNow)) {
-                if (request != null) {
-                    request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+            if (isSessionInvalidatedBySubjectMark(currentInSession)) {
+                expectedAuth = currentInSession;
+                refreshToken = null;
+                checkNow = 0L;
+            } else {
+                checkNow = clockMillis.getAsLong();
+                if (!isDue(currentInSession, checkNow)) {
+                    if (request != null) {
+                        request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                    }
+                    return new InternalRefreshOutcome.Current(currentInSession, false);
                 }
-                return new InternalRefreshOutcome.Current(currentInSession, false);
-            }
-            refreshToken = stringAttr(
-                    currentInSession.getAttributes(), KeycloakOpenIdAuthenticationMapper.ATTR_REFRESH_TOKEN);
-            if (refreshToken == null) {
-                if (request != null) {
-                    request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                refreshToken = stringAttr(
+                        currentInSession.getAttributes(), KeycloakOpenIdAuthenticationMapper.ATTR_REFRESH_TOKEN);
+                if (refreshToken == null) {
+                    if (isForcedRevalidationPending(currentInSession)) {
+                        expectedAuth = currentInSession;
+                        checkNow = 0L;
+                    } else {
+                        if (request != null) {
+                            request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                        }
+                        return new InternalRefreshOutcome.Current(currentInSession, false);
+                    }
+                } else {
+                    if (!inFlightSessions.add(sessionId)) {
+                        // Another tab of this session is already refreshing; avoid stampeding Keycloak.
+                        // Mark transientFailure=true so WS revalidation retries shortly once the in-flight
+                        // refresh commits rather than extending a full lease on pre-refresh claims.
+                        if (request != null) {
+                            request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
+                        }
+                        return new InternalRefreshOutcome.Current(currentInSession, true);
+                    }
+                    expectedAuth = currentInSession;
                 }
-                return new InternalRefreshOutcome.Current(currentInSession, false);
             }
-            if (!inFlightSessions.add(sessionId)) {
-                // Another tab of this session is already refreshing; avoid stampeding Keycloak.
-                // Mark transientFailure=true so WS revalidation retries shortly once the in-flight
-                // refresh commits rather than extending a full lease on pre-refresh claims.
-                if (request != null) {
-                    request.setAttribute(SecurityFilter.AUTHENTICATION, currentInSession);
-                }
-                return new InternalRefreshOutcome.Current(currentInSession, true);
-            }
-            expectedAuth = currentInSession;
         } finally {
             lock.unlock();
+        }
+        if (refreshToken == null) {
+            return commitInvalidation(request, session, expectedAuth);
         }
 
         try {
@@ -448,6 +586,9 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                                                   Authentication expectedAuth,
                                                   String refreshToken,
                                                   long now) {
+        // Capture any active forced-revalidation mark BEFORE calling Keycloak so a concurrent
+        // revokeCredentials() issued while the token HTTP round-trip is in flight is not swallowed.
+        long forcedSeqBeforeCall = currentForcedSeq(stringAttr(expectedAuth.getAttributes(), "sub"));
         String form = "grant_type=refresh_token&refresh_token="
                 + URLEncoder.encode(refreshToken, StandardCharsets.UTF_8);
         var httpReq = java.net.http.HttpRequest.newBuilder(URI.create(Objects.requireNonNull(tokenUrl)))
@@ -611,8 +752,18 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
         updatedAttrs.put(KeycloakOpenIdAuthenticationMapper.ATTR_LAST_ORG_REFRESH_AT, nextLastRefreshAt);
         if (revocationComplete) {
             updatedAttrs.remove(ATTR_ORG_REFRESH_FAILED);
+            updatedAttrs.put(ATTR_LAST_CLEAN_ORG_REFRESH_AT, now);
+            updatedAttrs.remove(ATTR_FORCED_BACKOFF_SEQ);
+            updatedAttrs.remove(ATTR_FORCED_BACKOFF_UNTIL);
+            if (forcedSeqBeforeCall > 0L) {
+                updatedAttrs.put(ATTR_FORCED_REVALIDATION_SEQ, forcedSeqBeforeCall);
+            }
         } else {
             updatedAttrs.put(ATTR_ORG_REFRESH_FAILED, Boolean.TRUE);
+            if (forcedSeqBeforeCall > 0L) {
+                updatedAttrs.put(ATTR_FORCED_BACKOFF_SEQ, forcedSeqBeforeCall);
+                updatedAttrs.put(ATTR_FORCED_BACKOFF_UNTIL, now + TRANSIENT_ERROR_BACKOFF_MS);
+            }
         }
         if (rotatedRefresh != null) {
             updatedAttrs.put(KeycloakOpenIdAuthenticationMapper.ATTR_REFRESH_TOKEN, rotatedRefresh);
@@ -674,8 +825,21 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
                                                           long now) {
         long backoffTimestamp = now - Math.max(0L, refreshIntervalMs - TRANSIENT_ERROR_BACKOFF_MS);
         var updatedAttrs = new HashMap<String, Object>(expectedAuth.getAttributes());
+        // Preserve the last clean refresh timestamp before overwriting ATTR_LAST_ORG_REFRESH_AT so
+        // unresolved forced-revalidation checks keep failing closed across transient backoff windows.
+        if (!updatedAttrs.containsKey(ATTR_LAST_CLEAN_ORG_REFRESH_AT)) {
+            long priorClean = lastCleanRefreshAt(expectedAuth);
+            if (priorClean != Long.MIN_VALUE) {
+                updatedAttrs.put(ATTR_LAST_CLEAN_ORG_REFRESH_AT, priorClean);
+            }
+        }
         updatedAttrs.put(KeycloakOpenIdAuthenticationMapper.ATTR_LAST_ORG_REFRESH_AT, backoffTimestamp);
         updatedAttrs.put(ATTR_ORG_REFRESH_FAILED, Boolean.TRUE);
+        long activeForcedSeq = currentForcedSeq(stringAttr(expectedAuth.getAttributes(), "sub"));
+        if (activeForcedSeq > 0L) {
+            updatedAttrs.put(ATTR_FORCED_BACKOFF_SEQ, activeForcedSeq);
+            updatedAttrs.put(ATTR_FORCED_BACKOFF_UNTIL, now + TRANSIENT_ERROR_BACKOFF_MS);
+        }
         Authentication updated = Authentication.build(expectedAuth.getName(), expectedAuth.getRoles(), updatedAttrs);
 
         ReentrantLock lock = stripeFor(session.getId());
@@ -831,11 +995,88 @@ public class OidcSessionRefreshService implements LogoutHandler<HttpRequest<?>, 
     }
 
     private boolean isDue(Authentication auth, long now) {
+        if (isForcedRevalidationDue(auth, now)) {
+            return true;
+        }
         Object lastObj = auth.getAttributes().get(KeycloakOpenIdAuthenticationMapper.ATTR_LAST_ORG_REFRESH_AT);
         if (!(lastObj instanceof Number n)) {
             return true;
         }
         return (now - n.longValue()) >= refreshIntervalMs;
+    }
+
+    private boolean isForcedRevalidationDue(Authentication auth, long now) {
+        String sub = stringAttr(auth.getAttributes(), "sub");
+        if (sub == null) {
+            return false;
+        }
+        SubjectMark mark = forcedRevalidateBySubject.get(sub);
+        if (mark == null || !isMarkUnresolved(auth, mark)) {
+            return false;
+        }
+        long backoffSeq = longAttr(auth.getAttributes(), ATTR_FORCED_BACKOFF_SEQ, 0L);
+        long backoffUntil = longAttr(auth.getAttributes(), ATTR_FORCED_BACKOFF_UNTIL, 0L);
+        return backoffSeq < mark.seq() || now >= backoffUntil;
+    }
+
+    private boolean isSessionInvalidatedBySubjectMark(Authentication auth) {
+        String sub = stringAttr(auth.getAttributes(), "sub");
+        if (sub == null) {
+            return false;
+        }
+        SubjectMark inv = invalidatedBeforeBySubject.get(sub);
+        return inv != null && isMarkUnresolved(auth, inv);
+    }
+
+    private boolean isMarkUnresolved(Authentication auth, SubjectMark mark) {
+        long ackedSeq = longAttr(auth.getAttributes(), ATTR_FORCED_REVALIDATION_SEQ, 0L);
+        if (ackedSeq >= mark.seq()) {
+            return false;
+        }
+        return lastCleanRefreshAt(auth) <= mark.markedAtMs();
+    }
+
+    private long currentForcedSeq(@Nullable String subject) {
+        if (subject == null) {
+            return 0L;
+        }
+        SubjectMark mark = forcedRevalidateBySubject.get(subject);
+        return mark != null ? mark.seq() : 0L;
+    }
+
+    private static long lastCleanRefreshAt(Authentication auth) {
+        Map<String, Object> attrs = auth.getAttributes();
+        if (attrs == null) {
+            return Long.MIN_VALUE;
+        }
+        Object cleanObj = attrs.get(ATTR_LAST_CLEAN_ORG_REFRESH_AT);
+        if (cleanObj instanceof Number n) {
+            return n.longValue();
+        }
+        if (!Boolean.TRUE.equals(attrs.get(ATTR_ORG_REFRESH_FAILED))) {
+            Object lastObj = attrs.get(KeycloakOpenIdAuthenticationMapper.ATTR_LAST_ORG_REFRESH_AT);
+            if (lastObj instanceof Number n) {
+                return n.longValue();
+            }
+        }
+        return Long.MIN_VALUE;
+    }
+
+    private static long longAttr(@Nullable Map<String, Object> attrs, String key, long defaultValue) {
+        if (attrs == null) {
+            return defaultValue;
+        }
+        Object raw = attrs.get(key);
+        return raw instanceof Number n ? n.longValue() : defaultValue;
+    }
+
+    private void pruneMarksIfNeeded(ConcurrentHashMap<String, SubjectMark> map, long now) {
+        if (map.size() < MAX_SUBJECT_MARKS) {
+            return;
+        }
+        long maxAgeMs = Math.max(refreshIntervalMs * 2L, Duration.ofHours(1).toMillis());
+        long cutoff = now - maxAgeMs;
+        map.entrySet().removeIf(e -> e.getValue().markedAtMs() < cutoff);
     }
 
     private static Set<String> orgIdSet(List<KeycloakOrgMembership> orgs) {

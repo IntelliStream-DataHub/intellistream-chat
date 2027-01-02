@@ -70,6 +70,7 @@ public class WsHub {
     private static final Logger log = LoggerFactory.getLogger(WsHub.class);
     public static final CloseReason SUSPENDED_CLOSE = new CloseReason(1008, "Account suspended");
     public static final CloseReason TOKEN_EXPIRED_CLOSE = new CloseReason(1008, "token_expired");
+    public static final CloseReason IDENTITY_RELINKED_CLOSE = new CloseReason(1008, "identity_relinked");
     public static final CloseReason SLOW_CONSUMER_CLOSE = new CloseReason(1013, "Slow consumer");
     public static final CloseReason IDLE_TIMEOUT_CLOSE = new CloseReason(1001, "Idle timeout");
     static final long READ_IDLE_TIMEOUT_NANOS = Duration.ofSeconds(75).toNanos();

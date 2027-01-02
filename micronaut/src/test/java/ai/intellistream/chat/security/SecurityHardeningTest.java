@@ -20,10 +20,13 @@ import ai.intellistream.chat.config.ProxyAwareCookieSessionStrategy;
 import ai.intellistream.chat.config.TrustedProxyHttpHostResolver;
 import ai.intellistream.chat.config.TrustedProxyPolicy;
 import ai.intellistream.chat.domain.Tenant;
+import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.KeycloakAdminClient;
 import ai.intellistream.chat.repository.TenantRepository;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.service.ApiKeyService;
+import ai.intellistream.chat.web.ApiKeyRestController;
+import ai.intellistream.chat.web.dto.CreateApiKeyRequest;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.PlainJWT;
 import io.micronaut.context.event.ApplicationEventPublisher;
@@ -276,6 +279,206 @@ class SecurityHardeningTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void oidcSessionForcedRevalidationEnforcesImmediateRefreshAndFailsClosedOnApiKeyCreate() throws Exception {
+        var sessionConfig = new HttpSessionConfiguration();
+        var sessionStore = newSessionStore(sessionConfig);
+        long now = 5_000_000L;
+        AtomicLong clock = new AtomicLong(now);
+
+        Tenant acme = new Tenant(10L, "org-acme", "acme", "Acme", null, true, Instant.now(), Instant.now());
+        TenantRepository tenantRepo = mock(TenantRepository.class);
+        when(tenantRepo.findById(10L)).thenReturn(Optional.of(acme));
+
+        User departingRow = User.createNew(10L, "sub-depart", "depart", "depart@example.test", true, "Depart", true);
+        User managedDepart = new User(
+                99L, 10L, departingRow.subject(), departingRow.username(), departingRow.email(), true,
+                departingRow.displayName(), departingRow.createdAt(), departingRow.theme(), false,
+                null, null, null, departingRow.hourCycle(), departingRow.dateStyle(), false,
+                departingRow.notifyDefault(), departingRow.notifyDmDefault(), true, null, null,
+                null, null, null, null, true, null, null, null);
+        UserRepository userRepo = mock(UserRepository.class);
+        when(userRepo.findAllBySubject("sub-depart")).thenReturn(List.of(managedDepart));
+        ApiKeyService apiKeyService = mock(ApiKeyService.class);
+
+        HttpClient mockHttp = mock(HttpClient.class);
+        var service = new OidcSessionRefreshService(
+                new KeycloakOrgClaimsParser(), new KeycloakRolesFinder(),
+                userRepo, tenantRepo, apiKeyService,
+                null, sessionStore, true, ISSUER, "ichat-client", "secret",
+                Duration.ofMinutes(5), mockHttp, JsonMapper.createDefault(), clock::get);
+
+        // 1. Departing admin has a RECENTLY refreshed session (lastRefreshAt = now, inside 5m interval)
+        Session sDepart = sessionStore.newSession();
+        Authentication freshDepartAuth = sessionAuth("sub-depart", "depart", "rt-depart", now,
+                Map.of("acme", Map.of("id", "org-acme", "groups", List.of("/workspace-admins"))));
+        sDepart.put(SecurityFilter.AUTHENTICATION, freshDepartAuth);
+        sDepart.put(TenantResolutionFilter.SESSION_ACTIVE_TENANT_ID, 10L);
+        sDepart.put(TenantResolutionFilter.SESSION_ACTIVE_TENANT_SLUG, "acme");
+        sessionStore.save(sDepart).join();
+
+        // Mark forced revalidation (as BanService.revokeCredentials does BEFORE revoking keys)
+        service.forceRevalidationForSubject("sub-depart");
+        assertThat(service.isForcedRevalidationPending(freshDepartAuth)).isTrue();
+
+        // 1a. Transient Keycloak 503 during forced refresh -> ApiKeyRestController.create FAILS CLOSED
+        java.net.http.HttpResponse<String> resp503 = mock(java.net.http.HttpResponse.class);
+        when(resp503.statusCode()).thenReturn(503);
+        when(resp503.body()).thenReturn("Service Unavailable");
+        when(mockHttp.send(any(), any(java.net.http.HttpResponse.BodyHandler.class))).thenReturn(resp503);
+
+        var req503 = HttpRequest.POST("/api/profile/api-keys", Map.of("name", "sneaky", "expiryDays", 30));
+        req503.setAttribute(io.micronaut.session.http.HttpSessionFilter.SESSION_ATTRIBUTE, sDepart);
+        var outcome503 = service.refreshIfDue(req503, freshDepartAuth);
+        assertThat(outcome503).isInstanceOf(OidcSessionRefreshService.RefreshOutcome.Current.class);
+        Authentication after503Auth = ((OidcSessionRefreshService.RefreshOutcome.Current) outcome503).authentication();
+        assertThat(service.isForcedRevalidationPending(after503Auth)).isTrue();
+
+        var apiKeyController = new ApiKeyRestController(
+                apiKeyService, mock(CurrentUser.class), new RateLimiter(false), service);
+        var tenantCtx = new TenantContext(10L, "acme", "Acme", "org-acme", true, List.of());
+        assertThatThrownBy(() -> apiKeyController.create(new CreateApiKeyRequest("sneaky", 30), after503Auth, tenantCtx))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThat(service.revalidateSessionForTenant(sDepart.getId(), 10L, "sub-depart"))
+                .isEqualTo(OidcSessionRefreshService.RevalidationResult.TRANSIENT_ERROR);
+
+        // 2. Fresh recently-refreshed session whose Keycloak org membership was removed:
+        //    immediate probe (same millisecond, NOT waiting 5m!) calls Keycloak, strips org-acme,
+        //    clears active tenant, and rejects WS revalidation as INVALID.
+        Session sRemoved = sessionStore.newSession();
+        Authentication freshRemovedAuth = sessionAuth("sub-depart", "depart", "rt-removed", now,
+                Map.of("acme", Map.of("id", "org-acme", "groups", List.of("/workspace-admins"))));
+        sRemoved.put(SecurityFilter.AUTHENTICATION, freshRemovedAuth);
+        sRemoved.put(TenantResolutionFilter.SESSION_ACTIVE_TENANT_ID, 10L);
+        sRemoved.put(TenantResolutionFilter.SESSION_ACTIVE_TENANT_SLUG, "acme");
+        sessionStore.save(sRemoved).join();
+
+        String removedOrgIdToken = plainJwt(Map.of(
+                "iss", ISSUER,
+                "sub", "sub-depart",
+                "preferred_username", "depart",
+                "organization", Map.of()));
+        java.net.http.HttpResponse<String> respRemoved = mock(java.net.http.HttpResponse.class);
+        when(respRemoved.statusCode()).thenReturn(200);
+        when(respRemoved.body()).thenReturn("{\"id_token\":\"" + removedOrgIdToken + "\",\"expires_in\":300}");
+        when(mockHttp.send(any(), any(java.net.http.HttpResponse.BodyHandler.class))).thenReturn(respRemoved);
+
+        var probeReq = HttpRequest.GET("/api/session");
+        probeReq.setAttribute(io.micronaut.session.http.HttpSessionFilter.SESSION_ATTRIBUTE, sRemoved);
+        var probeOutcome = service.refreshIfDue(probeReq, freshRemovedAuth);
+        assertThat(probeOutcome).isInstanceOf(OidcSessionRefreshService.RefreshOutcome.Current.class);
+        Authentication refreshedRemoved = ((OidcSessionRefreshService.RefreshOutcome.Current) probeOutcome).authentication();
+        assertThat(KeycloakOpenIdAuthenticationMapper.organizationsOf(refreshedRemoved, new KeycloakOrgClaimsParser()))
+                .isEmpty();
+        assertThat(sRemoved.get(TenantResolutionFilter.SESSION_ACTIVE_TENANT_ID, Long.class)).isEmpty();
+        assertThat(service.revalidateSessionForTenant(sRemoved.getId(), 10L, "sub-depart"))
+                .isEqualTo(OidcSessionRefreshService.RevalidationResult.INVALID);
+
+        // 3. Active peer admin still in org-acme: forced refresh succeeds cleanly and clears pending state
+        Session sPeer = sessionStore.newSession();
+        Authentication freshPeerAuth = sessionAuth("sub-peer", "peer", "rt-peer", now,
+                Map.of("acme", Map.of("id", "org-acme", "groups", List.of("/workspace-admins"))));
+        sPeer.put(SecurityFilter.AUTHENTICATION, freshPeerAuth);
+        sessionStore.save(sPeer).join();
+
+        service.forceRevalidationForSubject("sub-peer");
+        assertThat(service.isForcedRevalidationPending(freshPeerAuth)).isTrue();
+        String activePeerIdToken = plainJwt(Map.of(
+                "iss", ISSUER,
+                "sub", "sub-peer",
+                "preferred_username", "peer",
+                "organization", Map.of("acme", Map.of("id", "org-acme", "groups", List.of("/workspace-admins")))));
+        java.net.http.HttpResponse<String> respPeer = mock(java.net.http.HttpResponse.class);
+        when(respPeer.statusCode()).thenReturn(200);
+        when(respPeer.body()).thenReturn("{\"id_token\":\"" + activePeerIdToken + "\",\"expires_in\":300}");
+        when(mockHttp.send(any(), any(java.net.http.HttpResponse.BodyHandler.class))).thenReturn(respPeer);
+
+        var peerReq = HttpRequest.GET("/api/session");
+        peerReq.setAttribute(io.micronaut.session.http.HttpSessionFilter.SESSION_ATTRIBUTE, sPeer);
+        var peerOutcome = service.refreshIfDue(peerReq, freshPeerAuth);
+        Authentication refreshedPeer = ((OidcSessionRefreshService.RefreshOutcome.Current) peerOutcome).authentication();
+        assertThat(service.isForcedRevalidationPending(refreshedPeer)).isFalse();
+        assertThat(service.revalidateSessionForTenant(sPeer.getId(), 10L, "sub-peer"))
+                .isEqualTo(OidcSessionRefreshService.RevalidationResult.VALID);
+
+        // 4. Pre-revocation / same-second / missing-iat Bearer JWTs MUST fail closed on API-key creation,
+        //    while a post-revocation JWT (strictly later epoch second) is permitted.
+        long markSec = Math.floorDiv(now, 1000L);
+        var preRevokeJwt = new BearerJwtAuthentication(
+                Authentication.build("depart", List.of("ROLE_USER"), Map.of("sub", "sub-depart", "iat", markSec - 1)),
+                List.of(new KeycloakOrgMembership("org-acme", "acme", List.of("/workspace-admins"))));
+        var sameSecondJwt = new BearerJwtAuthentication(
+                Authentication.build("depart", List.of("ROLE_USER"), Map.of("sub", "sub-depart", "iat", markSec)),
+                List.of(new KeycloakOrgMembership("org-acme", "acme", List.of("/workspace-admins"))));
+        var missingIatJwt = new BearerJwtAuthentication(
+                Authentication.build("depart", List.of("ROLE_USER"), Map.of("sub", "sub-depart")),
+                List.of(new KeycloakOrgMembership("org-acme", "acme", List.of("/workspace-admins"))));
+        var postRevokeJwt = new BearerJwtAuthentication(
+                Authentication.build("depart", List.of("ROLE_USER"), Map.of("sub", "sub-depart", "iat", markSec + 1)),
+                List.of(new KeycloakOrgMembership("org-acme", "acme", List.of("/workspace-admins"))));
+
+        assertThat(service.isForcedRevalidationPending(preRevokeJwt)).isTrue();
+        assertThat(service.isForcedRevalidationPending(sameSecondJwt)).isTrue();
+        assertThat(service.isForcedRevalidationPending(missingIatJwt)).isTrue();
+        assertThat(service.isForcedRevalidationPending(postRevokeJwt)).isFalse();
+        assertThatThrownBy(() -> apiKeyController.create(new CreateApiKeyRequest("jwt-pre", 30), preRevokeJwt, tenantCtx))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> apiKeyController.create(new CreateApiKeyRequest("jwt-same", 30), sameSecondJwt, tenantCtx))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> apiKeyController.create(new CreateApiKeyRequest("jwt-noiat", 30), missingIatJwt, tenantCtx))
+                .isInstanceOf(AccessDeniedException.class);
+
+        // 5. Non-refreshable session (no refresh token) with an unresolved forced mark is immediately
+        //    invalidated on both HTTP refreshIfDue AND WS revalidateSessionForTenant.
+        Session sNoRefresh = sessionStore.newSession();
+        Authentication noRefreshAuth = sessionAuth("sub-depart", "depart", null, now,
+                Map.of("acme", Map.of("id", "org-acme", "groups", List.of("/workspace-admins"))));
+        sNoRefresh.put(SecurityFilter.AUTHENTICATION, noRefreshAuth);
+        sessionStore.save(sNoRefresh).join();
+
+        assertThat(service.revalidateSessionForTenant(sNoRefresh.getId(), 10L, "sub-depart"))
+                .isEqualTo(OidcSessionRefreshService.RevalidationResult.INVALID);
+        assertThat(sNoRefresh.get(SecurityFilter.AUTHENTICATION, Authentication.class)).isEmpty();
+
+        Session sNoRefreshHttp = sessionStore.newSession();
+        sNoRefreshHttp.put(SecurityFilter.AUTHENTICATION, noRefreshAuth);
+        sessionStore.save(sNoRefreshHttp).join();
+        var noRefreshReq = HttpRequest.GET("/admin");
+        noRefreshReq.setAttribute(io.micronaut.session.http.HttpSessionFilter.SESSION_ATTRIBUTE, sNoRefreshHttp);
+        assertThat(service.refreshIfDue(noRefreshReq, noRefreshAuth))
+                .isInstanceOf(OidcSessionRefreshService.RefreshOutcome.Invalidated.class);
+        assertThat(sNoRefreshHttp.get(SecurityFilter.AUTHENTICATION, Authentication.class)).isEmpty();
+    }
+
+    @Test
+    void oidcSessionInvalidateSessionsForSubjectImmediatelyInvalidatesSupersededSession() {
+        var sessionConfig = new HttpSessionConfiguration();
+        var sessionStore = newSessionStore(sessionConfig);
+        long now = 6_000_000L;
+        AtomicLong clock = new AtomicLong(now);
+
+        var service = new OidcSessionRefreshService(
+                new KeycloakOrgClaimsParser(), new KeycloakRolesFinder(),
+                mock(UserRepository.class), mock(TenantRepository.class), mock(ApiKeyService.class),
+                null, sessionStore, false, ISSUER, "ichat-client", "",
+                Duration.ofMinutes(5), null, JsonMapper.createDefault(), clock::get);
+
+        Session sOld = sessionStore.newSession();
+        Authentication oldAuth = sessionAuth("relink-old-sub", "alice", null, now,
+                Map.of("acme", Map.of("id", "org-acme", "groups", List.of("/members"))));
+        sOld.put(SecurityFilter.AUTHENTICATION, oldAuth);
+        sessionStore.save(sOld).join();
+
+        service.invalidateSessionsForSubject("relink-old-sub");
+
+        var req = HttpRequest.GET("/api/session");
+        req.setAttribute(io.micronaut.session.http.HttpSessionFilter.SESSION_ATTRIBUTE, sOld);
+        assertThat(service.refreshIfDue(req, oldAuth))
+                .isInstanceOf(OidcSessionRefreshService.RefreshOutcome.Invalidated.class);
+        assertThat(sOld.get(SecurityFilter.AUTHENTICATION, Authentication.class)).isEmpty();
+    }
+
+    @Test
     void oidcSessionLogoutDestroysSessionClearsFlashAndErrorAndEmitsExpiredCookie() {
         var sessionConfig = new HttpSessionConfiguration();
         sessionConfig.setCookieSameSite(SameSite.Strict);
@@ -408,6 +611,12 @@ class SecurityHardeningTest {
         when(c.get("typ")).thenReturn(typ);
         when(c.get("azp")).thenReturn(azp);
         return c;
+    }
+
+    private static String plainJwt(Map<String, Object> claims) {
+        var b = new JWTClaimsSet.Builder();
+        claims.forEach(b::claim);
+        return new PlainJWT(b.build()).serialize();
     }
 
     private static Authentication sessionAuth(String sub, String username, String refreshToken,

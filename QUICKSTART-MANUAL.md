@@ -169,11 +169,13 @@ Then, once per organisation:
    and the host is the one browsers reach Keycloak at. Keep **Hide on login page** in mind for
    step 4; it is fine to leave off here.
 2. On that provider, **Trust Email** → ON. It marks brokered accounts' emails verified, which is
-   what lets the app match a person to the account they already had under a previous subject
-   (README, `ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL`) — without it, moving an existing user base
-   into this realm gives everyone a second account, and the first symptom is a handle with a
-   numeric suffix. While there, **Advanced settings → Pass login_hint** → ON, so the email typed
-   on the first screen is prefilled at the IdP instead of asked for again.
+   what lets the app match a person to the account they already had under a previous subject — on
+   Micronaut this also requires explicitly enabling `ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL=true`
+   during the migration (it defaults to `false`; see [UPGRADING-MICRONAUT.md](UPGRADING-MICRONAUT.md)).
+   Without both, moving an existing user base into this realm gives everyone a second account, and
+   the first symptom is a handle with a numeric suffix. While there, **Advanced settings → Pass
+   login_hint** → ON, so the email typed on the first screen is prefilled at the IdP instead of
+   asked for again.
 3. **Organizations → Create organization** — Name `Acme`, Alias `acme`, and under **Domains** every
    email domain the organisation signs in with (`acme.com`, `acme.co.uk`). Save.
 4. Open the organisation → **Identity providers** tab → **Link identity provider**. Choose the

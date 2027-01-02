@@ -424,13 +424,19 @@ public class ConversationService {
                 .orElseThrow(() -> new ResourceNotFoundException("Conversation not found: " + id));
     }
 
+    /**
+     * Cached conversation lookup for messaging hot paths (WebSocket send / typing). Reads from
+     * the primary DB via {@code executeWrite} on cache miss (matching
+     * {@link ChannelService#requireByIdForMessaging} and {@code JdbcWsRoomAuthorizer}) so
+     * read-replica lag cannot serve stale or missing conversation lookups immediately after creation.
+     */
     public Conversation requireByIdCached(Long id) {
         long now = System.nanoTime();
         var hit = convCache.get(id);
         if (hit != null && hit.expiresAtNanos() - now > 0) {
             return hit.value();
         }
-        var loaded = txManager.executeRead(status -> conversations.findById(id)
+        var loaded = txManager.executeWrite(status -> conversations.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Conversation not found: " + id)));
         long t = System.nanoTime();
         if (convCache.size() >= ACCESS_CACHE_MAX_ENTRIES) {

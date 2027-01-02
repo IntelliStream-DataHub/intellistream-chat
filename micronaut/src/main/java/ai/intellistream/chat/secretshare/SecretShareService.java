@@ -39,8 +39,24 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Per-tenant one-time secrets: create, status, open once, revoke, list. All operations run on the
- * primary DB and enforce the secret's own tenant settings and membership boundary.
+ * Per-tenant one-time secrets: create, status, open once, revoke, and list.
+ *
+ * <p>All operations run against the primary DB and enforce three strict tenant-isolation invariants:
+ * <ul>
+ *   <li><strong>Secret-owned public-sharing policy:</strong> {@link #status} and {@link #open}
+ *       evaluate {@code settings.publicSecretsAllowed(s.tenantId())} using the <em>secret's own</em>
+ *       tenant ID, so turning off public secrets in a workspace immediately downgrades waiting
+ *       {@link SecretAudience#ANYONE} links in that workspace regardless of which tenant (if any)
+ *       the viewer is signed into.</li>
+ *   <li><strong>Same-tenant {@link SecretAudience#SIGNED_IN} boundary:</strong> {@link #guard}
+ *       requires {@code viewerTenantId != null && Objects.equals(viewerTenantId, s.tenantId())}
+ *       whenever the effective audience is {@code SIGNED_IN}, refusing both anonymous viewers and
+ *       users authenticated to a <em>different</em> workspace with {@link Outcome.SignInRequired}.</li>
+ *   <li><strong>Cross-tenant {@link SecretAudience#ANYONE} opener anonymization:</strong> when a
+ *       user signed into a <em>different</em> workspace opens an {@code ANYONE} secret, {@link #open}
+ *       records only {@code (openedIp, openedClient)} and leaves {@code (openedById, openedByName)}
+ *       null so cross-tenant user IDs and handles never leak into the creator's tenant or receipt.</li>
+ * </ul>
  */
 @Singleton
 public class SecretShareService {
@@ -215,6 +231,11 @@ public class SecretShareService {
         return new Outcome.Ok<>(new Opened(payload, props.getDisplaySeconds()));
     }
 
+    /**
+     * Evaluates verifier match, waiting state, and the secret's own tenant audience policy
+     * ({@code settings.publicSecretsAllowed(s.tenantId())}). Enforces same-tenant authentication
+     * for {@link SecretAudience#SIGNED_IN} secrets; returns {@code null} when access is permitted.
+     */
     private @Nullable Outcome<?> guard(Optional<SecretShare> share, @Nullable String verifier,
                                        @Nullable Long viewerTenantId, Instant now) {
         var candidate = SecretCodec.verifierHashOrNull(verifier);

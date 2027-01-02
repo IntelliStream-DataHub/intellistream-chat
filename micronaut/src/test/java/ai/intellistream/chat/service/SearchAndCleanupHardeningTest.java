@@ -231,6 +231,39 @@ class SearchAndCleanupHardeningTest {
         org.mockito.Mockito.verify(txManager, org.mockito.Mockito.never()).executeRead(any());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void conversationServiceRequireByIdCachedUsesPrimaryWriteTransactionOnCacheMiss() {
+        var convRepo = mock(ai.intellistream.chat.repository.ConversationRepository.class);
+        var conv = new ai.intellistream.chat.domain.Conversation(
+                88L, 1L, ai.intellistream.chat.domain.ConversationType.DIRECT,
+                "1:2", null, 1L, Instant.now());
+        when(convRepo.findById(88L)).thenReturn(java.util.Optional.of(conv));
+
+        SynchronousTransactionManager<Connection> txManager = mock(SynchronousTransactionManager.class);
+        when(txManager.executeWrite(any())).thenAnswer(inv -> {
+            TransactionCallback<Connection, Object> cb = inv.getArgument(0);
+            return cb.call(null);
+        });
+
+        var svc = new ConversationService(
+                convRepo,
+                mock(ai.intellistream.chat.repository.ConversationMemberRepository.class),
+                mock(ai.intellistream.chat.repository.ConversationMessageRepository.class),
+                mock(ConversationAttachmentRepository.class),
+                mock(ai.intellistream.chat.repository.ConversationReactionRepository.class),
+                mock(ai.intellistream.chat.ws.WsHub.class),
+                null,
+                null,
+                txManager);
+
+        assertThat(svc.requireByIdCached(88L)).isEqualTo(conv);
+        // Second call within TTL hits in-memory cache without another DB lookup.
+        assertThat(svc.requireByIdCached(88L)).isEqualTo(conv);
+        org.mockito.Mockito.verify(txManager, org.mockito.Mockito.times(1)).executeWrite(any());
+        org.mockito.Mockito.verify(txManager, org.mockito.Mockito.never()).executeRead(any());
+    }
+
     private static Path createFile(Path path, FileTime mtime) throws Exception {
         Files.createDirectories(path.getParent());
         Files.writeString(path, "data");

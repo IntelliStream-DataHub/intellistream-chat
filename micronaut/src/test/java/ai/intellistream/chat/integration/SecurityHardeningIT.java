@@ -16,20 +16,26 @@
 
 package ai.intellistream.chat.integration;
 
+import ai.intellistream.chat.domain.AdminAudit;
 import ai.intellistream.chat.domain.ChannelType;
 import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.mcp.McpToolDispatcher;
 import ai.intellistream.chat.moderation.AuditService;
+import ai.intellistream.chat.moderation.BanService;
 import ai.intellistream.chat.repository.AdminAuditRepository;
 import ai.intellistream.chat.repository.ApiKeyRepository;
 import ai.intellistream.chat.repository.AppSettingsRepository;
 import ai.intellistream.chat.repository.TenantRepository;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.AccessDeniedException;
+import ai.intellistream.chat.security.KeycloakOpenIdAuthenticationMapper;
 import ai.intellistream.chat.security.KeycloakOrgMembership;
+import ai.intellistream.chat.security.OidcSessionRefreshService;
+import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.security.TenantContext;
+import io.micronaut.security.authentication.Authentication;
 import ai.intellistream.chat.service.ApiKeyService;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.ConversationService;
@@ -126,6 +132,8 @@ class SecurityHardeningIT implements TestPropertyProvider {
     @Inject ApiKeyService apiKeyService;
     @Inject ApiKeyRepository apiKeyRepository;
     @Inject AuditService auditService;
+    @Inject BanService banService;
+    @Inject OidcSessionRefreshService oidcSessionRefresh;
     @Inject AdminAuditRepository auditRepository;
     @Inject TenantService tenantService;
     @Inject TenantRepository tenantRepository;
@@ -235,7 +243,7 @@ class SecurityHardeningIT implements TestPropertyProvider {
     void verifiedEmailRelinkRevokesApiKeysDisconnectsWebSocketAndWritesAudit() {
         long t = Tenant.DEFAULT_TENANT_ID;
         var optInUserService = new UserService(
-                userRepository, txManager, null, apiKeyRepository, wsHub, auditService, true);
+                userRepository, txManager, null, apiKeyRepository, wsHub, auditService, oidcSessionRefresh, true);
 
         User original = optInUserService.upsert(t, new UserService.ClaimView(
                 "relink-old-sub", "relinkuser", "relink-audit@example.test", true, "Relink User", false));
@@ -250,6 +258,10 @@ class SecurityHardeningIT implements TestPropertyProvider {
         wsHub.register(wsClient);
         assertThat(wsHub.findBySessionId(wsClient.sessionId())).isNotNull();
 
+        Authentication staleOldAuth = Authentication.build("relinkuser", List.of("ROLE_USER"), Map.of(
+                "sub", "relink-old-sub",
+                KeycloakOpenIdAuthenticationMapper.ATTR_LAST_ORG_REFRESH_AT, System.currentTimeMillis() - 1_000L));
+
         User relinked = optInUserService.upsert(t, new UserService.ClaimView(
                 "relink-new-sub", "relinkuser", "relink-audit@example.test", true, "Relink User", false));
 
@@ -259,16 +271,82 @@ class SecurityHardeningIT implements TestPropertyProvider {
         // 1. Personal API key issued under previous subject is immediately revoked
         assertThat(apiKeyService.verify(rawApiKey)).isNotInstanceOf(ApiKeyService.VerifyResult.Valid.class);
 
-        // 2. Live WebSocket session is disconnected and unregistered
-        verify(wsSession).close(WsHub.SUSPENDED_CLOSE);
+        // 2. Live WebSocket session is disconnected with dedicated 1008 identity_relinked reason (NOT SUSPENDED_CLOSE)
+        assertThat(WsHub.IDENTITY_RELINKED_CLOSE.getCode()).isEqualTo(1008);
+        assertThat(WsHub.IDENTITY_RELINKED_CLOSE.getReason()).isEqualTo("identity_relinked");
+        verify(wsSession).close(WsHub.IDENTITY_RELINKED_CLOSE);
         assertThat(wsHub.findBySessionId(wsClient.sessionId())).isNull();
 
-        // 3. AdminAudit record `user.identity.relink` persisted for target user
+        // 3. Previous subject is marked superseded & its browser sessions invalidated: a stale token
+        //    carrying `relink-old-sub` CANNOT reverse-relink the original row back from `relink-new-sub`.
+        assertThat(oidcSessionRefresh.isForcedRevalidationPending(staleOldAuth)).isTrue();
+        User staleProbe = optInUserService.upsert(t, new UserService.ClaimView(
+                "relink-old-sub", "relinkuser", "relink-audit@example.test", true, "Relink User", false));
+        assertThat(staleProbe.id()).isNotEqualTo(original.id());
+        assertThat(userRepository.findById(original.id()).orElseThrow().subject()).isEqualTo("relink-new-sub");
+
+        // 4. AdminAudit record `user.identity.relink` persisted for target user
         var audits = auditRepository.findByTargetUserPaged(t, original.id(), 10, 0);
         assertThat(audits).anySatisfy(row -> {
             assertThat(row.action()).isEqualTo("user.identity.relink");
             assertThat(row.targetRef()).isEqualTo("subject:relink-old-sub");
             assertThat(row.detail()).contains("relink-old-sub").contains("relink-new-sub");
+        });
+    }
+
+    @Test
+    void banServiceRevokeCredentialsHandlesDepartingAdminWhilePreservingPeerAdminProtection() {
+        long t1 = Tenant.DEFAULT_TENANT_ID;
+        Tenant t2 = tenantService.ensureFromKeycloakOrg(
+                new KeycloakOrgMembership("00000000-0000-0000-0000-000000000009", "ban-other-org", List.of("/members")));
+
+        User activeAdmin = userService.upsert(t1, new UserService.ClaimView(
+                "ban-active-admin", "banactive", "banactive@example.test", true, "Active Admin", true));
+        User departingAdmin = userService.upsert(t1, new UserService.ClaimView(
+                "ban-departing-admin", "bandepart", "bandepart@example.test", true, "Departing Admin", true));
+        User departingAdminInT2 = userService.upsert(t2.id(), new UserService.ClaimView(
+                "ban-departing-admin", "bandepart", "bandepart@example.test", true, "Departing Admin", true));
+
+        // 1. Peer-admin protection remains intact: activeAdmin still cannot suspend departingAdmin while admin=true
+        assertThatThrownBy(() -> banService.suspend(activeAdmin, departingAdmin, "offboarded"))
+                .isInstanceOf(PublicBadRequestException.class);
+        // Self credential revoke is refused
+        assertThatThrownBy(() -> banService.revokeCredentials(activeAdmin, activeAdmin, "self"))
+                .isInstanceOf(PublicBadRequestException.class);
+        // Cross-tenant target is refused with 404
+        assertThatThrownBy(() -> banService.revokeCredentials(activeAdmin, departingAdminInT2, "cross-tenant"))
+                .isInstanceOf(ResourceNotFoundException.class);
+
+        // 2. Departing admin holds personal API keys in BOTH t1 and t2 + a live WS session in t1
+        String t1ApiKey = apiKeyService.create(departingAdmin, "departing-t1-key", 7).rawToken();
+        String t2ApiKey = apiKeyService.create(departingAdminInT2, "departing-t2-key", 7).rawToken();
+        assertThat(apiKeyService.verify(t1ApiKey)).isInstanceOf(ApiKeyService.VerifyResult.Valid.class);
+        assertThat(apiKeyService.verify(t2ApiKey)).isInstanceOf(ApiKeyService.VerifyResult.Valid.class);
+
+        WebSocketSession wsSession = mock(WebSocketSession.class);
+        when(wsSession.getId()).thenReturn("ws-depart-" + departingAdmin.id());
+        when(wsSession.isOpen()).thenReturn(true);
+        var wsClient = new WsClient(wsSession, null, t1, Tenant.DEFAULT_SLUG, departingAdmin, Instant.now());
+        wsHub.register(wsClient);
+
+        // 3. revokeCredentials succeeds even while departingAdmin.admin() == true:
+        //    marks forced OIDC revalidation, revokes t1 API key, keeps t2 API key valid, closes WS with 1008 token_expired, and audits
+        Authentication cachedDepartAuth = Authentication.build("bandepart", List.of("ROLE_USER"), Map.of(
+                "sub", departingAdmin.subject(),
+                KeycloakOpenIdAuthenticationMapper.ATTR_LAST_ORG_REFRESH_AT, System.currentTimeMillis() - 1_000L));
+        var res = banService.revokeCredentials(activeAdmin, departingAdmin, "removed from org in Keycloak");
+        assertThat(res.summary()).contains("1 API key(s)").contains("1 live session(s)");
+        assertThat(oidcSessionRefresh.isForcedRevalidationPending(cachedDepartAuth)).isTrue();
+        assertThat(apiKeyService.verify(t1ApiKey)).isNotInstanceOf(ApiKeyService.VerifyResult.Valid.class);
+        assertThat(apiKeyService.verify(t2ApiKey)).isInstanceOf(ApiKeyService.VerifyResult.Valid.class);
+        verify(wsSession).close(WsHub.TOKEN_EXPIRED_CLOSE);
+        assertThat(wsHub.findBySessionId(wsClient.sessionId())).isNull();
+
+        var audits = auditRepository.findByTargetUserPaged(t1, departingAdmin.id(), 10, 0);
+        assertThat(audits).anySatisfy(row -> {
+            assertThat(row.action()).isEqualTo(AdminAudit.REVOKE_CREDENTIALS);
+            assertThat(row.actorId()).isEqualTo(activeAdmin.id());
+            assertThat(row.detail()).contains("revoked 1 API key(s)").contains("removed from org in Keycloak");
         });
     }
 

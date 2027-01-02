@@ -22,6 +22,7 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.AuditService;
 import ai.intellistream.chat.repository.ApiKeyRepository;
 import ai.intellistream.chat.repository.UserRepository;
+import ai.intellistream.chat.security.OidcSessionRefreshService;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.ws.WsHub;
@@ -43,6 +44,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 /**
@@ -72,13 +74,20 @@ public class UserService {
             boolean admin
     ) {}
 
+    private static final int MAX_SUPERSEDED_SUBJECTS = 16_384;
+
+    private record SupersededKey(long tenantId, String subject) {}
+
     private final UserRepository users;
     private final SynchronousTransactionManager<Connection> txManager;
     private final MessageIndexHook messageIndex;
     private final @Nullable ApiKeyRepository apiKeys;
     private final @Nullable WsHub wsHub;
     private final @Nullable AuditService audit;
+    private final @Nullable OidcSessionRefreshService oidcSessionRefresh;
     private final boolean linkByVerifiedEmail;
+    /** Tracks subjects superseded by verified-email relink so stale tokens cannot reverse-relink. */
+    private final ConcurrentHashMap<SupersededKey, Instant> supersededSubjects = new ConcurrentHashMap<>();
 
     @Inject
     public UserService(UserRepository users,
@@ -87,6 +96,7 @@ public class UserService {
                        @Nullable ApiKeyRepository apiKeys,
                        @Nullable WsHub wsHub,
                        @Nullable AuditService audit,
+                       @Nullable OidcSessionRefreshService oidcSessionRefresh,
                        @Value("${ichat.identity.link-by-verified-email:false}") boolean linkByVerifiedEmail) {
         this.users = users;
         this.txManager = txManager;
@@ -94,6 +104,7 @@ public class UserService {
         this.apiKeys = apiKeys;
         this.wsHub = wsHub;
         this.audit = audit;
+        this.oidcSessionRefresh = oidcSessionRefresh;
         this.linkByVerifiedEmail = linkByVerifiedEmail;
     }
 
@@ -101,7 +112,7 @@ public class UserService {
                        SynchronousTransactionManager<Connection> txManager,
                        @Nullable MessageIndexHook messageIndex,
                        boolean linkByVerifiedEmail) {
-        this(users, txManager, messageIndex, null, null, null, linkByVerifiedEmail);
+        this(users, txManager, messageIndex, null, null, null, null, linkByVerifiedEmail);
     }
 
     /**
@@ -177,7 +188,14 @@ public class UserService {
                         TxCallbacks.afterCommit(status, () -> messageIndex.reindexAuthorMessages(authorId));
                     }
                     if (subjectRelinked && row.id() != null) {
-                        relinkEvent[0] = new RelinkEvent(row.id(), row.subject(), claims.subject(), updated);
+                        String prevSub = row.subject();
+                        String nextSub = claims.subject();
+                        // Record superseded subject BEFORE commit (undoing on rollback) so a
+                        // concurrent stale-subject request cannot slip between commit and
+                        // post-commit session invalidation and reverse-relink the account.
+                        Instant previousEntry = recordSupersededSubject(tenantId, prevSub, nextSub);
+                        TxCallbacks.afterRollback(status, () -> restoreSupersededSubject(tenantId, prevSub, previousEntry));
+                        relinkEvent[0] = new RelinkEvent(row.id(), prevSub, nextSub, updated);
                     }
                     return updated;
                 }
@@ -214,12 +232,18 @@ public class UserService {
             }
             return winner;
         });
-        // Run WS disconnect + AuditService (REQUIRES_NEW) strictly after executeWrite returns so
-        // the write connection is already back in Hikari before auditing.
+        // Run session invalidation + WS disconnect + AuditService (REQUIRES_NEW) strictly after
+        // executeWrite returns so the write connection is already back in Hikari before auditing.
+        // The previous subject is already recorded as superseded inside the transaction; invalidate
+        // its existing browser sessions BEFORE closing sockets with IDENTITY_RELINKED_CLOSE
+        // (1008 identity_relinked) so a stale tab probing /api/session is cleanly signed out.
         if (relinkEvent[0] != null) {
             var ev = relinkEvent[0];
+            if (oidcSessionRefresh != null) {
+                oidcSessionRefresh.invalidateSessionsForSubject(ev.previousSubject());
+            }
             if (wsHub != null) {
-                wsHub.disconnectUser(ev.userId());
+                wsHub.closeAllForUser(ev.userId(), WsHub.IDENTITY_RELINKED_CLOSE);
             }
             if (audit != null) {
                 audit.record(tenantId, null, AUDIT_IDENTITY_RELINK, ev.updated(),
@@ -250,6 +274,11 @@ public class UserService {
         if (!linkByVerifiedEmail || !emailVerified || email == null || email.isBlank()) {
             return Optional.empty();
         }
+        if (supersededSubjects.containsKey(new SupersededKey(tenantId, subject))) {
+            log.info("Refusing reverse verified-email relink in tenant {} for superseded subject {}",
+                    tenantId, subject);
+            return Optional.empty();
+        }
         // Strictly scoped to tenantId — NEVER link a subject across different customer workspaces.
         var candidates = users.findByTenantIdAndEmailIgnoreCase(tenantId, email.trim());
         if (candidates.size() != 1) {
@@ -263,6 +292,34 @@ public class UserService {
         log.info("Linking account #{} ({}) in tenant {} to new subject {} by verified email; previous subject {}",
                 target.id(), target.username(), tenantId, subject, target.subject());
         return Optional.of(target);
+    }
+
+    private @Nullable Instant recordSupersededSubject(long tenantId,
+                                                      @Nullable String previousSubject,
+                                                      String nextSubject) {
+        supersededSubjects.remove(new SupersededKey(tenantId, nextSubject));
+        if (previousSubject == null || previousSubject.isBlank() || previousSubject.equals(nextSubject)) {
+            return null;
+        }
+        if (supersededSubjects.size() >= MAX_SUPERSEDED_SUBJECTS) {
+            Instant cutoff = Instant.now().minusSeconds(86_400L);
+            supersededSubjects.entrySet().removeIf(e -> e.getValue().isBefore(cutoff));
+        }
+        return supersededSubjects.put(new SupersededKey(tenantId, previousSubject), Instant.now());
+    }
+
+    private void restoreSupersededSubject(long tenantId,
+                                          @Nullable String previousSubject,
+                                          @Nullable Instant previousEntry) {
+        if (previousSubject == null || previousSubject.isBlank()) {
+            return;
+        }
+        var key = new SupersededKey(tenantId, previousSubject);
+        if (previousEntry == null) {
+            supersededSubjects.remove(key);
+        } else {
+            supersededSubjects.put(key, previousEntry);
+        }
     }
 
     /**

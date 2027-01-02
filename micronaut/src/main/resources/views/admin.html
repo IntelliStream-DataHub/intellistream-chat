@@ -264,7 +264,17 @@
                         <!-- Admins are deliberately not suspendable from here: a suspended admin is
                              locked out of this console by the same enforcement, so two admins could
                              suspend each other and leave the workspace with no way back in except
-                             SQL. Remove the ichat-admin role in Keycloak first. -->
+                             SQL. Remove their /workspace-admins group in Keycloak first; use
+                             Revoke credentials below to immediately revoke a departing admin's API
+                             keys and force Keycloak session re-verification. -->
+                        <form th:if="${u.admin and u.id != me.id}" method="post"
+                              th:action="@{'/admin/users/' + ${u.id} + '/revoke-credentials'}"
+                              class="admin-inline-form"
+                              data-confirm="Revoke all personal API keys for this administrator, close their live WebSockets, and force immediate Keycloak re-verification?">
+                            <input th:if="${tenantSlug != null}" type="hidden" name="expectedTenant" th:value="${tenantSlug}"/>
+                            <input type="text" name="note" placeholder="reason (optional)" maxlength="500"/>
+                            <button type="submit" class="admin-danger">Revoke credentials</button>
+                        </form>
                         <form th:unless="${u.admin or u.suspended}" method="post"
                               th:action="@{'/admin/users/' + ${u.id} + '/suspend'}" class="admin-inline-form">
                             <input th:if="${tenantSlug != null}" type="hidden" name="expectedTenant" th:value="${tenantSlug}"/>

@@ -26,6 +26,7 @@ import ai.intellistream.chat.security.ResourceNotFoundException;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.transaction.annotation.Transactional;
 import jakarta.inject.Singleton;
+import org.jspecify.annotations.Nullable;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -101,6 +102,19 @@ public class ApiKeyService {
 
     @Transactional
     public CreatedKey create(long tenantId, Long userId, String rawName, int lifetimeDays) {
+        return create(tenantId, userId, rawName, lifetimeDays, null);
+    }
+
+    /**
+     * Creates a tenant-scoped personal API key after acquiring {@code FOR UPDATE} on the owner's
+     * {@code users} row. When {@code lockedPreInsertCheck} is provided, it executes inside the
+     * transaction immediately after acquiring that row lock (serializing against concurrent
+     * {@code BanService.revokeCredentials} calls that set the forced-revalidation mark under the
+     * same row lock).
+     */
+    @Transactional
+    public CreatedKey create(long tenantId, Long userId, String rawName, int lifetimeDays,
+                             @Nullable Runnable lockedPreInsertCheck) {
         if (!enabled) {
             throw new PublicBadRequestException("Personal API keys are disabled");
         }
@@ -113,6 +127,9 @@ public class ApiKeyService {
         }
         users.findByIdAndTenantIdForUpdate(userId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
+        if (lockedPreInsertCheck != null) {
+            lockedPreInsertCheck.run();
+        }
         Instant now = Instant.now();
         if (keys.countActiveByTenantIdAndUserId(tenantId, userId, now) >= maxActivePerUser) {
             throw new PublicBadRequestException("Maximum active API keys reached (" + maxActivePerUser + ")");

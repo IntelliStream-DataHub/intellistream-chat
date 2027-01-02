@@ -458,14 +458,30 @@ class FrontendJsBehaviorTest {
                 assert.equal(nonSuspEnv.appended.length, 0, 'Non-suspension 403 must not show session-lost banner');
                 assert.equal(nonSuspEnv.windowEvents.length, 0);
 
+                // 4h. session-watch.js announce('identity-relinked') shows reload banner (NOT suspended)
+                const relinkBannerEnv = makeSessionEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme', 'me-tenant-name': 'Acme Corp' },
+                  async () => ({ ok: true, status: 200, json: async () => ({ authenticated: true, username: 'alice', hasTenant: true, tenantSlug: 'acme' }) })
+                );
+                relinkBannerEnv.win.ChatSession.announce('identity-relinked');
+                assert.equal(relinkBannerEnv.appended.length, 1);
+                assert.equal(relinkBannerEnv.appended[0].getAttribute('data-reason'), 'identity-relinked');
+                assert.equal(relinkBannerEnv.appended[0]._children.length, 2, 'identity-relinked banner has text + Reload');
+                assert.equal(relinkBannerEnv.appended[0]._children[1].textContent, 'Reload');
+                relinkBannerEnv.appended[0]._children[1].click();
+                assert.equal(relinkBannerEnv.getNavigatedTo(), '<reload>');
+
                 // 5. Test shared-stomp.js multi-tenant partitioning (?tenant= query, SharedWorker name
                 //    ichat-ws-v3:<slug>:<username>, ownerKey, and BroadcastChannel tenant-switch teardown)
                 const sharedStompSrc = fs.readFileSync('src/main/resources/static/js/shared-stomp.js', 'utf8');
-                function makeStompEnv(metaMap, enableSharedWorker) {
+                function makeStompEnv(metaMap, enableSharedWorker, checkImpl) {
                   const workers = [];
                   const wsUrls = [];
+                  const sockets = [];
                   const bcInstances = [];
+                  const announcedReasons = [];
                   let sessionCheckCalls = 0;
+                  let timeoutCount = 0;
                   class FakeSharedWorker {
                     constructor(url, opts) {
                       this.url = url;
@@ -487,7 +503,12 @@ class FrontendJsBehaviorTest {
                     constructor(url) {
                       this.url = url;
                       this.readyState = 1;
+                      this.onopen = null;
+                      this.onclose = null;
+                      this.onmessage = null;
+                      this.onerror = null;
                       wsUrls.push(url);
+                      sockets.push(this);
                     }
                     send() {}
                     close() {}
@@ -512,7 +533,15 @@ class FrontendJsBehaviorTest {
                   };
                   const win = {
                     addEventListener() {},
-                    ChatSession: { check() { sessionCheckCalls++; } },
+                    ChatSession: {
+                      check() {
+                        sessionCheckCalls++;
+                        return checkImpl ? checkImpl() : undefined;
+                      },
+                      announce(reason) {
+                        announcedReasons.push(reason);
+                      },
+                    },
                     document: doc,
                   };
                   const ctx = {
@@ -522,14 +551,19 @@ class FrontendJsBehaviorTest {
                     WebSocket: FakeWebSocket,
                     BroadcastChannel: FakeBC,
                     encodeURIComponent,
-                    setTimeout() { return 1; },
+                    Promise,
+                    setTimeout() { timeoutCount++; return timeoutCount; },
                     clearTimeout() {},
                     setInterval() { return 1; },
                     clearInterval() {},
                     Map, Array, Object, JSON, Number, Math, String, TypeError,
                   };
                   vm.runInNewContext(sharedStompSrc, ctx);
-                  return { win, workers, wsUrls, bcInstances, getSessionCheckCalls: () => sessionCheckCalls };
+                  return {
+                    win, workers, wsUrls, sockets, bcInstances, announcedReasons,
+                    getSessionCheckCalls: () => sessionCheckCalls,
+                    getTimeoutCount: () => timeoutCount,
+                  };
                 }
 
                 // 5a. SharedWorker path partitions name & ownerKey by tenantSlug + username and appends ?tenant=
@@ -558,6 +592,124 @@ class FrontendJsBehaviorTest {
                 const directSingle = makeStompEnv({ 'me-username': 'alice' }, false);
                 directSingle.win.SharedStomp.create({ brokerURL: 'wss://chat.example.test/ws' }).activate();
                 assert.equal(directSingle.wsUrls[0], 'wss://chat.example.test/ws?idleMs=0');
+
+                // 5c. 1008 identity_relinked (direct path): stops reconnect, runs ChatSession.check(),
+                //     announces 'identity-relinked' (NOT 'suspended') if check() resolves to true
+                const relinkDirect = makeStompEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme' },
+                  false,
+                  async () => true
+                );
+                relinkDirect.win.SharedStomp.create({ brokerURL: 'wss://chat.example.test/ws' }).activate();
+                assert.equal(relinkDirect.sockets.length, 1);
+                relinkDirect.sockets[0].onclose({ code: 1008, reason: 'identity_relinked' });
+                await new Promise((r) => setImmediate(r));
+                assert.equal(relinkDirect.getTimeoutCount(), 0, '1008 identity_relinked must NOT schedule reconnect');
+                assert.equal(relinkDirect.getSessionCheckCalls(), 1);
+                assert.deepEqual(relinkDirect.announcedReasons, ['identity-relinked']);
+
+                // 5d. 1008 identity_relinked (SharedWorker facade): runs ChatSession.check() and does NOT
+                //     override when check() already detected sign-out (returns false)
+                const relinkSharedLost = makeStompEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme' },
+                  true,
+                  async () => false
+                );
+                relinkSharedLost.win.SharedStomp.create({ brokerURL: 'wss://chat.example.test/ws' }).activate();
+                relinkSharedLost.workers[0].port.onmessage({
+                  data: { type: 'ws-close', code: 1008, reason: 'identity_relinked' },
+                });
+                await new Promise((r) => setImmediate(r));
+                assert.equal(relinkSharedLost.getSessionCheckCalls(), 1);
+                assert.deepEqual(relinkSharedLost.announcedReasons, []);
+
+                const relinkSharedStillValid = makeStompEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme' },
+                  true,
+                  async () => true
+                );
+                relinkSharedStillValid.win.SharedStomp.create({ brokerURL: 'wss://chat.example.test/ws' }).activate();
+                relinkSharedStillValid.workers[0].port.onmessage({
+                  data: { type: 'ws-close', code: 1008, reason: 'identity_relinked' },
+                });
+                await new Promise((r) => setImmediate(r));
+                assert.equal(relinkSharedStillValid.getSessionCheckCalls(), 1);
+                assert.deepEqual(relinkSharedStillValid.announcedReasons, ['identity-relinked']);
+
+                // Transient probe failure (check() resolves to null) MUST still announce 'identity-relinked'
+                // so the tab never stalls indefinitely with a closed socket and "Reconnecting…" strip.
+                const relinkSharedTransient = makeStompEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme' },
+                  true,
+                  async () => null
+                );
+                relinkSharedTransient.win.SharedStomp.create({ brokerURL: 'wss://chat.example.test/ws' }).activate();
+                relinkSharedTransient.workers[0].port.onmessage({
+                  data: { type: 'ws-close', code: 1008, reason: 'identity_relinked' },
+                });
+                await new Promise((r) => setImmediate(r));
+                assert.equal(relinkSharedTransient.getSessionCheckCalls(), 1);
+                assert.deepEqual(relinkSharedTransient.announcedReasons, ['identity-relinked']);
+
+                // 5e. ws-shared-worker.js itself: 1008 identity_relinked broadcasts ws-close, stops reconnect,
+                //     and does NOT call /api/session probe (unlike 1008 token_expired)
+                const workerSrc = fs.readFileSync('src/main/resources/static/js/ws-shared-worker.js', 'utf8');
+                const workerSockets = [];
+                const workerPosted = [];
+                let workerTimeouts = 0;
+                let workerFetches = 0;
+                class WorkerFakeWS {
+                  static CONNECTING = 0;
+                  static OPEN = 1;
+                  static CLOSING = 2;
+                  static CLOSED = 3;
+                  constructor(url) {
+                    this.url = url;
+                    this.readyState = 1;
+                    workerSockets.push(this);
+                  }
+                  send() {}
+                  close() { this.readyState = 3; }
+                }
+                const workerCtx = {
+                  self: {},
+                  WebSocket: WorkerFakeWS,
+                  fetch: async () => { workerFetches++; return { ok: true, status: 200, json: async () => ({}) }; },
+                  encodeURIComponent,
+                  setTimeout() { workerTimeouts++; return workerTimeouts; },
+                  clearTimeout() {},
+                  setInterval() { return 1; },
+                  clearInterval() {},
+                  Date, Map, Set, Array, Object, JSON, Math, String, Number, Promise,
+                };
+                vm.runInNewContext(workerSrc, workerCtx);
+                const fakePort = {
+                  onmessage: null,
+                  start() {},
+                  postMessage(m) { workerPosted.push(m); },
+                  close() {},
+                };
+                workerCtx.self.onconnect({ ports: [fakePort] });
+                fakePort.onmessage({
+                  data: {
+                    type: 'activate',
+                    ownerKey: 'acme:alice',
+                    tenantSlug: 'acme',
+                    username: 'alice',
+                    brokerURL: 'wss://chat.example.test/ws?tenant=acme',
+                    reconnectDelay: 4000,
+                    heartbeatMs: 25000,
+                    idleMs: 0,
+                  },
+                });
+                assert.equal(workerSockets.length, 1);
+                workerSockets[0].onclose({ code: 1008, reason: 'identity_relinked' });
+                assert.equal(workerTimeouts, 0, 'Worker must NOT schedule reconnect on 1008 identity_relinked');
+                assert.equal(workerFetches, 0, 'Worker must NOT probe /api/session on 1008 identity_relinked');
+                const wsCloseMsg = workerPosted.find((m) => m.type === 'ws-close');
+                assert.ok(wsCloseMsg, 'Worker must broadcast ws-close');
+                assert.equal(wsCloseMsg.code, 1008);
+                assert.equal(wsCloseMsg.reason, 'identity_relinked');
 
                 console.log('JS_BEHAVIOR_OK');
                 })().catch((err) => { console.error(err); process.exit(1); });

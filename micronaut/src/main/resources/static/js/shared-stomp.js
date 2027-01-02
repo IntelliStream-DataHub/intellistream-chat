@@ -24,12 +24,16 @@
  * - Unversioned WORKER_URL (`/js/ws-shared-worker.js` without `?v=`): StaticAssetCacheFilter serves
  *   unversioned static files with a 60s revalidation cache rather than `immutable`, allowing
  *   SharedWorker code updates to take effect after deploys.
- * - Close code 1008 contract: server-enforced 1008 Policy Violation (suspended, origin denied,
- *   tenant_required, tenant_switched) NEVER auto-reconnects and triggers `ChatSession.check()`.
- *   The sole exception is `1008 token_expired`: the client probes `GET /api/session` (triggering
- *   server-side Keycloak org refresh) and reconnects immediately if still authenticated in the same
- *   workspace, stops only on definitive 401/403 or parsed unauthenticated/switched responses, and
- *   retries the probe with capped backoff on transient network/5xx errors so tabs never stall offline.
+ * - Close code 1008 contract: server-enforced 1008 Policy Violation (suspended, identity_relinked,
+ *   origin denied, tenant_required, tenant_switched) NEVER auto-reconnects and triggers
+ *   `ChatSession.check()`. For `1008 identity_relinked`, if `ChatSession.check()` resolves to `true`
+ *   (session cookie still accepted) or `null` (transient network/5xx probe error), we surface a
+ *   clean reload banner (`identity-relinked`, never suspended) so the tab never stalls on a
+ *   permanently closed socket with a misleading "Reconnecting…" strip. The sole auto-reconnect
+ *   exception is `1008 token_expired`: the client probes `GET /api/session` (triggering server-side
+ *   Keycloak org refresh) and reconnects immediately if still authenticated in the same workspace,
+ *   stops only on definitive 401/403 or parsed unauthenticated/switched responses, and retries the
+ *   probe with capped backoff on transient network/5xx errors so tabs never stall offline.
  * - Falls back to a direct per-tab WebSocket on browsers without SharedWorker (e.g. iOS Safari).
  */
 window.SharedStomp = (() => {
@@ -107,6 +111,20 @@ window.SharedStomp = (() => {
       return String(probe.connectHeaders['idle-ms']);
     }
     return '0';
+  }
+
+  function handlePolicyClose(reason) {
+    if (!window.ChatSession || typeof window.ChatSession.check !== 'function') return;
+    const checkResult = window.ChatSession.check();
+    if (reason === 'identity_relinked' && typeof window.ChatSession.announce === 'function') {
+      Promise.resolve(checkResult).then((ok) => {
+        // Announce 'identity-relinked' on both true (session still accepted) and null (transient
+        // probe failure) so the tab never stalls with a closed socket and "Reconnecting…" strip.
+        if (ok === true || ok === null) {
+          window.ChatSession.announce('identity-relinked');
+        }
+      });
+    }
   }
 
   function createDirect(options, tenantSlug, username) {
@@ -384,10 +402,11 @@ window.SharedStomp = (() => {
           probeSessionAndReconnect();
           return;
         }
-        if (code === 1008 && window.ChatSession && typeof window.ChatSession.check === 'function') {
-          window.ChatSession.check();
+        if (code === 1008) {
+          handlePolicyClose(reason);
+          return;
         }
-        if (active && code !== 1008) {
+        if (active) {
           reconnectTimer = setTimeout(open, reconnectDelay);
         }
       };
@@ -586,9 +605,8 @@ window.SharedStomp = (() => {
             if (typeof proxy.onWebSocketClose === 'function') {
               proxy.onWebSocketClose({ code: msg.code, reason: msg.reason });
             }
-            if (msg.code === 1008 && msg.reason !== 'token_expired'
-                && window.ChatSession && typeof window.ChatSession.check === 'function') {
-              window.ChatSession.check();
+            if (msg.code === 1008 && msg.reason !== 'token_expired') {
+              handlePolicyClose(msg.reason);
             }
             break;
           case 'session-expired':

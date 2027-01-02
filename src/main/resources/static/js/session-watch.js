@@ -108,6 +108,11 @@ window.ChatSession = (function () {
       text.append(strong, document.createTextNode(
           ' This tab is still showing ' + (shown ? shown + '’s' : 'another workspace’s')
           + ' view. Reload to open the active workspace.'));
+    } else if (kind === 'identity-relinked') {
+      strong.textContent = 'Your account sign-in was updated.';
+      text.append(strong, document.createTextNode(
+          ' Live updates paused after your account was linked to a new sign-in.'
+          + ' Reload to reconnect.'));
     } else if (kind === 'switched') {
       strong.textContent = 'You are signed in as someone else.';
       text.append(strong, document.createTextNode(

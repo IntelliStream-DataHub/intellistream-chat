@@ -89,18 +89,24 @@ server {
 
     proxy_http_version 1.1;
 
-    # Read by server.forward-headers-strategy=native (Tomcat's RemoteIpValve, which trusts only
-    # loopback and private-range peers unless SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES says otherwise).
-    # X-Forwarded-Proto is what decides the Secure flag on both the JSESSIONID and CSRF cookies at
-    # the container level; without it over TLS they go out unmarked.
+    # Trusted proxy headers:
+    # - Micronaut (`TrustedProxyPolicy`, `ICHAT_PROXY_TRUSTED_CIDRS` / `ichat.proxy.trusted-cidrs`)
+    #   defaults to loopback, RFC 1918, link-local, CGNAT, and IPv6 ULA (narrow to your exact proxy
+    #   CIDR(s), or set `none` to disable). It reads the **rightmost** hop of
+    #   `X-Forwarded-{Proto,Host,Port}` across all header lines (so in multi-proxy chains the final
+    #   trusted hop must overwrite or forward the client-facing scheme, host, and port) and walks
+    #   `X-Forwarded-For` right-to-left past trusted CIDRs.
+    # - Legacy Spring Boot uses `server.forward-headers-strategy=native` (Tomcat `RemoteIpValve`,
+    #   configured via `SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES`).
+    # `X-Forwarded-Proto` decides the `Secure` flag on session and CSRF cookies; without it over
+    # TLS they go out unmarked.
     #
-    # X-Forwarded-For is SET to the connecting address, not appended to with
-    # $proxy_add_x_forwarded_for. The app treats the leftmost entry as the client's address, and
-    # appending keeps whatever the client itself sent in front of it — so any client could choose
-    # the address the app records (a one-time secret's receipt names an anonymous opener by it) and
-    # the address its per-address rate limits count. This proxy is the only hop in front of the app,
-    # so the connecting address is the client's. Behind a CDN or another load balancer, set it from
-    # that hop's trusted header instead (real_ip_header + set_real_ip_from).
+    # `X-Forwarded-For` is SET to `$remote_addr`, not appended with `$proxy_add_x_forwarded_for`,
+    # so client-supplied headers are stripped at the edge and never reach the app (which records the
+    # client address on anonymous one-time secret receipts and per-address rate limits). This proxy
+    # is the only hop in front of the app, so `$remote_addr` is the client's address. Behind a CDN
+    # or another load balancer, set it from that hop's trusted header instead (`real_ip_header` +
+    # `set_real_ip_from`).
     proxy_set_header Host              $host;
     proxy_set_header X-Real-IP         $remote_addr;
     proxy_set_header X-Forwarded-For   $remote_addr;
@@ -327,9 +333,12 @@ defaults
 frontend https
     bind :443 ssl crt /etc/haproxy/certs/chat.example.com.pem alpn h2,http/1.1   # TODO
     http-request set-header X-Forwarded-Proto https
-    # Set, not `option forwardfor`: that appends, leaving a client-sent X-Forwarded-For in front,
-    # and the app reads the leftmost entry as the client's address — the one a one-time secret's
-    # receipt records and per-address rate limits count. See the nginx block for the full reason.
+    # Set, not `option forwardfor`: that appends, leaving any client-sent `X-Forwarded-For` intact.
+    # Both Micronaut (`ICHAT_PROXY_TRUSTED_CIDRS`) and Tomcat's `RemoteIpValve` walk
+    # `X-Forwarded-For` right-to-left past trusted proxies (and Micronaut uses the rightmost hop of
+    # `X-Forwarded-{Proto,Host,Port}`). Overwriting at this single edge hop guarantees no
+    # client-supplied address ever reaches the app for one-time secret receipts or per-address rate
+    # limits. See the nginx block for the full proxy-trust rules.
     http-request set-header X-Forwarded-For %[src]
     # Strip RFC 7239 Forwarded so a client-supplied header is never relayed to an upstream that parses it.
     http-request del-header Forwarded

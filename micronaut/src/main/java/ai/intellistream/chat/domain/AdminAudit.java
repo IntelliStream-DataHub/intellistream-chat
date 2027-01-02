@@ -38,6 +38,7 @@ public record AdminAudit(
 
     public static final String SUSPEND = "user.suspend";
     public static final String UNSUSPEND = "user.unsuspend";
+    public static final String REVOKE_CREDENTIALS = "user.credentials.revoke";
     public static final String PURGE_MESSAGES = "user.messages.purge";
     public static final String RESTORE_MESSAGES = "user.messages.restore";
     public static final String DELETE_MESSAGE = "message.delete";
