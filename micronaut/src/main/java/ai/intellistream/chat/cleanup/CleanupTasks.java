@@ -17,6 +17,7 @@
 package ai.intellistream.chat.cleanup;
 
 import ai.intellistream.chat.linkpreview.LinkPreviewService;
+import ai.intellistream.chat.repository.AppSettingsRepository;
 import ai.intellistream.chat.repository.AttachmentRepository;
 import ai.intellistream.chat.repository.ConversationAttachmentRepository;
 import ai.intellistream.chat.repository.ConversationMessageRepository;
@@ -25,13 +26,16 @@ import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.search.MessageIndexService;
 import ai.intellistream.chat.service.AttachmentService;
 import ai.intellistream.chat.service.AvatarService;
+import io.micronaut.context.annotation.Value;
 import io.micronaut.scheduling.annotation.Scheduled;
 import io.micronaut.transaction.SynchronousTransactionManager;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -41,8 +45,9 @@ import java.util.Set;
 import java.util.function.Supplier;
 
 /**
- * Scheduled backstop sweeps reconciling on-disk storage (attachments, avatars, link-preview images)
- * and the Lucene search index against the primary database.
+ * Scheduled backstop sweeps reconciling on-disk storage (attachments, avatars, branding logos,
+ * link-preview images — walking both legacy flat keys and {@code {tenantId}/{key}} subdirs) and
+ * the Lucene search index against the primary database.
  */
 @Singleton
 public class CleanupTasks {
@@ -56,34 +61,41 @@ public class CleanupTasks {
     private final AttachmentRepository attachmentRepo;
     private final ConversationAttachmentRepository convAttachmentRepo;
     private final UserRepository userRepo;
+    private final AppSettingsRepository appSettingsRepo;
     private final MessageRepository messageRepo;
     private final ConversationMessageRepository conversationMessageRepo;
     private final MessageIndexService messageIndex;
     private final LinkPreviewService linkPreviews;
     private final SynchronousTransactionManager<Connection> txManager;
+    private final Path brandingRoot;
 
+    @Inject
     public CleanupTasks(CleanupProperties props,
                         AttachmentService attachmentService,
                         AvatarService avatarService,
                         AttachmentRepository attachmentRepo,
                         ConversationAttachmentRepository convAttachmentRepo,
                         UserRepository userRepo,
+                        AppSettingsRepository appSettingsRepo,
                         MessageRepository messageRepo,
                         ConversationMessageRepository conversationMessageRepo,
                         MessageIndexService messageIndex,
                         LinkPreviewService linkPreviews,
-                        SynchronousTransactionManager<Connection> txManager) {
+                        SynchronousTransactionManager<Connection> txManager,
+                        @Value("${ichat.branding.dir:./data/branding}") String brandingDir) {
         this.props = props;
         this.attachmentService = attachmentService;
         this.avatarService = avatarService;
         this.attachmentRepo = attachmentRepo;
         this.convAttachmentRepo = convAttachmentRepo;
         this.userRepo = userRepo;
+        this.appSettingsRepo = appSettingsRepo;
         this.messageRepo = messageRepo;
         this.conversationMessageRepo = conversationMessageRepo;
         this.messageIndex = messageIndex;
         this.linkPreviews = linkPreviews;
         this.txManager = txManager;
+        this.brandingRoot = Path.of(brandingDir).toAbsolutePath().normalize();
     }
 
     private <T> T readPrimary(Supplier<T> work) {
@@ -101,6 +113,8 @@ public class CleanupTasks {
         }));
         sweepDir("avatars", avatarService.storageRoot(),
                 () -> readPrimary(() -> new HashSet<>(userRepo.findAllAvatarStorageKeys())));
+        sweepDir("branding", brandingRoot,
+                () -> readPrimary(() -> new HashSet<>(appSettingsRepo.findAllLogoPaths())));
         sweepDir("link-previews", linkPreviews.storageRoot(),
                 () -> readPrimary(() -> new HashSet<>(linkPreviews.liveImageKeys())));
     }
@@ -116,33 +130,57 @@ public class CleanupTasks {
         }
         boolean liveEmpty = live.isEmpty();
         long graceCutoff = System.currentTimeMillis() - props.getGrace().toMillis();
-        int orphans = 0, deleted = 0;
-        try (var stream = Files.list(root)) {
-            for (var path : (Iterable<Path>) stream::iterator) {
-                if (!Files.isRegularFile(path)) continue;
-                var key = path.getFileName().toString();
-                if (live.contains(key)) continue;
-                if (Files.getLastModifiedTime(path).toMillis() > graceCutoff) continue;
-                orphans++;
-                if (props.isDryRun() || liveEmpty) {
-                    log.info("[cleanup:{}] [{}] would delete orphan {}",
-                            label, liveEmpty ? "empty-live-set, skipped" : "dry-run", key);
-                } else {
-                    try {
-                        Files.deleteIfExists(path);
-                        deleted++;
-                    } catch (IOException e) {
-                        log.warn("[cleanup:{}] failed to delete {}", label, key, e);
+        int[] counts = new int[2]; // [orphans, deleted]
+        // Scan root and immediate tenant subdirectories independently so a single unreadable
+        // directory (e.g. root-owned lost+found on a mounted volume) is skipped without aborting
+        // the rest of this sweep or subsequent sweeps.
+        try (var topLevel = Files.list(root)) {
+            for (var entry : (Iterable<Path>) topLevel::iterator) {
+                if (Files.isRegularFile(entry)) {
+                    inspectCandidate(label, root, entry, live, liveEmpty, graceCutoff, counts);
+                } else if (Files.isDirectory(entry) && !Files.isSymbolicLink(entry)) {
+                    try (var sub = Files.list(entry)) {
+                        for (var child : (Iterable<Path>) sub::iterator) {
+                            if (Files.isRegularFile(child)) {
+                                inspectCandidate(label, root, child, live, liveEmpty, graceCutoff, counts);
+                            }
+                        }
+                    } catch (IOException | UncheckedIOException e) {
+                        log.warn("[cleanup:{}] skipping unreadable subdirectory {}", label, entry.getFileName(), e);
                     }
                 }
             }
-        } catch (IOException e) {
+        } catch (IOException | UncheckedIOException e) {
             log.warn("[cleanup:{}] failed to list {}", label, root, e);
             return;
         }
-        if (orphans > 0) {
-            log.info("[cleanup:{}] {} orphan file(s){}", label, orphans,
-                    props.isDryRun() || liveEmpty ? " (none deleted)" : ", deleted " + deleted);
+        if (counts[0] > 0) {
+            log.info("[cleanup:{}] {} orphan file(s){}", label, counts[0],
+                    props.isDryRun() || liveEmpty ? " (none deleted)" : ", deleted " + counts[1]);
+        }
+    }
+
+    private void inspectCandidate(String label, Path root, Path path, Set<String> live,
+                                  boolean liveEmpty, long graceCutoff, int[] counts) {
+        var key = root.relativize(path).toString().replace('\\', '/');
+        if (live.contains(key)) return;
+        try {
+            if (Files.getLastModifiedTime(path).toMillis() > graceCutoff) return;
+        } catch (IOException e) {
+            log.warn("[cleanup:{}] failed to stat {}", label, key, e);
+            return;
+        }
+        counts[0]++;
+        if (props.isDryRun() || liveEmpty) {
+            log.info("[cleanup:{}] [{}] would delete orphan {}",
+                    label, liveEmpty ? "empty-live-set, skipped" : "dry-run", key);
+        } else {
+            try {
+                Files.deleteIfExists(path);
+                counts[1]++;
+            } catch (IOException e) {
+                log.warn("[cleanup:{}] failed to delete {}", label, key, e);
+            }
         }
     }
 
@@ -150,7 +188,6 @@ public class CleanupTasks {
                initialDelay = "${ichat.cleanup.initial-delay-ms:300000}ms")
     public void reconcileSearchIndex() {
         if (!props.isEnabled()) return;
-        // Snapshot the INDEX first, then the primary DB (prevents classifying fresh messages as stale).
         var indexIds = messageIndex.allIndexedIds();
         Set<Long> dbIds;
         try {

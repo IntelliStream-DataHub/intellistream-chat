@@ -43,6 +43,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -156,13 +157,14 @@ public class MessageService {
                                          WritePathMetrics.@Nullable Lap lap) {
         long id = writeBehind.nextMessageId();
         Instant createdAt = Instant.now();
-        var entity = Message.preAssigned(id, channel.id(), author.id(), body, createdAt);
+        long tenantId = channel.tenantId();
+        var entity = Message.preAssigned(id, tenantId, channel.id(), author.id(), body, createdAt);
         var durability = new Durability();
         if (onDurableFactory != null) {
             durability.whenDurable(onDurableFactory.apply(entity));
         }
         boolean accepted = writeBehind.enqueue(new MessageWriteBehind.PendingMessage(
-                id, channel.id(), author.id(), author.username(), body, createdAt, null, durability));
+                id, tenantId, channel.id(), author.id(), author.username(), body, createdAt, null, durability));
         if (lap != null) lap.mark(metrics.enqueue);
         if (!accepted) {
             return null;
@@ -181,7 +183,8 @@ public class MessageService {
                 channelService.requireWriteAccessCached(channel, author);
                 if (lap != null) lap.mark(metrics.accessCheck);
             }
-            var saved = messageRepository.save(Message.createNew(channel.id(), author.id(), body, null));
+            long tenantId = channel.tenantId();
+            var saved = messageRepository.save(Message.createNew(tenantId, channel.id(), author.id(), body, null));
             if (lap != null) lap.mark(metrics.insert);
             var mentioned = mentionService.syncMentions(saved.id(), channel, author.id(), saved.bodyMarkdown(), true);
             if (lap != null) lap.mark(metrics.mentionSync);
@@ -191,7 +194,7 @@ public class MessageService {
             String bodyMd = saved.bodyMarkdown();
             TxCallbacks.afterCommit(status, () -> {
                 var idxLap = metrics != null ? metrics.lap() : null;
-                messageIndex.indexChannelMessage(msgId, chId, username, bodyMd, List.of());
+                messageIndex.indexChannelMessage(msgId, tenantId, chId, username, bodyMd, List.of());
                 if (idxLap != null) idxLap.mark(metrics.index);
             });
             return new Posted(saved, mentioned, Durability.alreadyCommitted());
@@ -298,14 +301,15 @@ public class MessageService {
             }
             var channel = channelService.requireById(parent.channelId());
             channelService.requireWriteAccess(channel, author);
-            var saved = messageRepository.save(Message.createNew(channel.id(), author.id(), trimmed, parent.id()));
+            long tenantId = channel.tenantId();
+            var saved = messageRepository.save(Message.createNew(tenantId, channel.id(), author.id(), trimmed, parent.id()));
             mentionService.syncMentions(saved.id(), channel, author.id(), saved.bodyMarkdown(), true);
             long msgId = saved.id();
             long chId = channel.id();
             String username = author.username();
             String bodyMd = saved.bodyMarkdown();
             TxCallbacks.afterCommit(status, () ->
-                    messageIndex.indexChannelMessage(msgId, chId, username, bodyMd, List.of()));
+                    messageIndex.indexChannelMessage(msgId, tenantId, chId, username, bodyMd, List.of()));
             return saved;
         });
     }
@@ -387,11 +391,12 @@ public class MessageService {
             }
             var filenames = messageRepository.findIndexFilenames(updated.id());
             long msgId = updated.id();
+            long tenantId = channel.tenantId();
             long chId = channel.id();
             String authorUsername = actor.username();
             String bodyMd = updated.bodyMarkdown();
             TxCallbacks.afterCommit(status, () ->
-                    messageIndex.indexChannelMessage(msgId, chId, authorUsername, bodyMd, filenames));
+                    messageIndex.indexChannelMessage(msgId, tenantId, chId, authorUsername, bodyMd, filenames));
             return updated;
         });
     }
@@ -401,6 +406,9 @@ public class MessageService {
             var message = messageRepository.findByIdForUpdate(messageId)
                     .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + messageId));
             var channel = channelService.requireById(message.channelId());
+            if (!Objects.equals(channel.tenantId(), actor.tenantId())) {
+                throw new ResourceNotFoundException("Message not found: " + messageId);
+            }
             boolean isAuthor = message.authorId().equals(actor.id());
             if (!isAuthor && !channelService.isAdmin(channel, actor)) {
                 throw new AccessDeniedException("Only the author or a channel admin can delete this message.");
@@ -441,10 +449,11 @@ public class MessageService {
                                              io.micronaut.transaction.@Nullable TransactionStatus<?> status) {
         var filenames = messageRepository.findIndexFilenames(message.id());
         long msgId = message.id();
+        long tenantId = message.tenantId();
         long chId = message.channelId();
         String bodyMd = message.bodyMarkdown();
         TxCallbacks.afterCommit(status, () ->
-                messageIndex.indexChannelMessage(msgId, chId, authorUsername, bodyMd, filenames));
+                messageIndex.indexChannelMessage(msgId, tenantId, chId, authorUsername, bodyMd, filenames));
     }
 
     private static void validate(@Nullable String body) {

@@ -38,10 +38,14 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Hard-deletes messages that have been soft-deleted longer than {@code ichat.moderation.retention-days},
- * in bounded {@code REQUIRES_NEW} batches, reclaiming attachment files and crediting storage quotas.
+ * in bounded {@code REQUIRES_NEW} batches, reclaiming attachment files, crediting storage quotas,
+ * and writing one {@link AdminAudit#RETENTION_PURGE} entry per affected tenant so no tenant ever
+ * sees another tenant's purge counts.
  */
 @Singleton
 public class RetentionPurgeScheduler {
@@ -94,11 +98,13 @@ public class RetentionPurgeScheduler {
         purgeDeletedBefore(Instant.now().minus(Duration.ofDays(retentionDays)));
     }
 
-    private record BatchResult(List<Long> deletedIds, List<String> fileKeys, int deletedCount) {}
+    private record BatchResult(List<Long> deletedIds, List<String> fileKeys,
+                               int deletedCount, Map<Long, Integer> countsByTenant) {}
 
     public int purgeDeletedBefore(Instant cutoff) {
         int purged = 0;
         int batches = 0;
+        Map<Long, Integer> purgedByTenant = new TreeMap<>();
         try {
             while (batches < maxBatches) {
                 var result = txManager.execute(
@@ -110,13 +116,17 @@ public class RetentionPurgeScheduler {
                             // hierarchy. Re-verify eligibility and absence of live child replies under lock.
                             var candidates = messages.findPurgeableIds(cutoff, batchSize);
                             if (candidates.isEmpty()) {
-                                return new BatchResult(List.of(), List.of(), 0);
+                                return new BatchResult(List.of(), List.of(), 0, Map.of());
                             }
                             var candidateSet = new HashSet<>(candidates);
                             var locked = messages.lockCandidatesAndReplies(candidates, cutoff);
                             var parentsWithLiveReplies = new HashSet<Long>();
                             var stillEligible = new HashSet<Long>();
+                            var tenantById = new HashMap<Long, Long>(locked.size());
                             for (var row : locked) {
+                                if (row.tenantId() != null) {
+                                    tenantById.put(row.id(), row.tenantId());
+                                }
                                 if (row.live() && row.parentId() != null) {
                                     parentsWithLiveReplies.add(row.parentId());
                                 }
@@ -128,13 +138,20 @@ public class RetentionPurgeScheduler {
                                     .filter(id -> stillEligible.contains(id) && !parentsWithLiveReplies.contains(id))
                                     .toList();
                             if (batch.isEmpty()) {
-                                return new BatchResult(List.of(), List.of(), 0);
+                                return new BatchResult(List.of(), List.of(), 0, Map.of());
                             }
                             var batchSet = new HashSet<>(batch);
                             var allDeletedIds = new LinkedHashSet<>(batch);
                             for (var row : locked) {
                                 if (!row.live() && row.parentId() != null && batchSet.contains(row.parentId())) {
                                     allDeletedIds.add(row.id());
+                                }
+                            }
+                            var batchCountsByTenant = new HashMap<Long, Integer>();
+                            for (Long id : batch) {
+                                Long tid = tenantById.get(id);
+                                if (tid != null) {
+                                    batchCountsByTenant.merge(tid, 1, Integer::sum);
                                 }
                             }
                             attachments.lockByMessageIdsIncludingReplies(batch);
@@ -152,14 +169,15 @@ public class RetentionPurgeScheduler {
                             return new BatchResult(
                                     new ArrayList<>(allDeletedIds),
                                     doomed.stream().map(AttachmentCreditRow::storageKey).toList(),
-                                    (int) deleted);
+                                    (int) deleted,
+                                    batchCountsByTenant);
                         });
                 if (result.deletedIds().isEmpty()) {
                     break;
                 }
                 batches++;
                 purged += result.deletedCount();
-                // Lucene drop and filesystem delete run strictly AFTER the batch commits.
+                result.countsByTenant().forEach((tid, cnt) -> purgedByTenant.merge(tid, cnt, Integer::sum));
                 dropFromIndex(result.deletedIds());
                 deleteFiles(result.fileKeys());
             }
@@ -174,9 +192,12 @@ public class RetentionPurgeScheduler {
             log.info("Retention purge hit its per-run batch cap ({}); {} message(s) removed, "
                     + "remainder deferred to the next run", maxBatches, purged);
         }
-        audit.record(null, AdminAudit.RETENTION_PURGE, null, null,
-                "purged " + purged + " message(s) removed before " + cutoff);
-        log.info("Retention purge removed {} message(s) soft-deleted before {}", purged, cutoff);
+        for (var entry : purgedByTenant.entrySet()) {
+            audit.record(entry.getKey(), null, AdminAudit.RETENTION_PURGE, null, null,
+                    "purged " + entry.getValue() + " message(s) removed before " + cutoff);
+        }
+        log.info("Retention purge removed {} message(s) across {} tenant(s) soft-deleted before {}",
+                purged, purgedByTenant.size(), cutoff);
         return purged;
     }
 

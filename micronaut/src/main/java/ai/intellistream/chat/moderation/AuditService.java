@@ -31,8 +31,8 @@ import java.sql.Connection;
 import java.util.List;
 
 /**
- * Append-only administrative audit log. Writes in a {@code REQUIRES_NEW} transaction and never
- * throws so audit failures never abort an operator's moderation action.
+ * Append-only per-tenant administrative audit log. Writes in a {@code REQUIRES_NEW} transaction and
+ * never throws so audit failures never abort an operator's moderation action.
  */
 @Singleton
 public class AuditService {
@@ -48,11 +48,12 @@ public class AuditService {
         this.txManager = txManager;
     }
 
-    public void record(@Nullable User actor, String action, @Nullable User targetUser,
+    public void record(long tenantId, @Nullable User actor, String action, @Nullable User targetUser,
                        @Nullable String targetRef, @Nullable String detail) {
         try {
             txManager.execute(TransactionDefinition.of(TransactionDefinition.Propagation.REQUIRES_NEW), status -> {
                 repository.save(AdminAudit.createNew(
+                        tenantId,
                         actor == null ? null : actor.id(),
                         action,
                         targetUser == null ? null : targetUser.id(),
@@ -61,7 +62,8 @@ public class AuditService {
                 return null;
             });
         } catch (RuntimeException e) {
-            log.error("AUDIT WRITE FAILED action={} actor={} target={} detail={}",
+            log.error("AUDIT WRITE FAILED tenant={} action={} actor={} target={} detail={}",
+                    tenantId,
                     action,
                     actor != null ? actor.username() : "system",
                     targetUser != null ? targetUser.username() : targetRef,
@@ -69,17 +71,27 @@ public class AuditService {
         }
     }
 
+    public void record(@Nullable User actor, String action, @Nullable User targetUser,
+                       @Nullable String targetRef, @Nullable String detail) {
+        Long tenantId = actor != null ? actor.tenantId()
+                : (targetUser != null ? targetUser.tenantId() : null);
+        if (tenantId == null) {
+            throw new IllegalArgumentException("Explicit tenantId required when both actor and targetUser are null");
+        }
+        record(tenantId, actor, action, targetUser, targetRef, detail);
+    }
+
     public void recordOnUser(@Nullable User actor, String action, User targetUser, @Nullable String detail) {
-        record(actor, action, targetUser, null, detail);
+        record(targetUser.tenantId(), actor, action, targetUser, null, detail);
     }
 
     @ReadOnly
-    public List<AdminAudit> recent(int limit, int offset) {
-        return repository.findRecentPaged(Math.clamp(limit, 1, 200), Math.max(0, offset));
+    public List<AdminAudit> recent(long tenantId, int limit, int offset) {
+        return repository.findRecentPaged(tenantId, Math.clamp(limit, 1, 200), Math.max(0, offset));
     }
 
     @ReadOnly
-    public List<AdminAudit> forUser(Long userId, int limit, int offset) {
-        return repository.findByTargetUserPaged(userId, Math.clamp(limit, 1, 200), Math.max(0, offset));
+    public List<AdminAudit> forUser(long tenantId, Long userId, int limit, int offset) {
+        return repository.findByTargetUserPaged(tenantId, userId, Math.clamp(limit, 1, 200), Math.max(0, offset));
     }
 }

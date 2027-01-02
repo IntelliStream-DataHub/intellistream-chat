@@ -35,8 +35,15 @@ import java.time.Instant;
 import java.util.Objects;
 
 /**
- * Suspending and restoring accounts with immediate in-memory registry enforcement,
- * WebSocket session eviction, API-key revocation, optional Keycloak write-through, and auditing.
+ * Per-tenant account suspension and restoration with immediate in-memory {@link SuspensionRegistry}
+ * enforcement, tenant-scoped WebSocket session eviction, tenant-scoped API-key revocation, and
+ * auditing.
+ *
+ * <p><strong>Multi-tenant Keycloak boundary:</strong> In a shared Keycloak realm where one person
+ * can belong to multiple customer organizations, suspending an account in Tenant A MUST NEVER
+ * call realm-wide {@code KeycloakAdminClient.disableAndLogout(subject)} / {@code setEnabled},
+ * which would lock the user out of unrelated customer workspaces. Tenant bans are therefore
+ * enforced strictly locally per {@code (tenantId, userId)}.
  */
 @Singleton
 public class BanService {
@@ -49,7 +56,6 @@ public class BanService {
     private final AuditService audit;
     private final SuspensionRegistry suspensions;
     private final WsHub wsHub;
-    private final KeycloakAdminClient keycloak;
     private final @Nullable ApiKeyRepository apiKeys;
     private final SynchronousTransactionManager<Connection> txManager;
 
@@ -57,14 +63,12 @@ public class BanService {
                       AuditService audit,
                       SuspensionRegistry suspensions,
                       WsHub wsHub,
-                      KeycloakAdminClient keycloak,
                       @Nullable ApiKeyRepository apiKeys,
                       SynchronousTransactionManager<Connection> txManager) {
         this.users = users;
         this.audit = audit;
         this.suspensions = suspensions;
         this.wsHub = wsHub;
-        this.keycloak = keycloak;
         this.apiKeys = apiKeys;
         this.txManager = txManager;
     }
@@ -73,42 +77,42 @@ public class BanService {
         Objects.requireNonNull(admin, "admin");
         Objects.requireNonNull(target, "target");
         return txManager.executeWrite(status -> {
-            var managed = load(target);
+            var managed = loadInTenant(admin.tenantId(), target);
             if (Objects.equals(admin.id(), managed.id())) {
                 throw new PublicBadRequestException("You cannot suspend your own account.");
             }
             if (managed.admin()) {
                 throw new PublicBadRequestException(
-                        "Administrators cannot be suspended here — remove their admin role in Keycloak first.");
+                        "Administrators cannot be suspended here — remove their workspace admin group in Keycloak first.");
             }
             if (managed.isSuspended()) {
                 return new Result(managed, managed.username() + " is already suspended.");
             }
 
+            long tenantId = managed.tenantId();
+            long userId = managed.id();
+            String subject = managed.subject();
+
             // Registry before DB write so there is no gap; undo on rollback.
-            TxCallbacks.afterRollback(status, () -> suspensions.unsuspend(managed));
-            suspensions.suspend(managed);
+            TxCallbacks.afterRollback(status, () -> suspensions.unsuspend(tenantId, userId, subject));
+            suspensions.suspend(tenantId, userId, subject);
 
             Instant now = Instant.now();
             String truncatedNote = truncate(note);
-            users.updateSuspension(managed.id(), now, truncatedNote, admin.id());
+            users.updateSuspension(userId, now, truncatedNote, admin.id());
 
             if (apiKeys != null) {
-                apiKeys.revokeAllForUser(managed.id(), now);
+                apiKeys.revokeAllForTenantUser(tenantId, userId, now);
             }
 
-            int closed = wsHub.closeAllForUser(managed.id(), WsHub.SUSPENDED_CLOSE);
-            var idp = keycloak.disableAndLogout(managed.subject());
-            var updated = users.findById(managed.id()).orElse(managed);
+            wsHub.disconnectUser(userId);
+            var updated = users.findByIdAndTenantId(userId, tenantId).orElse(managed);
 
-            log.info("Account suspended: {} by {} ({} live session(s) closed; {})",
-                    updated.username(), admin.username(), closed, idp.detail());
-            String auditDetail = detail("suspended; closed " + closed + " live session(s); " + idp.detail()
+            log.info("Account suspended in tenant {}: {} by {}", tenantId, updated.username(), admin.username());
+            String auditDetail = detail("suspended in workspace; live sessions closed"
                     + (truncatedNote == null ? "" : "; note: " + truncatedNote));
             TxCallbacks.afterCommit(status, () -> audit.recordOnUser(admin, AdminAudit.SUSPEND, updated, auditDetail));
-            var summary = updated.username() + " suspended; " + closed + " live session(s) closed."
-                    + (idp.failed() ? " Keycloak was NOT updated: " + idp.detail()
-                            + " They can still obtain a fresh token until this is fixed." : "");
+            var summary = updated.username() + " suspended in this workspace; live sessions closed.";
             return new Result(updated, summary);
         });
     }
@@ -117,32 +121,32 @@ public class BanService {
         Objects.requireNonNull(admin, "admin");
         Objects.requireNonNull(target, "target");
         return txManager.executeWrite(status -> {
-            var managed = load(target);
+            var managed = loadInTenant(admin.tenantId(), target);
             if (!managed.isSuspended()) {
                 return new Result(managed, managed.username() + " is not suspended.");
             }
-            users.updateSuspension(managed.id(), null, null, null);
-            var updated = users.findById(managed.id()).orElse(managed);
+            long tenantId = managed.tenantId();
+            long userId = managed.id();
+            String subject = managed.subject();
 
-            var idp = keycloak.setEnabled(updated.subject(), true);
+            users.updateSuspension(userId, null, null, null);
+            var updated = users.findByIdAndTenantId(userId, tenantId).orElse(managed);
 
-            log.info("Account restored: {} by {} ({})", updated.username(), admin.username(), idp.detail());
-            String auditDetail = detail("suspension lifted; " + idp.detail());
+            log.info("Account restored in tenant {}: {} by {}", tenantId, updated.username(), admin.username());
+            String auditDetail = detail("suspension lifted in workspace");
             TxCallbacks.afterCommit(status, () -> {
-                suspensions.unsuspend(updated);
+                suspensions.unsuspend(tenantId, userId, subject);
                 audit.recordOnUser(admin, AdminAudit.UNSUSPEND, updated, auditDetail);
             });
-            var summary = updated.username() + " restored."
-                    + (idp.failed() ? " Keycloak was NOT re-enabled: " + idp.detail() : "");
-            return new Result(updated, summary);
+            return new Result(updated, updated.username() + " restored.");
         });
     }
 
-    private User load(User target) {
-        if (target.id() == null) {
-            throw new ResourceNotFoundException("Unsaved user cannot be suspended");
+    private User loadInTenant(Long adminTenantId, User target) {
+        if (target.id() == null || adminTenantId == null || !Objects.equals(adminTenantId, target.tenantId())) {
+            throw new ResourceNotFoundException("User not found");
         }
-        return users.findByIdForUpdate(target.id())
+        return users.findByIdAndTenantIdForUpdate(target.id(), adminTenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("User " + target.id() + " not found"));
     }
 

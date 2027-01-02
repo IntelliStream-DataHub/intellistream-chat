@@ -26,6 +26,7 @@ import ai.intellistream.chat.repository.ChannelMemberRepository;
 import ai.intellistream.chat.repository.ConversationMemberRepository;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.AccessDeniedException;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.web.dto.EmailNotifyDto;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.transaction.annotation.ReadOnly;
@@ -37,6 +38,7 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Reads and writes account-wide and per-room notification levels and unread-email preferences.
@@ -217,12 +219,18 @@ public class NotificationPreferenceService {
     }
 
     private ChannelMember requireMembership(Channel channel, User user) {
+        if (!Objects.equals(channel.tenantId(), user.tenantId())) {
+            throw new ResourceNotFoundException("Channel not found: " + channel.id());
+        }
         return memberRepository.findByChannelIdAndUserId(channel.id(), user.id())
                 .orElseThrow(() -> new AccessDeniedException(
                         "Join the channel to see or change its notification setting."));
     }
 
     private ConversationMember requireMembership(Conversation conversation, User user) {
+        if (!Objects.equals(conversation.tenantId(), user.tenantId())) {
+            throw new ResourceNotFoundException("Conversation not found: " + conversation.id());
+        }
         return conversationMemberRepository.findByConversationIdAndUserId(conversation.id(), user.id())
                 .orElseThrow(() -> new AccessDeniedException(
                         "Not a participant in this conversation."));

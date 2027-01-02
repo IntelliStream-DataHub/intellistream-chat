@@ -56,8 +56,8 @@ public class ConversationReactionService {
 
     @Transactional
     public ConversationMessage addReaction(Long messageId, User actor, String emoji) {
-        var message = requireMessage(messageId);
-        var conversation = conversationService.requireById(message.conversationId());
+        var message = requireMessage(actor.tenantId(), messageId);
+        var conversation = conversationService.requireById(actor.tenantId(), message.conversationId());
         conversationService.requireMember(conversation, actor);
         var trimmed = ReactionService.sanitize(emoji);
         reactionRepository.insertReactionIgnore(message.id(), actor.id(), trimmed, Instant.now());
@@ -66,8 +66,8 @@ public class ConversationReactionService {
 
     @Transactional
     public ConversationMessage removeReaction(Long messageId, User actor, String emoji) {
-        var message = requireMessage(messageId);
-        var conversation = conversationService.requireById(message.conversationId());
+        var message = requireMessage(actor.tenantId(), messageId);
+        var conversation = conversationService.requireById(actor.tenantId(), message.conversationId());
         conversationService.requireMember(conversation, actor);
         var trimmed = ReactionService.sanitize(emoji);
         reactionRepository.deleteByConversationMessageIdAndUserIdAndEmoji(message.id(), actor.id(), trimmed);
@@ -94,8 +94,8 @@ public class ConversationReactionService {
         return out;
     }
 
-    private ConversationMessage requireMessage(Long messageId) {
-        return messageRepository.findById(messageId)
+    private ConversationMessage requireMessage(long tenantId, Long messageId) {
+        return messageRepository.findByIdAndTenantId(messageId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + messageId));
     }
 }

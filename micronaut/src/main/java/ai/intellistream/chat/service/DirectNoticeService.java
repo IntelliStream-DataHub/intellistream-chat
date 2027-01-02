@@ -71,7 +71,8 @@ public class DirectNoticeService {
     private ConversationMessage deliverInTx(TransactionStatus<?> status, User author, User recipient, String body) {
         var conversation = conversations.directBetween(author, recipient);
         var saved = conversations.post(conversation, author, body);
-        var dto = ConversationMessageDto.from(saved, author, markdown.renderInConversation(saved.bodyMarkdown()));
+        var dto = ConversationMessageDto.from(saved, author,
+                markdown.renderInConversation(author.tenantId(), saved.bodyMarkdown()));
         String title = recipient.id().equals(author.id())
                 ? ConversationDto.SELF_TITLE
                 : displayName(author);

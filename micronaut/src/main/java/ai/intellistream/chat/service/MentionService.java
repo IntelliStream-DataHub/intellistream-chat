@@ -51,8 +51,9 @@ import java.util.regex.Pattern;
 
 /**
  * Extracts {@code @username} and broadcast ({@code @channel}, {@code @here}, {@code @everyone})
- * mentions outside code blocks/spans, resolves matching accounts in batch, performs chunked
- * SQL {@code ON CONFLICT DO NOTHING} mention fan-out, and backs the mention inbox & typeahead.
+ * mentions outside code blocks/spans, resolves matching accounts strictly within the room's tenant,
+ * performs chunked SQL {@code ON CONFLICT DO NOTHING} mention fan-out, and backs the mention inbox
+ * & typeahead.
  */
 @Singleton
 public class MentionService {
@@ -143,9 +144,6 @@ public class MentionService {
         if (body == null || body.isEmpty() || body.indexOf('@') < 0) {
             return Set.of();
         }
-        // Fast path: when body contains no Markdown syntax characters that can open code spans/blocks,
-        // emphasis, links, quotes, tables, escapes, or HTML entities/blocks, scanning raw text is
-        // strictly equivalent to walking CommonMark Text nodes while skipping an AST parse.
         String text = hasPotentialMarkdown(body) ? nonCodeText(body) : body;
         return matchHandles(text);
     }
@@ -187,22 +185,22 @@ public class MentionService {
         return false;
     }
 
-    /** Lower-cased existing usernames referenced by {@code body} (excluding reserved broadcasts). */
-    public Set<String> resolvedUsernames(@Nullable String body) {
+    /** Lower-cased existing usernames within {@code tenantId} referenced by {@code body}. */
+    public Set<String> resolvedUsernames(long tenantId, @Nullable String body) {
         Set<String> handles = extractHandles(body);
         if (handles.isEmpty()) return Set.of();
-        return resolveLowerHandles(handles);
+        return resolveLowerHandles(tenantId, handles);
     }
 
-    /** Batch-resolve all distinct existing {@code @handle} usernames across a page of bodies in 1 query. */
-    public Set<String> resolveUsernamesBatch(@Nullable Collection<String> bodies) {
+    /** Batch-resolve all distinct existing {@code @handle} usernames within {@code tenantId}. */
+    public Set<String> resolveUsernamesBatch(long tenantId, @Nullable Collection<String> bodies) {
         if (bodies == null || bodies.isEmpty()) return Set.of();
         Set<String> handles = new HashSet<>();
         for (String body : bodies) {
             handles.addAll(extractHandles(body));
         }
         if (handles.isEmpty()) return Set.of();
-        return resolveLowerHandles(handles);
+        return resolveLowerHandles(tenantId, handles);
     }
 
     /**
@@ -211,6 +209,7 @@ public class MentionService {
      *
      * <p>Security & mute invariants:
      * <ul>
+     *   <li>Usernames are resolved strictly within {@code channel.tenantId()}.</li>
      *   <li>For non-{@link ChannelType#PUBLIC} channels, personal mentions are restricted strictly
      *       to current channel members so mentioning an outsider never leaks the private channel
      *       name or message snippet into their mention inbox (N2).</li>
@@ -236,10 +235,6 @@ public class MentionService {
         });
     }
 
-    /**
-     * Persists {@code message_mentions} rows for a channel message inside a write transaction and
-     * returns the mentioned user ids.
-     */
     public Set<Long> recordChannelMentions(long messageId, Channel channel, long authorId, @Nullable String body) {
         if (channel == null || channel.id() == null) return Set.of();
         return txManager.executeWrite(status -> {
@@ -272,20 +267,20 @@ public class MentionService {
     }
 
     /**
-     * Scoped @-mention autocomplete candidates for a channel. Broadcast handles appear first when
-     * their prefix matches, followed by channel members, and (for PUBLIC channels only) padded with
-     * non-members up to {@code limit}.
+     * Scoped @-mention autocomplete candidates for a channel, strictly restricted to
+     * {@code channel.tenantId()}.
      */
     public List<MentionCandidateDto> candidatesInChannel(Channel channel, @Nullable String q, int limit) {
         int capped = Math.min(Math.max(limit, 1), MAX_CANDIDATE_LIMIT);
         String needle = q == null ? "" : q.trim().toLowerCase(Locale.ROOT);
         String pattern = UserService.containsPattern(needle);
+        long tenantId = channel.tenantId();
         return txManager.executeRead(status -> {
             var out = new ArrayList<MentionCandidateDto>(capped);
             var unmuted = channelMembers.findUnmutedMembersByChannelId(channel.id());
             int allCount = unmuted.size();
             int onlineCount = 0;
-            var onlineNames = presence.onlineUsernamesView();
+            var onlineNames = presence.onlineUsernamesView(tenantId);
             if (!onlineNames.isEmpty()) {
                 for (var m : unmuted) {
                     if (m.username() != null && onlineNames.contains(m.username())) {
@@ -302,13 +297,13 @@ public class MentionService {
             }
             int remaining = capped - out.size();
             if (remaining <= 0) return out;
-            var members = users.searchChannelMembersForMention(channel.id(), pattern, remaining);
+            var members = users.searchChannelMembersForMention(tenantId, channel.id(), pattern, remaining);
             for (User u : members) {
                 out.add(MentionCandidateDto.user(u.username(), u.displayName(), true, u.hasAvatar(), u.avatarVersion()));
             }
             remaining = capped - out.size();
             if (remaining > 0 && channel.type() == ChannelType.PUBLIC) {
-                var others = users.searchNonChannelMembersForMention(channel.id(), pattern, remaining);
+                var others = users.searchNonChannelMembersForMention(tenantId, channel.id(), pattern, remaining);
                 for (User u : others) {
                     out.add(MentionCandidateDto.user(u.username(), u.displayName(), false, u.hasAvatar(), u.avatarVersion()));
                 }
@@ -322,13 +317,14 @@ public class MentionService {
         int capped = Math.min(Math.max(limit, 1), MAX_CANDIDATE_LIMIT);
         String needle = q == null ? "" : q.trim().toLowerCase(Locale.ROOT);
         String pattern = UserService.containsPattern(needle);
+        long tenantId = conversation.tenantId();
         return txManager.executeRead(status -> {
             var out = new ArrayList<MentionCandidateDto>(capped);
             if (conversationMembers != null) {
                 var memberNames = conversationMembers.findMemberUsernamesByConversationId(conversation.id());
                 int allCount = memberNames.size();
                 int onlineCount = 0;
-                var onlineNames = presence.onlineUsernamesView();
+                var onlineNames = presence.onlineUsernamesView(tenantId);
                 if (!onlineNames.isEmpty()) {
                     for (String name : memberNames) {
                         if (name != null && onlineNames.contains(name)) onlineCount++;
@@ -344,7 +340,7 @@ public class MentionService {
             }
             int remaining = capped - out.size();
             if (remaining <= 0) return out;
-            var members = users.searchConversationMembersForMention(conversation.id(), pattern, remaining);
+            var members = users.searchConversationMembersForMention(tenantId, conversation.id(), pattern, remaining);
             for (User u : members) {
                 out.add(MentionCandidateDto.user(u.username(), u.displayName(), true, u.hasAvatar(), u.avatarVersion()));
             }
@@ -354,6 +350,7 @@ public class MentionService {
 
     private Map<Long, String> computeChannelMentionTargets(Channel channel, long authorId, @Nullable String body) {
         long channelId = channel.id();
+        long tenantId = channel.tenantId();
         Set<String> handles = extractHandles(body);
         if (handles.isEmpty()) return Map.of();
 
@@ -370,7 +367,7 @@ public class MentionService {
             }
         }
         if (!personalLower.isEmpty()) {
-            for (User u : users.findByLowerUsernameIn(personalLower)) {
+            for (User u : users.findByTenantIdAndLowerUsernameIn(tenantId, personalLower)) {
                 if (u.id() == null || u.id() == authorId || u.isSuspended()) continue;
                 if (memberIdSet != null && !memberIdSet.contains(u.id())) continue;
                 targets.put(u.id(), u.username());
@@ -381,7 +378,7 @@ public class MentionService {
         if (broadcast != null) {
             var unmutedMembers = channelMembers.findUnmutedMembersByChannelId(channelId);
             if (broadcast.audience() == Broadcast.HERE) {
-                Set<String> onlineNames = presence.onlineUsernamesView();
+                Set<String> onlineNames = presence.onlineUsernamesView(tenantId);
                 if (!onlineNames.isEmpty()) {
                     for (var member : unmutedMembers) {
                         if (member.userId() != null && member.userId() != authorId
@@ -423,7 +420,7 @@ public class MentionService {
         }
     }
 
-    private Set<String> resolveLowerHandles(Set<String> handles) {
+    private Set<String> resolveLowerHandles(long tenantId, Set<String> handles) {
         List<String> candidates = new ArrayList<>(handles.size());
         for (String h : handles) {
             if (broadcastFor(h) == null) {
@@ -433,7 +430,7 @@ public class MentionService {
         if (candidates.isEmpty()) return Set.of();
         return txManager.executeRead(status -> {
             var found = new HashSet<String>(candidates.size());
-            for (User u : users.findByLowerUsernameIn(candidates)) {
+            for (User u : users.findByTenantIdAndLowerUsernameIn(tenantId, candidates)) {
                 if (u.username() != null) {
                     found.add(u.username().toLowerCase(Locale.ROOT));
                 }

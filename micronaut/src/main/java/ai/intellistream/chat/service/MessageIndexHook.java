@@ -20,26 +20,26 @@ import java.util.Collection;
 import java.util.List;
 
 /**
- * Decoupled search-index hook implemented by {@code MessageIndexService} (embedded Lucene 10.5)
- * in Step 5C. Defaults to a no-op until the Lucene bean is registered.
+ * Decoupled search-index hook implemented by {@code DefaultMessageIndexHook} (embedded Lucene 10.5).
+ * Defaults to a no-op until the Lucene bean is registered.
  */
 public interface MessageIndexHook {
 
-    record IndexedMessage(long id, long channelId, String authorUsername, String bodyMarkdown,
-                          List<String> filenames) {}
+    record IndexedMessage(long id, long tenantId, long channelId, String authorUsername,
+                          String bodyMarkdown, List<String> filenames) {}
 
-    default void indexChannelMessage(long messageId, long channelId, String authorUsername,
-                                     String bodyMarkdown, List<String> filenames) {}
+    default void indexChannelMessage(long messageId, long tenantId, long channelId,
+                                     String authorUsername, String bodyMarkdown, List<String> filenames) {}
 
     default void indexNewChannelMessages(List<IndexedMessage> batch) {}
 
     default void deleteChannelMessages(Collection<Long> messageIds) {}
 
-    default void indexConversationMessage(long messageId, long conversationId, String authorUsername,
-                                          String bodyMarkdown, List<String> filenames) {}
+    default void indexConversationMessage(long messageId, long tenantId, long conversationId,
+                                          String authorUsername, String bodyMarkdown, List<String> filenames) {}
 
-    default void indexNewConversationMessage(long messageId, long conversationId, String authorUsername,
-                                             String bodyMarkdown, List<String> filenames) {}
+    default void indexNewConversationMessage(long messageId, long tenantId, long conversationId,
+                                             String authorUsername, String bodyMarkdown, List<String> filenames) {}
 
     default void deleteConversationMessages(Collection<Long> messageIds) {}
 

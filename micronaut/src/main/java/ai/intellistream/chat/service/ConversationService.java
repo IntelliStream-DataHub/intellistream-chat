@@ -49,6 +49,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -56,7 +57,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
- * Private off-channel conversations: 1-to-1 DMs (including self-DMs) and named group DMs.
+ * Per-tenant private off-channel conversations: 1-to-1 DMs (including self-DMs) and named group DMs.
  */
 @Singleton
 public class ConversationService {
@@ -103,13 +104,17 @@ public class ConversationService {
     }
 
     public Conversation directBetween(User a, User b) {
+        if (!Objects.equals(a.tenantId(), b.tenantId())) {
+            throw new ResourceNotFoundException("User not found");
+        }
+        long tenantId = a.tenantId();
         String key = directKey(a, b);
         return txManager.executeWrite(status -> {
             Instant now = Instant.now();
-            conversations.insertDirectIgnore(key, a.id(), now);
-            var conv = conversations.findByDmKey(key).orElseThrow();
-            members.insertMemberIgnore(conv.id(), a.id(), now);
-            members.insertMemberIgnore(conv.id(), b.id(), now);
+            conversations.insertDirectIgnore(tenantId, key, a.id(), now);
+            var conv = conversations.findByTenantIdAndDmKey(tenantId, key).orElseThrow();
+            members.insertMemberIgnore(tenantId, conv.id(), a.id(), now);
+            members.insertMemberIgnore(tenantId, conv.id(), b.id(), now);
             return conv;
         });
     }
@@ -121,14 +126,21 @@ public class ConversationService {
         if (otherMembers == null || otherMembers.isEmpty()) {
             throw new IllegalArgumentException("Group must include at least one other user");
         }
+        long tenantId = creator.tenantId();
+        for (User u : otherMembers) {
+            if (!Objects.equals(u.tenantId(), tenantId)) {
+                throw new ResourceNotFoundException("User not found");
+            }
+        }
         return txManager.executeWrite(status -> {
-            var conv = conversations.save(Conversation.createNew(ConversationType.GROUP, title.trim(), null, creator.id()));
+            var conv = conversations.save(
+                    Conversation.createNew(tenantId, ConversationType.GROUP, title.trim(), null, creator.id()));
             Set<Long> seen = new LinkedHashSet<>();
             seen.add(creator.id());
-            members.save(ConversationMember.createNew(conv.id(), creator.id()));
+            members.save(ConversationMember.createNew(tenantId, conv.id(), creator.id()));
             for (User u : otherMembers) {
                 if (u.id() != null && seen.add(u.id())) {
-                    members.save(ConversationMember.createNew(conv.id(), u.id()));
+                    members.save(ConversationMember.createNew(tenantId, conv.id(), u.id()));
                 }
             }
             return conv;
@@ -137,16 +149,19 @@ public class ConversationService {
 
     public ConversationMember addToGroup(Conversation conversation, User invitee, User actor) {
         requireMember(conversation, actor);
+        requireSameTenant(conversation, invitee);
         if (conversation.type() != ConversationType.GROUP) {
             throw new IllegalArgumentException("Cannot add members to a direct conversation");
         }
+        long tenantId = conversation.tenantId();
         return txManager.executeWrite(status -> {
-            members.insertMemberIgnore(conversation.id(), invitee.id(), Instant.now());
+            members.insertMemberIgnore(tenantId, conversation.id(), invitee.id(), Instant.now());
             return members.findByConversationIdAndUserId(conversation.id(), invitee.id()).orElseThrow();
         });
     }
 
     public void leave(Conversation conversation, User user) {
+        requireSameTenant(conversation, user);
         txManager.executeWrite(status -> {
             // Check membership BEFORE conversation type so a non-member gets 404 either way.
             members.findByConversationIdAndUserId(conversation.id(), user.id())
@@ -172,14 +187,16 @@ public class ConversationService {
         requireMemberCached(conversation, author);
         validateBody(body);
         String trimmed = body.trim();
+        long tenantId = conversation.tenantId();
         return txManager.executeWrite(status -> {
-            var saved = messages.save(ConversationMessage.createNew(conversation.id(), author.id(), trimmed, null));
+            var saved = messages.save(
+                    ConversationMessage.createNew(tenantId, conversation.id(), author.id(), trimmed, null));
             long msgId = saved.id();
             long convId = conversation.id();
             String username = author.username();
             String bodyMd = saved.bodyMarkdown();
             TxCallbacks.afterCommit(status, () ->
-                    messageIndex.indexNewConversationMessage(msgId, convId, username, bodyMd, List.of()));
+                    messageIndex.indexNewConversationMessage(msgId, tenantId, convId, username, bodyMd, List.of()));
             return saved;
         });
     }
@@ -195,18 +212,23 @@ public class ConversationService {
         String trimmed = body.trim();
         return txManager.executeWrite(status -> {
             var parent = requireMessageById(parentId);
+            if (!Objects.equals(parent.tenantId(), author.tenantId())) {
+                throw new ResourceNotFoundException("Message not found: " + parentId);
+            }
             if (parent.isThreadReply()) {
                 throw new IllegalArgumentException("Cannot reply to a thread reply — reply to its parent instead");
             }
             var conversation = requireById(parent.conversationId());
             requireMember(conversation, author);
-            var saved = messages.save(ConversationMessage.createNew(conversation.id(), author.id(), trimmed, parent.id()));
+            long tenantId = conversation.tenantId();
+            var saved = messages.save(
+                    ConversationMessage.createNew(tenantId, conversation.id(), author.id(), trimmed, parent.id()));
             long msgId = saved.id();
             long convId = conversation.id();
             String username = author.username();
             String bodyMd = saved.bodyMarkdown();
             TxCallbacks.afterCommit(status, () ->
-                    messageIndex.indexNewConversationMessage(msgId, convId, username, bodyMd, List.of()));
+                    messageIndex.indexNewConversationMessage(msgId, tenantId, convId, username, bodyMd, List.of()));
             return saved;
         });
     }
@@ -214,6 +236,9 @@ public class ConversationService {
     @ReadOnly
     public List<ConversationMessage> threadReplies(Long parentId, User viewer) {
         var parent = requireMessageById(parentId);
+        if (!Objects.equals(parent.tenantId(), viewer.tenantId())) {
+            throw new ResourceNotFoundException("Message not found: " + parentId);
+        }
         var conversation = requireById(parent.conversationId());
         requireMember(conversation, viewer);
         return messages.findReplies(parent.id());
@@ -260,6 +285,9 @@ public class ConversationService {
         String trimmed = newBody.trim();
         return txManager.executeWrite(status -> {
             var message = requireMessageById(messageId);
+            if (!Objects.equals(message.tenantId(), actor.tenantId())) {
+                throw new ResourceNotFoundException("Message not found: " + messageId);
+            }
             var conversation = requireById(message.conversationId());
             requireMember(conversation, actor);
             if (!message.authorId().equals(actor.id())) {
@@ -269,11 +297,12 @@ public class ConversationService {
             var updated = requireMessageById(message.id());
             var filenames = messages.findIndexFilenames(updated.id());
             long msgId = updated.id();
+            long tenantId = conversation.tenantId();
             long convId = conversation.id();
             String username = actor.username();
             String bodyMd = updated.bodyMarkdown();
             TxCallbacks.afterCommit(status, () ->
-                    messageIndex.indexConversationMessage(msgId, convId, username, bodyMd, filenames));
+                    messageIndex.indexConversationMessage(msgId, tenantId, convId, username, bodyMd, filenames));
             return updated;
         });
     }
@@ -282,6 +311,9 @@ public class ConversationService {
         return txManager.executeWrite(status -> {
             var message = messages.findByIdForUpdate(messageId)
                     .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + messageId));
+            if (!Objects.equals(message.tenantId(), actor.tenantId())) {
+                throw new ResourceNotFoundException("Message not found: " + messageId);
+            }
             var conversation = requireById(message.conversationId());
             requireMember(conversation, actor);
             boolean isAuthor = message.authorId().equals(actor.id());
@@ -318,10 +350,11 @@ public class ConversationService {
                                              io.micronaut.transaction.@Nullable TransactionStatus<?> status) {
         var filenames = messages.findIndexFilenames(message.id());
         long msgId = message.id();
+        long tenantId = message.tenantId();
         long convId = message.conversationId();
         String bodyMd = message.bodyMarkdown();
         TxCallbacks.afterCommit(status, () ->
-                messageIndex.indexConversationMessage(msgId, convId, authorUsername, bodyMd, filenames));
+                messageIndex.indexConversationMessage(msgId, tenantId, convId, authorUsername, bodyMd, filenames));
     }
 
     @ReadOnly
@@ -371,6 +404,12 @@ public class ConversationService {
                 .orElseThrow(() -> new ResourceNotFoundException("Conversation not found: " + id));
     }
 
+    @ReadOnly
+    public Conversation requireById(long tenantId, long id) {
+        return conversations.findByIdAndTenantId(id, tenantId)
+                .orElseThrow(() -> new ResourceNotFoundException("Conversation not found: " + id));
+    }
+
     public Conversation requireByIdCached(Long id) {
         long now = System.nanoTime();
         var hit = convCache.get(id);
@@ -388,18 +427,23 @@ public class ConversationService {
     }
 
     public boolean isMember(Conversation conversation, User user) {
+        if (conversation == null || user == null || !Objects.equals(conversation.tenantId(), user.tenantId())) {
+            return false;
+        }
         return txManager.executeRead(status ->
                 members.existsByConversationIdAndUserId(conversation.id(), user.id()));
     }
 
     public void requireMember(Conversation conversation, User user) {
+        requireSameTenant(conversation, user);
         if (!isMember(conversation, user)) {
             throw new AccessDeniedException("Not a participant in this conversation.");
         }
     }
 
     public void requireMemberCached(Conversation conversation, User user) {
-        if (conversation == null || conversation.id() == null || user == null || user.id() == null) {
+        requireSameTenant(conversation, user);
+        if (conversation.id() == null || user.id() == null) {
             requireMember(conversation, user);
             return;
         }
@@ -433,6 +477,7 @@ public class ConversationService {
     }
 
     public void markRead(Conversation conversation, User viewer) {
+        requireSameTenant(conversation, viewer);
         txManager.executeWrite(status -> {
             members.updateLastReadAt(conversation.id(), viewer.id(), Instant.now());
             return null;
@@ -440,6 +485,7 @@ public class ConversationService {
     }
 
     public @Nullable Instant markReadReturningPrevious(Conversation conversation, User viewer) {
+        requireSameTenant(conversation, viewer);
         return txManager.executeWrite(status -> {
             var row = members.findByConversationIdAndUserId(conversation.id(), viewer.id()).orElse(null);
             if (row == null) return null;
@@ -461,6 +507,9 @@ public class ConversationService {
 
     @ReadOnly
     public @Nullable Instant lastReadAt(Conversation conversation, User viewer) {
+        if (!Objects.equals(conversation.tenantId(), viewer.tenantId())) {
+            return null;
+        }
         return members.findByConversationIdAndUserId(conversation.id(), viewer.id())
                 .map(ConversationMember::lastReadAt)
                 .orElse(null);
@@ -475,6 +524,13 @@ public class ConversationService {
             out.put(row.id(), row.count());
         }
         return out;
+    }
+
+    private static void requireSameTenant(Conversation conversation, User user) {
+        if (conversation == null || user == null || !Objects.equals(conversation.tenantId(), user.tenantId())) {
+            throw new ResourceNotFoundException(
+                    "Conversation not found: " + (conversation == null ? null : conversation.id()));
+        }
     }
 
     private void evictConvCache(long now) {

@@ -21,6 +21,7 @@ import ai.intellistream.chat.domain.HourCycle;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.PublicBadRequestException;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import io.micronaut.context.annotation.Value;
 import io.micronaut.transaction.SynchronousTransactionManager;
 import io.micronaut.transaction.annotation.ReadOnly;
@@ -31,15 +32,20 @@ import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
 import java.time.Instant;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
 /**
- * Identity provisioning and two-step fast-path resolution ({@link #findUnchanged} read-only lookup
- * before falling through to {@link #upsert}), with Spring-parity handle sanitization,
- * case-insensitive collision suffixing, concurrent-login {@code INSERT ... ON CONFLICT DO NOTHING},
- * and verified-email realm-migration relinking.
+ * Per-tenant identity provisioning and two-step fast-path resolution ({@link #findUnchanged}
+ * read-only lookup before falling through to {@link #upsert}), with handle sanitization,
+ * case-insensitive per-tenant collision suffixing, concurrent-login {@code INSERT ... ON CONFLICT
+ * DO NOTHING}, and strictly same-tenant verified-email realm-migration relinking.
  */
 @Singleton
 public class UserService {
@@ -98,12 +104,12 @@ public class UserService {
     }
 
     /**
-     * Read-only fast path: returns the existing row only when every claim-driven field already
-     * matches the token (including {@code admin} and {@code emailVerified}).
+     * Read-only fast path: returns the existing per-tenant row only when every claim-driven field
+     * already matches the token (including {@code admin} and {@code emailVerified}).
      */
     @ReadOnly
-    public Optional<User> findUnchanged(ClaimView claims) {
-        return users.findBySubject(claims.subject())
+    public Optional<User> findUnchanged(long tenantId, ClaimView claims) {
+        return users.findByTenantIdAndSubject(tenantId, claims.subject())
                 .filter(u -> Objects.equals(u.username(), claims.username())
                         && Objects.equals(u.email(), claims.email())
                         && u.emailVerified() == claims.emailVerified()
@@ -111,14 +117,14 @@ public class UserService {
                         && u.admin() == claims.admin());
     }
 
-    public User upsert(ClaimView claims) {
+    public User upsert(long tenantId, ClaimView claims) {
         return txManager.executeWrite(status -> {
             String desiredUsername = sanitizeUsername(claims.username(), claims.subject());
-            var existing = users.findBySubject(claims.subject())
-                    .or(() -> linkableByVerifiedEmail(claims.subject(), claims.email(), claims.emailVerified()));
+            var existing = users.findByTenantIdAndSubject(tenantId, claims.subject())
+                    .or(() -> linkableByVerifiedEmail(tenantId, claims.subject(), claims.email(), claims.emailVerified()));
             if (existing.isPresent()) {
                 var row = existing.get();
-                String resolvedUsername = uniqueUsername(desiredUsername, claims.subject(), row);
+                String resolvedUsername = uniqueUsername(tenantId, desiredUsername, claims.subject(), row);
                 boolean renamed = !Objects.equals(row.username(), resolvedUsername);
                 boolean authorIndexChanged = row.username() == null
                         || !row.username().equalsIgnoreCase(resolvedUsername);
@@ -138,25 +144,24 @@ public class UserService {
                 }
                 return row;
             }
-            // Untargeted ON CONFLICT DO NOTHING covers BOTH uk_users_subject (same-subject concurrent
-            // first logins) AND uk_users_username_lower (distinct subjects racing for the same free
-            // handle). If findBySubject is empty after insertIgnore, another subject won the handle;
-            // recompute a collision-suffixed handle and retry within a bounded loop.
+            // Untargeted ON CONFLICT DO NOTHING covers BOTH uk_users_tenant_subject AND
+            // uk_users_tenant_username_lower.
             User winner = null;
             for (int attempt = 0; attempt < 16; attempt++) {
                 String resolvedUsername = attempt < 4
-                        ? uniqueUsername(desiredUsername, claims.subject(), null)
-                        : uniqueUsernameWithSubjectHash(desiredUsername, claims.subject(), attempt);
-                users.insertIgnore(claims.subject(), resolvedUsername, claims.email(),
+                        ? uniqueUsername(tenantId, desiredUsername, claims.subject(), null)
+                        : uniqueUsernameWithSubjectHash(tenantId, desiredUsername, claims.subject(), attempt);
+                users.insertIgnore(tenantId, claims.subject(), resolvedUsername, claims.email(),
                         claims.emailVerified(), claims.displayName(), claims.admin(), Instant.now());
-                var found = users.findBySubject(claims.subject());
+                var found = users.findByTenantIdAndSubject(tenantId, claims.subject());
                 if (found.isPresent()) {
                     winner = found.get();
                     break;
                 }
             }
             if (winner == null) {
-                throw new IllegalStateException("Unable to provision unique username for subject " + claims.subject());
+                throw new IllegalStateException(
+                        "Unable to provision unique username for subject " + claims.subject() + " in tenant " + tenantId);
             }
             if (!Objects.equals(winner.email(), claims.email())
                     || winner.emailVerified() != claims.emailVerified()
@@ -170,38 +175,36 @@ public class UserService {
         });
     }
 
-    private Optional<User> linkableByVerifiedEmail(String subject, @Nullable String email, boolean emailVerified) {
+    private Optional<User> linkableByVerifiedEmail(long tenantId, String subject,
+                                                   @Nullable String email, boolean emailVerified) {
         if (!linkByVerifiedEmail || !emailVerified || email == null || email.isBlank()) {
             return Optional.empty();
         }
-        var candidates = users.findByEmailIgnoreCase(email.trim());
+        // Strictly scoped to tenantId — NEVER link a subject across different customer workspaces.
+        var candidates = users.findByTenantIdAndEmailIgnoreCase(tenantId, email.trim());
         if (candidates.size() != 1) {
             if (candidates.size() > 1) {
-                log.warn("Not linking new subject to any account: {} accounts share the verified email of "
-                                + "the arriving token (ids {}); resolve duplicates manually",
-                        candidates.size(), candidates.stream().map(User::id).toList());
+                log.warn("Not linking new subject in tenant {}: {} accounts share verified email (ids {})",
+                        tenantId, candidates.size(), candidates.stream().map(User::id).toList());
             }
             return Optional.empty();
         }
         var target = candidates.getFirst();
-        log.info("Linking account #{} ({}) to new subject {} by verified email; previous subject {}",
-                target.id(), target.username(), subject, target.subject());
+        log.info("Linking account #{} ({}) in tenant {} to new subject {} by verified email; previous subject {}",
+                target.id(), target.username(), tenantId, subject, target.subject());
         return Optional.of(target);
     }
 
-    private String uniqueUsername(String desired, String subject, @Nullable User held) {
+    private String uniqueUsername(long tenantId, String desired, String subject, @Nullable User held) {
         if (held != null && held.username() != null && held.username().equalsIgnoreCase(desired)) {
             return desired;
         }
-        var holder = users.findByUsernameIgnoreCase(desired);
+        var holder = users.findByTenantIdAndUsernameIgnoreCase(tenantId, desired);
         if (holder.isEmpty()
                 || Objects.equals(holder.get().subject(), subject)
                 || (held != null && Objects.equals(holder.get().id(), held.id()))) {
             return desired;
         }
-        // Keep an already-assigned collision-suffixed handle (whether sequential or hash-suffixed
-        // from a concurrent first-login burst) stable on subsequent logins so existing users are
-        // never renamed or raced through updateIdentity.
         if (held != null && held.username() != null
                 && held.username().length() > desired.length() + 1
                 && held.username().regionMatches(true, 0, desired, 0, desired.length())
@@ -217,19 +220,14 @@ public class UserService {
         }
         String candidate = desired + "-" + suffix;
         int n = 2;
-        while (takenByOther(candidate, subject, held)) {
+        while (takenByOther(tenantId, candidate, subject, held)) {
             candidate = desired + "-" + suffix + n++;
         }
         return candidate;
     }
 
-    /**
-     * Collision-divergent fallback used only after two concurrent {@code insertIgnore} races miss
-     * (e.g. many distinct subjects sharing a common prefix such as {@code auth0|...} arriving
-     * simultaneously with the same {@code preferred_username}). Hashes the full subject so
-     * concurrent threads diverge immediately instead of thundering-herding on sequential suffixes.
-     */
-    private String uniqueUsernameWithSubjectHash(String desired, @Nullable String subject, int attempt) {
+    private String uniqueUsernameWithSubjectHash(long tenantId, String desired,
+                                                 @Nullable String subject, int attempt) {
         String raw = subject == null ? "" : subject;
         String hex;
         try {
@@ -241,14 +239,14 @@ public class UserService {
         }
         String candidate = desired + "-" + hex;
         int n = 2;
-        while (takenByOther(candidate, subject, null)) {
+        while (takenByOther(tenantId, candidate, subject, null)) {
             candidate = desired + "-" + hex + n++;
         }
         return candidate;
     }
 
-    private boolean takenByOther(String username, String subject, @Nullable User held) {
-        return users.findByUsernameIgnoreCase(username)
+    private boolean takenByOther(long tenantId, String username, String subject, @Nullable User held) {
+        return users.findByTenantIdAndUsernameIgnoreCase(tenantId, username)
                 .filter(u -> !Objects.equals(u.subject(), subject)
                         && (held == null || !Objects.equals(u.id(), held.id())))
                 .isPresent();
@@ -257,32 +255,48 @@ public class UserService {
     @ReadOnly
     public User requireById(Long id) {
         return users.findById(id)
-                .orElseThrow(() -> new ai.intellistream.chat.security.ResourceNotFoundException("User not found: " + id));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + id));
     }
 
     @ReadOnly
-    public User requireByUsername(String username) {
+    public Optional<User> findByIdInTenant(long tenantId, long userId) {
+        return users.findByIdAndTenantId(userId, tenantId);
+    }
+
+    @ReadOnly
+    public User requireByIdInTenant(long tenantId, long id) {
+        return users.findByIdAndTenantId(id, tenantId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + id));
+    }
+
+    @ReadOnly
+    public User requireByUsername(long tenantId, String username) {
         if (username == null || username.isBlank()) {
             throw new IllegalArgumentException("Username is required");
         }
-        return users.findByUsernameIgnoreCase(username.trim())
+        return users.findByTenantIdAndUsernameIgnoreCase(tenantId, username.trim())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown user: " + username.trim()));
     }
 
     @ReadOnly
-    public java.util.List<User> findAllByUsernamesIgnoreCase(java.util.Collection<String> lowerUsernames) {
+    public List<User> findAllByUsernamesIgnoreCase(long tenantId, Collection<String> lowerUsernames) {
         if (lowerUsernames == null || lowerUsernames.isEmpty()) {
-            return java.util.List.of();
+            return List.of();
         }
-        return users.findByLowerUsernameIn(lowerUsernames);
+        return users.findByTenantIdAndLowerUsernameIn(tenantId, lowerUsernames);
     }
 
     @ReadOnly
-    public java.util.Map<Long, User> findByIdMap(java.util.Collection<Long> ids) {
+    public List<User> listByTenant(long tenantId) {
+        return users.findByTenantIdOrderByCreatedAtAsc(tenantId);
+    }
+
+    @ReadOnly
+    public Map<Long, User> findByIdMap(Collection<Long> ids) {
         if (ids == null || ids.isEmpty()) {
-            return java.util.Map.of();
+            return Map.of();
         }
-        var out = new java.util.HashMap<Long, User>(ids.size());
+        var out = new HashMap<Long, User>(ids.size());
         for (User u : users.findByIdIn(ids)) {
             if (u.id() != null) {
                 out.put(u.id(), u);
@@ -292,40 +306,56 @@ public class UserService {
     }
 
     @ReadOnly
-    public java.util.List<User> searchInviteCandidates(Long channelId,
-                                                       @Nullable String username,
-                                                       @Nullable String emailDomain,
-                                                       boolean recent,
-                                                       int limit) {
-        int capped = Math.min(Math.max(limit, 1), MAX_INVITE_CANDIDATES);
-        String userPat = containsPattern(username);
-        String domPat = emailDomainPattern(emailDomain);
-        return recent
-                ? users.searchInviteCandidatesRecent(channelId, userPat, domPat, capped)
-                : users.searchInviteCandidatesAlpha(channelId, userPat, domPat, capped);
+    public Map<Long, User> findByIdMapInTenant(long tenantId, Collection<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return Map.of();
+        }
+        var out = new HashMap<Long, User>(ids.size());
+        for (User u : users.findByTenantIdAndIdIn(tenantId, ids)) {
+            if (u.id() != null) {
+                out.put(u.id(), u);
+            }
+        }
+        return out;
     }
 
     @ReadOnly
-    public java.util.List<User> searchDirectory(@Nullable String username,
-                                                @Nullable String emailDomain,
-                                                boolean recent,
-                                                int limit) {
+    public List<User> searchInviteCandidates(long tenantId,
+                                             Long channelId,
+                                             @Nullable String username,
+                                             @Nullable String emailDomain,
+                                             boolean recent,
+                                             int limit) {
         int capped = Math.min(Math.max(limit, 1), MAX_INVITE_CANDIDATES);
         String userPat = containsPattern(username);
         String domPat = emailDomainPattern(emailDomain);
         return recent
-                ? users.searchDirectoryRecent(userPat, domPat, capped)
-                : users.searchDirectoryAlpha(userPat, domPat, capped);
+                ? users.searchInviteCandidatesRecent(tenantId, channelId, userPat, domPat, capped)
+                : users.searchInviteCandidatesAlpha(tenantId, channelId, userPat, domPat, capped);
+    }
+
+    @ReadOnly
+    public List<User> searchDirectory(long tenantId,
+                                      @Nullable String username,
+                                      @Nullable String emailDomain,
+                                      boolean recent,
+                                      int limit) {
+        int capped = Math.min(Math.max(limit, 1), MAX_INVITE_CANDIDATES);
+        String userPat = containsPattern(username);
+        String domPat = emailDomainPattern(emailDomain);
+        return recent
+                ? users.searchDirectoryRecent(tenantId, userPat, domPat, capped)
+                : users.searchDirectoryAlpha(tenantId, userPat, domPat, capped);
     }
 
     public static @Nullable String containsPattern(@Nullable String raw) {
         if (raw == null || raw.isBlank()) return null;
-        return "%" + escapeLike(raw.trim().toLowerCase(java.util.Locale.ROOT)) + "%";
+        return "%" + escapeLike(raw.trim().toLowerCase(Locale.ROOT)) + "%";
     }
 
     public static @Nullable String emailDomainPattern(@Nullable String raw) {
         if (raw == null || raw.isBlank()) return null;
-        String clean = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        String clean = raw.trim().toLowerCase(Locale.ROOT);
         if (clean.startsWith("@")) clean = clean.substring(1);
         if (clean.isEmpty()) return null;
         return "%@" + escapeLike(clean) + "%";

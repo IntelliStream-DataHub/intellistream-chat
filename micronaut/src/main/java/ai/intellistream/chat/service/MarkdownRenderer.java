@@ -78,30 +78,30 @@ public class MarkdownRenderer {
         this.cleaner = new Cleaner(safelist);
     }
 
-    public String render(@Nullable String markdown) {
-        return render(markdown, Room.CHANNEL);
+    public String render(long tenantId, @Nullable String markdown) {
+        return render(tenantId, markdown, Room.CHANNEL);
     }
 
     public String render(@Nullable String markdown, Set<String> knownUsernames) {
         return render(markdown, knownUsernames, Room.CHANNEL);
     }
 
-    public String renderInConversation(@Nullable String markdown) {
-        return render(markdown, Room.CONVERSATION);
+    public String renderInConversation(long tenantId, @Nullable String markdown) {
+        return render(tenantId, markdown, Room.CONVERSATION);
     }
 
     public String renderInConversation(@Nullable String markdown, Set<String> knownUsernames) {
         return render(markdown, knownUsernames, Room.CONVERSATION);
     }
 
-    public Set<String> resolveMentionUsernames(Collection<String> bodies) {
-        return mentionService.resolveUsernamesBatch(bodies);
+    public Set<String> resolveMentionUsernames(long tenantId, Collection<String> bodies) {
+        return mentionService.resolveUsernamesBatch(tenantId, bodies);
     }
 
-    public String render(@Nullable String markdown, Room room) {
+    public String render(long tenantId, @Nullable String markdown, Room room) {
         String hardened = toSafeHtml(markdown);
         if (hardened.isEmpty() || hardened.indexOf('@') < 0) return hardened;
-        return decorateMentions(hardened, mentionService.resolvedUsernames(markdown), room);
+        return decorateMentions(hardened, mentionService.resolvedUsernames(tenantId, markdown), room);
     }
 
     public String render(@Nullable String markdown, @Nullable Set<String> knownUsernames, Room room) {

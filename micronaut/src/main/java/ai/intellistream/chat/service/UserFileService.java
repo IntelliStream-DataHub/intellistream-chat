@@ -191,8 +191,10 @@ public class UserFileService {
 
     private DeletedFile deleteChannelFile(User owner, Long attachmentId,
                                           io.micronaut.transaction.TransactionStatus<Connection> status) {
-        var attachment = channelFiles.findByIdForUpdate(attachmentId).orElseThrow(UserFileService::notYours);
-        var message = messages.findById(attachment.messageId()).orElseThrow(UserFileService::notYours);
+        var attachment = channelFiles.findByIdAndTenantIdForUpdate(attachmentId, owner.tenantId())
+                .orElseThrow(UserFileService::notYours);
+        var message = messages.findByIdAndTenantIdIncludingDeleted(attachment.messageId(), owner.tenantId())
+                .orElseThrow(UserFileService::notYours);
         requireOwner(owner, message.authorId());
         if (attachment.isDeleted()) throw notYours();
 
@@ -215,8 +217,9 @@ public class UserFileService {
 
     private DeletedFile deleteConversationFile(User owner, Long attachmentId,
                                                io.micronaut.transaction.TransactionStatus<Connection> status) {
-        var attachment = conversationFiles.findByIdForUpdate(attachmentId).orElseThrow(UserFileService::notYours);
-        var message = conversationMessages.findById(attachment.conversationMessageId())
+        var attachment = conversationFiles.findByIdAndTenantIdForUpdate(attachmentId, owner.tenantId())
+                .orElseThrow(UserFileService::notYours);
+        var message = conversationMessages.findByIdAndTenantId(attachment.conversationMessageId(), owner.tenantId())
                 .orElseThrow(UserFileService::notYours);
         requireOwner(owner, message.authorId());
         if (attachment.isDeleted()) throw notYours();

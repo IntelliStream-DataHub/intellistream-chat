@@ -57,12 +57,12 @@ public class MessageWriteBehind {
 
     private static final Logger log = LoggerFactory.getLogger(MessageWriteBehind.class);
     private static final String INSERT_SQL =
-            "INSERT INTO messages (id, channel_id, author_id, body_markdown, created_at, parent_id) "
-                    + "VALUES (?, ?, ?, ?, ?, ?)";
+            "INSERT INTO messages (id, tenant_id, channel_id, author_id, body_markdown, created_at, parent_id) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?)";
     private static final String SEQ_BLOCK_SQL =
             "SELECT nextval('messages_id_seq') FROM generate_series(1, ?)";
 
-    public record PendingMessage(long id, long channelId, long authorId, String authorUsername,
+    public record PendingMessage(long id, long tenantId, long channelId, long authorId, String authorUsername,
                                  String body, Instant createdAt, @Nullable Long parentId,
                                  Durability durability) {}
 
@@ -471,14 +471,15 @@ public class MessageWriteBehind {
 
     private static void bindInsert(PreparedStatement ps, PendingMessage row) throws SQLException {
         ps.setLong(1, row.id());
-        ps.setLong(2, row.channelId());
-        ps.setLong(3, row.authorId());
-        ps.setString(4, row.body());
-        ps.setTimestamp(5, Timestamp.from(row.createdAt()));
+        ps.setLong(2, row.tenantId());
+        ps.setLong(3, row.channelId());
+        ps.setLong(4, row.authorId());
+        ps.setString(5, row.body());
+        ps.setTimestamp(6, Timestamp.from(row.createdAt()));
         if (row.parentId() == null) {
-            ps.setNull(6, Types.BIGINT);
+            ps.setNull(7, Types.BIGINT);
         } else {
-            ps.setLong(6, row.parentId());
+            ps.setLong(7, row.parentId());
         }
     }
 
@@ -521,7 +522,7 @@ public class MessageWriteBehind {
         try {
             messageIndex.indexNewChannelMessages(batch.stream()
                     .map(r -> new MessageIndexHook.IndexedMessage(
-                            r.id(), r.channelId(), r.authorUsername(), r.body(), List.of()))
+                            r.id(), r.tenantId(), r.channelId(), r.authorUsername(), r.body(), List.of()))
                     .toList());
         } catch (RuntimeException e) {
             log.warn("Failed to index a batch of {} message(s); reconcile will repair", batch.size(), e);

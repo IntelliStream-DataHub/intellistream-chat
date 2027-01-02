@@ -108,8 +108,13 @@ public class AttachmentService {
                 throw new IllegalArgumentException("Caption too long (max 8000 chars)");
             }
 
-            var storageKey = UUID.randomUUID().toString();
-            var target = storageRoot.resolve(storageKey);
+            long tenantId = channel.tenantId();
+            var storageKey = tenantId + "/" + UUID.randomUUID();
+            var target = storageRoot.resolve(storageKey).normalize();
+            if (!target.startsWith(storageRoot)) {
+                throw new IllegalStateException("Attachment path escaped storage root");
+            }
+            Files.createDirectories(target.getParent());
 
             // Stream outside any database transaction so slow uploads never pin a Hikari connection.
             var buffered = new BufferedInputStream(in, 64 * 1024);
@@ -124,7 +129,8 @@ public class AttachmentService {
                     Message message;
                     List<String> mentions;
                     if (captionText.isBlank()) {
-                        message = messageRepository.save(Message.createNew(channel.id(), uploader.id(), "", null));
+                        message = messageRepository.save(
+                                Message.createNew(tenantId, channel.id(), uploader.id(), "", null));
                         mentions = List.of();
                     } else {
                         var posted = messageService.postWithMentions(channel, uploader, captionText);
@@ -132,7 +138,7 @@ public class AttachmentService {
                         mentions = posted.mentionedUsernames();
                     }
                     var saved = attachmentRepository.save(
-                            Attachment.createNew(message.id(), safeName, resolvedType, bytesWritten, storageKey));
+                            Attachment.createNew(tenantId, message.id(), safeName, resolvedType, bytesWritten, storageKey));
                     messageService.reindexAfterAttachmentChange(message, uploader.username(), status);
                     quotas.recordUpload(uploader, bytesWritten);
                     return new UploadResult(saved, message, mentions);
@@ -146,14 +152,14 @@ public class AttachmentService {
 
     @ReadOnly
     public Attachment requireForDownload(Long attachmentId, User viewer) {
-        var attachment = attachmentRepository.findById(attachmentId)
+        var attachment = attachmentRepository.findByIdAndTenantId(attachmentId, viewer.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("Attachment not found: " + attachmentId));
         if (attachment.isDeleted()) {
             throw new ResourceNotFoundException("Attachment not found: " + attachmentId);
         }
-        var message = messageRepository.findLiveById(attachment.messageId())
+        var message = messageRepository.findLiveByIdAndTenantId(attachment.messageId(), viewer.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("Attachment not found: " + attachmentId));
-        var channel = channelService.requireById(message.channelId());
+        var channel = channelService.requireById(viewer.tenantId(), message.channelId());
         channelService.requireMember(channel, viewer);
         return attachment;
     }

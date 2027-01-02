@@ -45,6 +45,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -55,6 +56,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
+/**
+ * Per-tenant link-preview cache and bounded SSRF-guarded fetcher. Preview images are stored under
+ * {@code {storageRoot}/{tenantId}/{imageKey}} with a legacy flat fallback for migrated V21 rows.
+ */
 @Singleton
 public class LinkPreviewService {
 
@@ -62,13 +67,16 @@ public class LinkPreviewService {
     private static final Pattern IMAGE_KEY = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
     private static final Duration LAST_SEEN_BUMP_INTERVAL = Duration.ofHours(1);
 
+    private record FetchKey(long tenantId, String urlHash) {}
+
     private final LinkPreviewProperties props;
     private final LinkPreviewRepository repository;
     private final LinkPreviewFetcher fetcher;
     private final SynchronousTransactionManager<Connection> txManager;
     private final Path storageRoot;
     private final ExecutorService pool;
-    private final ConcurrentHashMap<String, CompletableFuture<Optional<LinkPreviewDto>>> inFlight = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<FetchKey, CompletableFuture<Optional<LinkPreviewDto>>> inFlight =
+            new ConcurrentHashMap<>();
 
     @Inject
     public LinkPreviewService(LinkPreviewProperties props,
@@ -116,7 +124,7 @@ public class LinkPreviewService {
         return storageRoot;
     }
 
-    public List<@Nullable LinkPreviewDto> previewsFor(List<String> bodies) {
+    public List<@Nullable LinkPreviewDto> previewsFor(long tenantId, List<String> bodies) {
         if (!props.isEnabled() || bodies.isEmpty()) {
             return Collections.nCopies(bodies.size(), null);
         }
@@ -135,10 +143,10 @@ public class LinkPreviewService {
         if (distinct.isEmpty()) {
             return Collections.nCopies(bodies.size(), null);
         }
-        return previewsForHashes(urlHashes, distinct);
+        return previewsForHashes(tenantId, urlHashes, distinct);
     }
 
-    public List<@Nullable LinkPreviewDto> previewsForUrls(List<@Nullable String> urls) {
+    public List<@Nullable LinkPreviewDto> previewsForUrls(long tenantId, List<@Nullable String> urls) {
         if (!props.isEnabled() || urls.isEmpty()) {
             return Collections.nCopies(urls.size(), null);
         }
@@ -156,12 +164,13 @@ public class LinkPreviewService {
         if (distinct.isEmpty()) {
             return Collections.nCopies(urls.size(), null);
         }
-        return previewsForHashes(urlHashes, distinct);
+        return previewsForHashes(tenantId, urlHashes, distinct);
     }
 
-    private List<@Nullable LinkPreviewDto> previewsForHashes(List<String> urlHashes, Collection<String> distinct) {
+    private List<@Nullable LinkPreviewDto> previewsForHashes(long tenantId, List<String> urlHashes,
+                                                             Collection<String> distinct) {
         Map<String, LinkPreviewDto> byHash = new HashMap<>();
-        for (var row : repository.findByUrlHashIn(distinct)) {
+        for (var row : repository.findByTenantIdAndUrlHashIn(tenantId, distinct)) {
             if (row.isShowable()) byHash.put(row.urlHash(), LinkPreviewDto.from(row));
         }
         var out = new ArrayList<LinkPreviewDto>(urlHashes.size());
@@ -171,26 +180,29 @@ public class LinkPreviewService {
         return out;
     }
 
-    public @Nullable LinkPreviewDto previewFor(@Nullable String body) {
-        return previewsFor(List.of(body == null ? "" : body)).getFirst();
+    public @Nullable LinkPreviewDto previewFor(long tenantId, @Nullable String body) {
+        return previewsFor(tenantId, List.of(body == null ? "" : body)).getFirst();
     }
 
     @ReadOnly
-    public Optional<StoredImage> image(@Nullable String key) {
+    public Optional<StoredImage> image(long tenantId, @Nullable String key) {
         if (key == null || !IMAGE_KEY.matcher(key).matches()) return Optional.empty();
-        return repository.findByImageKey(key)
+        return repository.findByTenantIdAndImageKey(tenantId, key)
                 .filter(LinkPreview::isShowable)
-                .map(p -> new StoredImage(storageRoot.resolve(p.imageKey()).normalize(), p.imageContentType()))
-                .filter(s -> s.path().startsWith(storageRoot) && Files.isRegularFile(s.path()));
+                .map(p -> {
+                    Path path = resolveImagePath(p.tenantId(), p.imageKey());
+                    return path == null ? null : new StoredImage(path, p.imageContentType());
+                })
+                .filter(s -> s != null && Files.isRegularFile(s.path()));
     }
 
     public record StoredImage(Path path, String contentType) {}
 
-    public void request(@Nullable String bodyMarkdown, Consumer<LinkPreviewDto> onReady) {
+    public void request(long tenantId, @Nullable String bodyMarkdown, Consumer<LinkPreviewDto> onReady) {
         if (!props.isEnabled()) return;
         var url = LinkUrls.firstPreviewable(bodyMarkdown).orElse(null);
         if (url == null) return;
-        resolve(url).thenAccept(preview -> preview.ifPresent(dto -> {
+        resolve(tenantId, url).thenAccept(preview -> preview.ifPresent(dto -> {
             try {
                 onReady.accept(dto);
             } catch (RuntimeException e) {
@@ -199,25 +211,24 @@ public class LinkPreviewService {
         }));
     }
 
-    public CompletableFuture<Optional<LinkPreviewDto>> resolve(String url) {
+    public CompletableFuture<Optional<LinkPreviewDto>> resolve(long tenantId, String url) {
         var hash = LinkUrls.hash(url);
-        var inFlightFuture = inFlight.computeIfAbsent(hash, h -> {
+        var fetchKey = new FetchKey(tenantId, hash);
+        var inFlightFuture = inFlight.computeIfAbsent(fetchKey, k -> {
             var future = new CompletableFuture<Optional<LinkPreviewDto>>();
             try {
                 pool.execute(() -> {
                     try {
-                        future.complete(refresh(url, hash));
+                        future.complete(refresh(tenantId, url, hash));
                     } catch (Throwable t) {
                         log.warn("Link preview for {} failed unexpectedly: {}", hostOf(url), t.toString());
                         future.complete(Optional.empty());
                     } finally {
-                        inFlight.remove(h, future);
+                        inFlight.remove(k, future);
                     }
                 });
             } catch (RuntimeException rejected) {
                 log.warn("Link preview queue full ({} waiting); dropping a fetch", props.getQueueCapacity());
-                // Return null so ConcurrentHashMap drops the reservation without inserting or
-                // triggering a recursive remove() inside computeIfAbsent.
                 return null;
             }
             return future;
@@ -225,9 +236,9 @@ public class LinkPreviewService {
         return inFlightFuture != null ? inFlightFuture : CompletableFuture.completedFuture(Optional.empty());
     }
 
-    private Optional<LinkPreviewDto> refresh(String url, String hash) {
+    private Optional<LinkPreviewDto> refresh(long tenantId, String url, String hash) {
         var cachedHit = txManager.executeWrite(status -> {
-            var existing = repository.findByUrlHash(hash).orElse(null);
+            var existing = repository.findByTenantIdAndUrlHash(tenantId, hash).orElse(null);
             if (existing == null || !isFresh(existing)) {
                 return null;
             }
@@ -242,12 +253,12 @@ public class LinkPreviewService {
             return cachedHit;
         }
 
-        Outcome outcome = fetch(url);
+        Outcome outcome = fetch(tenantId, url);
         LinkPreview saved;
         boolean committed = false;
         try {
             saved = txManager.executeWrite(status -> {
-                var existing = repository.findByUrlHash(hash).orElse(null);
+                var existing = repository.findByTenantIdAndUrlHash(tenantId, hash).orElse(null);
                 String previousImage = existing == null ? null : existing.imageKey();
                 Instant now = Instant.now();
                 LinkPreview.Status st = switch (outcome.kind) {
@@ -258,19 +269,19 @@ public class LinkPreviewService {
                 String title = outcome.meta == null ? null : outcome.meta.title();
                 String desc = outcome.meta == null ? null : outcome.meta.description();
                 String site = outcome.meta == null ? null : outcome.meta.siteName();
-                repository.upsert(hash, url, st, title, desc, site,
+                repository.upsert(tenantId, hash, url, st, title, desc, site,
                         outcome.imageKey, outcome.imageContentType, now, now);
-                var persisted = repository.findByUrlHash(hash).orElse(null);
+                var persisted = repository.findByTenantIdAndUrlHash(tenantId, hash).orElse(null);
                 if (previousImage != null && (persisted == null || !previousImage.equals(persisted.imageKey()))) {
                     ai.intellistream.chat.service.TxCallbacks.afterCommit(status,
-                            () -> deleteImageQuietly(previousImage));
+                            () -> deleteImageQuietly(tenantId, previousImage));
                 }
                 return persisted;
             });
             committed = true;
         } finally {
             if (!committed && outcome.imageKey != null) {
-                deleteImageQuietly(outcome.imageKey);
+                deleteImageQuietly(tenantId, outcome.imageKey);
             }
         }
         if (saved == null) return Optional.empty();
@@ -292,7 +303,7 @@ public class LinkPreviewService {
         static Outcome empty() { return new Outcome(Kind.EMPTY, null, null, null); }
     }
 
-    private Outcome fetch(String url) {
+    private Outcome fetch(long tenantId, String url) {
         Optional<LinkPreviewFetcher.PageMeta> meta;
         try {
             meta = fetcher.fetchPage(url);
@@ -317,7 +328,12 @@ public class LinkPreviewService {
             if (image.isPresent()) {
                 try {
                     var key = UUID.randomUUID().toString();
-                    Files.write(storageRoot.resolve(key), image.get().bytes());
+                    Path target = storageRoot.resolve(Long.toString(tenantId)).resolve(key).normalize();
+                    if (!target.startsWith(storageRoot)) {
+                        throw new IllegalStateException("Link preview image path escaped storage root");
+                    }
+                    Files.createDirectories(target.getParent());
+                    Files.write(target, image.get().bytes());
                     imageKey = key;
                     imageType = image.get().contentType();
                 } catch (IOException e) {
@@ -340,12 +356,15 @@ public class LinkPreviewService {
                 var rows = repository.findStaleBefore(cutoff, batchSize);
                 if (rows.isEmpty()) return null;
                 var ids = rows.stream().map(LinkPreview::id).toList();
-                var keys = rows.stream().map(LinkPreview::imageKey).filter(k -> k != null).toList();
+                var targets = rows.stream()
+                        .filter(r -> r.imageKey() != null)
+                        .map(r -> new ImageTarget(r.tenantId(), r.imageKey()))
+                        .toList();
                 repository.deleteByIdIn(ids);
-                return new PurgeBatch(rows.size(), keys);
+                return new PurgeBatch(rows.size(), targets);
             });
             if (batch == null || batch.count() == 0) break;
-            batch.imageKeys().forEach(this::deleteImageQuietly);
+            batch.imageTargets().forEach(t -> deleteImageQuietly(t.tenantId(), t.imageKey()));
             totalPurged += batch.count();
             if (batch.count() < batchSize) break;
         }
@@ -354,21 +373,56 @@ public class LinkPreviewService {
         }
     }
 
-    private record PurgeBatch(int count, List<String> imageKeys) {}
+    private record ImageTarget(long tenantId, String imageKey) {}
+    private record PurgeBatch(int count, List<ImageTarget> imageTargets) {}
 
+    /**
+     * Returns all live on-disk relative paths under {@code storageRoot} (both new
+     * {@code "{tenantId}/{imageKey}"} paths and legacy flat {@code "{imageKey}"} paths).
+     */
     @ReadOnly
     public Collection<String> liveImageKeys() {
-        return repository.findAllImageKeys();
+        var rows = repository.findAllTenantImageKeys();
+        Set<String> keys = new LinkedHashSet<>(rows.size() * 2);
+        for (var row : rows) {
+            if (row.imageKey() != null && !row.imageKey().isBlank()) {
+                keys.add(row.tenantId() + "/" + row.imageKey());
+                keys.add(row.imageKey());
+            }
+        }
+        return keys;
     }
 
-    private void deleteImageQuietly(String key) {
+    private @Nullable Path resolveImagePath(long tenantId, @Nullable String key) {
+        if (key == null || key.isBlank()) return null;
+        Path tenantPath = storageRoot.resolve(Long.toString(tenantId)).resolve(key).normalize();
+        if (tenantPath.startsWith(storageRoot) && Files.isRegularFile(tenantPath)) {
+            return tenantPath;
+        }
+        Path legacyPath = storageRoot.resolve(key).normalize();
+        if (legacyPath.startsWith(storageRoot) && !legacyPath.equals(storageRoot) && Files.isRegularFile(legacyPath)) {
+            return legacyPath;
+        }
+        return null;
+    }
+
+    private void deleteImageQuietly(long tenantId, String key) {
         if (key == null || key.isBlank()) return;
-        var p = storageRoot.resolve(key).normalize();
-        if (!p.startsWith(storageRoot) || p.equals(storageRoot)) return;
-        try {
-            Files.deleteIfExists(p);
-        } catch (IOException e) {
-            log.debug("Link preview image {} not deleted: {}", key, e.toString());
+        Path tenantPath = storageRoot.resolve(Long.toString(tenantId)).resolve(key).normalize();
+        if (tenantPath.startsWith(storageRoot) && !tenantPath.equals(storageRoot)) {
+            try {
+                Files.deleteIfExists(tenantPath);
+            } catch (IOException e) {
+                log.debug("Link preview image {} not deleted: {}", tenantPath, e.toString());
+            }
+        }
+        Path legacyPath = storageRoot.resolve(key).normalize();
+        if (legacyPath.startsWith(storageRoot) && !legacyPath.equals(storageRoot)) {
+            try {
+                Files.deleteIfExists(legacyPath);
+            } catch (IOException e) {
+                log.debug("Legacy link preview image {} not deleted: {}", legacyPath, e.toString());
+            }
         }
     }
 

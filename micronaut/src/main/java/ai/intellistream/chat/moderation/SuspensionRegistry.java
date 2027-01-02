@@ -23,6 +23,7 @@ import io.micronaut.runtime.event.annotation.EventListener;
 import io.micronaut.transaction.SynchronousTransactionManager;
 import jakarta.annotation.PreDestroy;
 import jakarta.inject.Singleton;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,17 +33,21 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Lock-free in-memory set of suspended accounts keyed by both domain user id (for WebSocket frames)
- * and OIDC subject (for HTTP filters), seeded fail-fast from Postgres on {@link StartupEvent}
- * before the HTTP server accepts traffic.
+ * Lock-free in-memory set of suspended accounts keyed by both per-tenant domain {@code userId}
+ * (for API keys and WebSocket frames) and {@code (tenantId, subject)} (for OIDC/JWT HTTP filters),
+ * seeded fail-fast from Postgres on {@link StartupEvent} before the HTTP server accepts traffic.
+ *
+ * <p>Suspending a user in Tenant A NEVER blocks the same Keycloak subject in Tenant B.
  */
 @Singleton
 public class SuspensionRegistry {
 
     private static final Logger log = LoggerFactory.getLogger(SuspensionRegistry.class);
 
+    private record TenantSubject(long tenantId, String subject) {}
+
     private final Set<Long> suspendedIds = ConcurrentHashMap.newKeySet();
-    private final Set<String> suspendedSubjects = ConcurrentHashMap.newKeySet();
+    private final Set<TenantSubject> suspendedSubjects = ConcurrentHashMap.newKeySet();
     private volatile boolean anySuspended = false;
     private long mutationGeneration = 0L;
 
@@ -68,23 +73,21 @@ public class SuspensionRegistry {
         // Read from primary (executeWrite) so startup neither depends on an optional read replica
         // being reachable nor misses a freshly-issued ban due to replication lag.
         int loaded = txManager.executeWrite(status -> jdbc.prepareStatement(
-                "SELECT id, subject FROM users WHERE suspended_at IS NOT NULL",
+                "SELECT id, tenant_id, subject FROM users WHERE suspended_at IS NOT NULL",
                 ps -> {
                     Set<Long> freshIds = new HashSet<>();
-                    Set<String> freshSubjects = new HashSet<>();
+                    Set<TenantSubject> freshSubjects = new HashSet<>();
                     try (var rs = ps.executeQuery()) {
                         while (rs.next()) {
                             freshIds.add(rs.getLong("id"));
+                            long tenantId = rs.getLong("tenant_id");
                             String subject = rs.getString("subject");
                             if (subject != null) {
-                                freshSubjects.add(subject);
+                                freshSubjects.add(new TenantSubject(tenantId, subject));
                             }
                         }
                     }
                     synchronized (this) {
-                        // Add before retaining so concurrently checked suspended accounts are never
-                        // transiently absent during a reload. Only prune entries when no concurrent
-                        // suspend()/unsuspend() landed while the snapshot query was in flight.
                         suspendedIds.addAll(freshIds);
                         suspendedSubjects.addAll(freshSubjects);
                         if (mutationGeneration == startGeneration) {
@@ -93,7 +96,7 @@ public class SuspensionRegistry {
                         } else {
                             log.debug("Skipping suspension prune on reload due to concurrent mutation");
                         }
-                        anySuspended = !suspendedIds.isEmpty();
+                        anySuspended = !suspendedIds.isEmpty() || !suspendedSubjects.isEmpty();
                     }
                     return freshIds.size();
                 }));
@@ -102,32 +105,48 @@ public class SuspensionRegistry {
         }
     }
 
-    public synchronized void suspend(User user) {
-        if (user == null || user.id() == null) return;
+    public void suspend(@Nullable User user) {
+        if (user == null || user.id() == null || user.tenantId() == null) return;
+        suspend(user.tenantId(), user.id(), user.subject());
+    }
+
+    public synchronized void suspend(long tenantId, long userId, @Nullable String subject) {
         mutationGeneration++;
-        suspendedIds.add(user.id());
-        if (user.subject() != null) suspendedSubjects.add(user.subject());
+        suspendedIds.add(userId);
+        if (subject != null && !subject.isBlank()) {
+            suspendedSubjects.add(new TenantSubject(tenantId, subject));
+        }
         anySuspended = true;
     }
 
-    public synchronized void unsuspend(User user) {
-        if (user == null || user.id() == null) return;
+    public void unsuspend(@Nullable User user) {
+        if (user == null || user.id() == null || user.tenantId() == null) return;
+        unsuspend(user.tenantId(), user.id(), user.subject());
+    }
+
+    public synchronized void unsuspend(long tenantId, long userId, @Nullable String subject) {
         mutationGeneration++;
-        suspendedIds.remove(user.id());
-        if (user.subject() != null) suspendedSubjects.remove(user.subject());
-        anySuspended = !suspendedIds.isEmpty();
+        suspendedIds.remove(userId);
+        if (subject != null && !subject.isBlank()) {
+            suspendedSubjects.remove(new TenantSubject(tenantId, subject));
+        }
+        anySuspended = !suspendedIds.isEmpty() || !suspendedSubjects.isEmpty();
     }
 
     public boolean anySuspended() {
         return anySuspended;
     }
 
-    public boolean isSuspended(Long userId) {
+    public boolean isSuspendedUserId(@Nullable Long userId) {
         return anySuspended && userId != null && suspendedIds.contains(userId);
     }
 
-    public boolean isSuspendedSubject(String subject) {
-        return anySuspended && subject != null && suspendedSubjects.contains(subject);
+    public boolean isSuspended(@Nullable Long userId) {
+        return isSuspendedUserId(userId);
+    }
+
+    public boolean isSuspended(long tenantId, @Nullable String subject) {
+        return anySuspended && subject != null && suspendedSubjects.contains(new TenantSubject(tenantId, subject));
     }
 
     public synchronized void clear() {

@@ -128,9 +128,9 @@ public class SearchService {
         return new LinkedHashSet<>(memberRepository.findChannelIdsForUser(viewer.id()));
     }
 
-    private List<Long> readableChannelIds(Set<Long> joinedIds) {
+    private List<Long> readableChannelIds(long tenantId, Set<Long> joinedIds) {
         var ids = new LinkedHashSet<>(joinedIds);
-        ids.addAll(channelRepository.findIdsByType(ChannelType.PUBLIC));
+        ids.addAll(channelRepository.findIdsByTenantIdAndType(tenantId, ChannelType.PUBLIC));
         return List.copyOf(ids);
     }
 
@@ -159,7 +159,7 @@ public class SearchService {
         Set<Long> joinedIds = (scope == ScopeKind.CONVERSATION) ? Set.of() : joinedChannelIds(viewer);
         var raw = switch (scope) {
             case CHANNEL -> channelScopedPage(channel, viewer, p, offset, size);
-            case CONVERSATION -> conversationScopedPage(conversation, p, offset, size);
+            case CONVERSATION -> conversationScopedPage(conversation, viewer, p, offset, size);
             case ACCESSIBLE -> accessiblePage(viewer, p, joinedIds, offset, size);
             case EVERYWHERE -> everywherePage(viewer, p, offset, size);
         };
@@ -174,14 +174,14 @@ public class SearchService {
             return MessageIndexService.Page.EMPTY;
         }
         return messageIndex.searchInChannelPage(
-                channel.id(), p.body(), p.authors(), p.mentions(), offset, size);
+                viewer.tenantId(), channel.id(), p.body(), p.authors(), p.mentions(), offset, size);
     }
 
-    private MessageIndexService.Page conversationScopedPage(Conversation conversation, Parsed p,
+    private MessageIndexService.Page conversationScopedPage(Conversation conversation, User viewer, Parsed p,
                                                             int offset, int size) {
         if (p.inChannel() != null) return MessageIndexService.Page.EMPTY;
         return messageIndex.searchInConversationPage(
-                conversation.id(), p.body(), p.authors(), p.mentions(), offset, size);
+                viewer.tenantId(), conversation.id(), p.body(), p.authors(), p.mentions(), offset, size);
     }
 
     private MessageIndexService.Page accessiblePage(User viewer, Parsed p, Set<Long> joinedIds,
@@ -192,22 +192,22 @@ public class SearchService {
             channelIds = List.of(resolveInChannel(p.inChannel(), viewer, true));
             conversationIds = List.of();
         } else {
-            channelIds = readableChannelIds(joinedIds);
+            channelIds = readableChannelIds(viewer.tenantId(), joinedIds);
             conversationIds = conversationMemberRepository.findConversationIdsForUser(viewer.id());
         }
         if (channelIds.isEmpty() && conversationIds.isEmpty()) {
             return MessageIndexService.Page.EMPTY;
         }
-        return messageIndex.searchAccessiblePage(channelIds, conversationIds,
+        return messageIndex.searchAccessiblePage(viewer.tenantId(), channelIds, conversationIds,
                 p.body(), p.authors(), p.mentions(), offset, size);
     }
 
     private MessageIndexService.Page everywherePage(User viewer, Parsed p, int offset, int size) {
         if (p.inChannel() != null) {
-            return messageIndex.searchInChannelPage(resolveInChannel(p.inChannel(), viewer, false),
+            return messageIndex.searchInChannelPage(viewer.tenantId(), resolveInChannel(p.inChannel(), viewer, false),
                     p.body(), p.authors(), p.mentions(), offset, size);
         }
-        return messageIndex.searchEverywherePage(p.body(), p.authors(), p.mentions(), offset, size);
+        return messageIndex.searchEverywherePage(viewer.tenantId(), p.body(), p.authors(), p.mentions(), offset, size);
     }
 
     @ReadOnly
@@ -368,7 +368,7 @@ public class SearchService {
     }
 
     private Long resolveInChannel(String name, User viewer, boolean enforceRead) {
-        var channel = lookupChannel(name)
+        var channel = lookupChannel(viewer.tenantId(), name)
                 .orElseThrow(() -> new PublicBadRequestException(unknownChannelMessage(name)));
         if (enforceRead) {
             try {
@@ -380,13 +380,13 @@ public class SearchService {
         return channel.id();
     }
 
-    private Optional<Channel> lookupChannel(String name) {
-        var direct = channelRepository.findFirstBySlugOrNameIgnoreCase(name);
+    private Optional<Channel> lookupChannel(long tenantId, String name) {
+        var direct = channelRepository.findFirstByTenantIdAndSlugOrNameIgnoreCase(tenantId, name);
         if (direct.isPresent()) return direct;
         var slugish = name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-")
                 .replaceAll("(^-|-$)", "");
         return slugish.equals(name) ? Optional.empty()
-                : channelRepository.findFirstBySlugOrNameIgnoreCase(slugish);
+                : channelRepository.findFirstByTenantIdAndSlugOrNameIgnoreCase(tenantId, slugish);
     }
 
     private static String unknownChannelMessage(String name) {

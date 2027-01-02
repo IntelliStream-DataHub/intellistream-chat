@@ -41,7 +41,9 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Finds users with overdue unread channel or self-DM messages, formats digest emails, delivers
@@ -61,6 +63,7 @@ public class UnreadEmailNotificationService {
             ),
             eligible as (
                 select cm.id as member_id,
+                       c.tenant_id as tenant_id,
                        c.id as channel_id,
                        c.name as channel_name,
                        u.id as user_id,
@@ -82,9 +85,11 @@ public class UnreadEmailNotificationService {
                   from active_channels ac
                   join channel_members cm on cm.channel_id = ac.channel_id
                   join channels c on c.id = cm.channel_id
+                  join tenants t on t.id = c.tenant_id
                   join users u on u.id = cm.user_id
                   left join channel_reads cr on cr.channel_id = cm.channel_id and cr.user_id = cm.user_id
-                 where c.archived_at is null
+                 where t.active = true
+                   and c.archived_at is null
                    and u.suspended_at is null
                    and u.email is not null
                    and btrim(u.email) <> ''
@@ -93,6 +98,7 @@ public class UnreadEmailNotificationService {
                    and (case when cm.notify_level = 'DEFAULT' then u.notify_default else cm.notify_level end) <> 'NONE'
             )
             select e.member_id,
+                   e.tenant_id,
                    e.channel_id,
                    e.channel_name,
                    e.user_id,
@@ -122,7 +128,7 @@ public class UnreadEmailNotificationService {
                    or (e.last_read_at is not null and e.last_read_at >= e.last_notified_at)
                    or e.last_notified_at <= cast(? as timestamptz) - make_interval(mins => e.eff_repeat)
                )
-             group by e.member_id, e.channel_id, e.channel_name, e.user_id, e.user_email,
+             group by e.member_id, e.tenant_id, e.channel_id, e.channel_name, e.user_id, e.user_email,
                       e.zone_id, e.detected_zone_id, e.oidc_zone_id, e.effective_level,
                       e.watermark, e.eff_delay
             having min(m.created_at) <= cast(? as timestamptz) - make_interval(mins => e.eff_delay)
@@ -202,6 +208,7 @@ public class UnreadEmailNotificationService {
             ),
             eligible as (
                 select cm.id as member_id,
+                       c.tenant_id as tenant_id,
                        c.id as conversation_id,
                        u.id as user_id,
                        btrim(u.email) as user_email,
@@ -219,9 +226,11 @@ public class UnreadEmailNotificationService {
                        cm.last_read_at as last_read_at
                   from active_self_convs ac
                   join conversations c on c.id = ac.conversation_id
+                  join tenants t on t.id = c.tenant_id
                   join conversation_members cm on cm.conversation_id = c.id
                   join users u on u.id = cm.user_id
-                 where c.type = 'DIRECT'
+                 where t.active = true
+                   and c.type = 'DIRECT'
                    and c.dm_key = cast(u.id as text) || ':' || cast(u.id as text)
                    and u.suspended_at is null
                    and u.email is not null
@@ -231,6 +240,7 @@ public class UnreadEmailNotificationService {
                    and (case when cm.notify_level = 'DEFAULT' then u.notify_dm_default else cm.notify_level end) <> 'NONE'
             )
             select e.member_id,
+                   e.tenant_id,
                    e.conversation_id,
                    e.user_id,
                    e.user_email,
@@ -249,7 +259,7 @@ public class UnreadEmailNotificationService {
                    or (e.last_read_at is not null and e.last_read_at >= e.last_notified_at)
                    or e.last_notified_at <= cast(? as timestamptz) - make_interval(mins => e.eff_repeat)
                )
-             group by e.member_id, e.conversation_id, e.user_id, e.user_email,
+             group by e.member_id, e.tenant_id, e.conversation_id, e.user_id, e.user_email,
                       e.zone_id, e.detected_zone_id, e.oidc_zone_id,
                       e.watermark, e.eff_delay
             having min(msg.created_at) <= cast(? as timestamptz) - make_interval(mins => e.eff_delay)
@@ -322,11 +332,8 @@ public class UnreadEmailNotificationService {
         queue.sort(Comparator.comparing(WorkItem::oldestUnreadAt));
         int batchLimit = Math.min(queue.size(), properties.getBatchSize());
 
-        var settings = appSettings.current();
-        var sanitizedApp = EmailNotificationFormatter.sanitizeHeader(settings != null ? settings.title() : null);
-        var appTitle = sanitizedApp.isEmpty() ? "IntelliStream Chat" : sanitizedApp;
         var sanitizedFromName = EmailNotificationFormatter.sanitizeHeader(properties.getFromName());
-        var fromName = sanitizedFromName.isEmpty() ? appTitle : sanitizedFromName;
+        Map<Long, String> appTitleByTenant = new HashMap<>();
 
         int sent = 0;
         for (int i = 0; i < batchLimit; i++) {
@@ -335,6 +342,8 @@ public class UnreadEmailNotificationService {
             if (item instanceof ChannelItem(var c)) {
                 var snippets = loadSnippets(c);
                 if (snippets.isEmpty()) continue;
+                var appTitle = appTitleByTenant.computeIfAbsent(c.tenantId(), this::resolveAppTitle);
+                var fromName = sanitizedFromName.isEmpty() ? appTitle : sanitizedFromName;
                 var zone = resolveZone(c.zoneId(), c.detectedZoneId(), c.oidcZoneId());
                 var formatted = EmailNotificationFormatter.format(
                         properties.getSubject(), appTitle, c.channelId(), c.channelName(),
@@ -356,6 +365,8 @@ public class UnreadEmailNotificationService {
             } else if (item instanceof SelfDmItem(var c)) {
                 var snippets = loadSelfDmSnippets(c);
                 if (snippets.isEmpty()) continue;
+                var appTitle = appTitleByTenant.computeIfAbsent(c.tenantId(), this::resolveAppTitle);
+                var fromName = sanitizedFromName.isEmpty() ? appTitle : sanitizedFromName;
                 var zone = resolveZone(c.zoneId(), c.detectedZoneId(), c.oidcZoneId());
                 var formatted = EmailNotificationFormatter.formatSelfDirectMessage(
                         properties.getSubject(), appTitle, c.conversationId(),
@@ -377,6 +388,12 @@ public class UnreadEmailNotificationService {
             }
         }
         return sent;
+    }
+
+    private String resolveAppTitle(long tenantId) {
+        var settings = appSettings.current(tenantId);
+        var sanitizedApp = EmailNotificationFormatter.sanitizeHeader(settings != null ? settings.title() : null);
+        return sanitizedApp.isEmpty() ? "IntelliStream Chat" : sanitizedApp;
     }
 
     private sealed interface WorkItem permits ChannelItem, SelfDmItem {
@@ -468,17 +485,18 @@ public class UnreadEmailNotificationService {
                     out.add(new Candidate(
                             rs.getLong(1),
                             rs.getLong(2),
-                            rs.getString(3),
-                            rs.getLong(4),
-                            rs.getString(5),
+                            rs.getLong(3),
+                            rs.getString(4),
+                            rs.getLong(5),
                             rs.getString(6),
                             rs.getString(7),
                             rs.getString(8),
-                            "MENTIONS".equals(rs.getString(9)),
-                            rs.getTimestamp(10).toInstant(),
-                            rs.getLong(11),
-                            rs.getTimestamp(12).toInstant(),
-                            rs.getTimestamp(13).toInstant()));
+                            rs.getString(9),
+                            "MENTIONS".equals(rs.getString(10)),
+                            rs.getTimestamp(11).toInstant(),
+                            rs.getLong(12),
+                            rs.getTimestamp(13).toInstant(),
+                            rs.getTimestamp(14).toInstant()));
                 }
             }
             return out;
@@ -535,14 +553,15 @@ public class UnreadEmailNotificationService {
                             rs.getLong(1),
                             rs.getLong(2),
                             rs.getLong(3),
-                            rs.getString(4),
+                            rs.getLong(4),
                             rs.getString(5),
                             rs.getString(6),
                             rs.getString(7),
-                            rs.getTimestamp(8).toInstant(),
-                            rs.getLong(9),
-                            rs.getTimestamp(10).toInstant(),
-                            rs.getTimestamp(11).toInstant()));
+                            rs.getString(8),
+                            rs.getTimestamp(9).toInstant(),
+                            rs.getLong(10),
+                            rs.getTimestamp(11).toInstant(),
+                            rs.getTimestamp(12).toInstant()));
                 }
             }
             return out;
@@ -599,13 +618,13 @@ public class UnreadEmailNotificationService {
     }
 
     record Candidate(
-            Long memberId, Long channelId, String channelName, Long userId, String userEmail,
+            Long memberId, long tenantId, Long channelId, String channelName, Long userId, String userEmail,
             @Nullable String zoneId, @Nullable String detectedZoneId, @Nullable String oidcZoneId,
             boolean mentionsOnly, Instant watermark, long unreadCount,
             Instant oldestUnreadAt, Instant newestUnreadAt) {}
 
     record SelfDmCandidate(
-            Long memberId, Long conversationId, Long userId, String userEmail,
+            Long memberId, long tenantId, Long conversationId, Long userId, String userEmail,
             @Nullable String zoneId, @Nullable String detectedZoneId, @Nullable String oidcZoneId,
             Instant watermark, long unreadCount, Instant oldestUnreadAt, Instant newestUnreadAt) {}
 }

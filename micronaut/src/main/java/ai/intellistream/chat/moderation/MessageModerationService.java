@@ -36,8 +36,8 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Administrative soft-delete and restoration of messages in bounded {@code REQUIRES_NEW} pages,
- * keeping Lucene updated strictly after each page commits.
+ * Per-tenant administrative soft-delete and restoration of messages in bounded {@code REQUIRES_NEW}
+ * pages, keeping Lucene updated strictly after each page commits.
  */
 @Singleton
 public class MessageModerationService {
@@ -67,6 +67,7 @@ public class MessageModerationService {
 
     public int deleteAllByAuthor(@Nullable User admin, User target) {
         Objects.requireNonNull(target, "target");
+        requireSameTenantIfAdmin(admin, target.tenantId());
         var at = Instant.now();
         long cursor = 0;
         int removed = 0;
@@ -90,13 +91,14 @@ public class MessageModerationService {
             audit.recordOnUser(admin, AdminAudit.PURGE_MESSAGES, target,
                     "soft-deleted " + removed + " message(s)");
         }
-        log.info("Moderation: {} removed {} message(s) by {}",
-                admin != null ? admin.username() : "system", removed, target.username());
+        log.info("Moderation (tenant {}): {} removed {} message(s) by {}",
+                target.tenantId(), admin != null ? admin.username() : "system", removed, target.username());
         return removed;
     }
 
     public int restoreAllByAuthor(@Nullable User admin, User target) {
         Objects.requireNonNull(target, "target");
+        requireSameTenantIfAdmin(admin, target.tenantId());
         long cursor = 0;
         int restored = 0;
         try {
@@ -118,8 +120,8 @@ public class MessageModerationService {
             audit.recordOnUser(admin, AdminAudit.RESTORE_MESSAGES, target,
                     "restored " + restored + " message(s)");
         }
-        log.info("Moderation: {} restored {} message(s) by {}",
-                admin != null ? admin.username() : "system", restored, target.username());
+        log.info("Moderation (tenant {}): {} restored {} message(s) by {}",
+                target.tenantId(), admin != null ? admin.username() : "system", restored, target.username());
         return restored;
     }
 
@@ -127,14 +129,14 @@ public class MessageModerationService {
         var ref = txManager.execute(
                 TransactionDefinition.of(TransactionDefinition.Propagation.REQUIRES_NEW),
                 status -> {
-                    var message = load(messageId);
+                    var message = load(admin, messageId);
                     boolean wasLive = !message.isDeleted();
                     if (wasLive) {
                         messages.softDeleteByIds(List.of(messageId), Instant.now(),
                                 admin == null ? null : admin.id());
                     }
                     var author = users.findById(message.authorId()).orElse(null);
-                    audit.record(admin, AdminAudit.DELETE_MESSAGE, author, ref(messageId),
+                    audit.record(message.tenantId(), admin, AdminAudit.DELETE_MESSAGE, author, ref(messageId),
                             wasLive ? "soft-deleted 1 message" : "already removed; no change");
                     return new MessageRef(messageId, message.channelId());
                 });
@@ -146,13 +148,13 @@ public class MessageModerationService {
         var ref = txManager.execute(
                 TransactionDefinition.of(TransactionDefinition.Propagation.REQUIRES_NEW),
                 status -> {
-                    var message = load(messageId);
+                    var message = load(admin, messageId);
                     boolean wasDeleted = message.isDeleted();
                     if (wasDeleted) {
                         messages.restoreByIds(List.of(messageId));
                     }
                     var author = users.findById(message.authorId()).orElse(null);
-                    audit.record(admin, AdminAudit.RESTORE_MESSAGES, author, ref(messageId),
+                    audit.record(message.tenantId(), admin, AdminAudit.RESTORE_MESSAGES, author, ref(messageId),
                             wasDeleted ? "restored 1 message" : "was not removed; no change");
                     return new MessageRef(messageId, message.channelId());
                 });
@@ -160,9 +162,17 @@ public class MessageModerationService {
         return ref;
     }
 
-    private Message load(Long messageId) {
-        return messages.findByIdIncludingDeleted(messageId)
-                .orElseThrow(() -> new ResourceNotFoundException("Message not found: " + messageId));
+    private Message load(@Nullable User admin, Long messageId) {
+        var found = admin == null
+                ? messages.findByIdIncludingDeleted(messageId)
+                : messages.findByIdAndTenantIdIncludingDeleted(messageId, admin.tenantId());
+        return found.orElseThrow(() -> new ResourceNotFoundException("Message not found: " + messageId));
+    }
+
+    private static void requireSameTenantIfAdmin(@Nullable User admin, @Nullable Long targetTenantId) {
+        if (admin != null && !Objects.equals(admin.tenantId(), targetTenantId)) {
+            throw new ResourceNotFoundException("User not found");
+        }
     }
 
     private static String ref(Long messageId) {
