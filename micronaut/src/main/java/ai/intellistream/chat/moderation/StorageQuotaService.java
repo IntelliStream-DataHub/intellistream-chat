@@ -27,6 +27,7 @@ import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.security.StorageQuotaExceededException;
 import ai.intellistream.chat.security.StorageUnavailableException;
 import io.micronaut.context.annotation.Value;
+import io.micronaut.transaction.SynchronousTransactionManager;
 import io.micronaut.transaction.annotation.ReadOnly;
 import io.micronaut.transaction.annotation.Transactional;
 import jakarta.inject.Singleton;
@@ -38,6 +39,7 @@ import java.io.IOException;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.HashMap;
@@ -60,6 +62,7 @@ public class StorageQuotaService {
     private final UserStorageRepository storage;
     private final UserRepository users;
     private final AuditService audit;
+    private final SynchronousTransactionManager<Connection> txManager;
     private final long defaultQuotaBytes;
     private final long minFreeBytes;
     private final ConcurrentHashMap<Path, FileStore> fileStoreCache = new ConcurrentHashMap<>();
@@ -67,11 +70,13 @@ public class StorageQuotaService {
     public StorageQuotaService(UserStorageRepository storage,
                                UserRepository users,
                                AuditService audit,
+                               SynchronousTransactionManager<Connection> txManager,
                                @Value("${ichat.attachments.user-quota-bytes:2147483648}") long defaultQuotaBytes,
                                @Value("${ichat.attachments.min-free-bytes:67108864}") long minFreeBytes) {
         this.storage = storage;
         this.users = users;
         this.audit = audit;
+        this.txManager = txManager;
         this.defaultQuotaBytes = defaultQuotaBytes;
         this.minFreeBytes = minFreeBytes;
     }
@@ -229,16 +234,19 @@ public class StorageQuotaService {
                 .toList();
     }
 
-    @Transactional
     public void setQuota(User actor, User target, @Nullable Long quotaBytes) {
         if (!Objects.equals(actor.tenantId(), target.tenantId())) {
             throw new ResourceNotFoundException("User not found");
         }
         var normalised = quotaBytes == null ? null : (quotaBytes < 0 ? -1L : quotaBytes);
-        var previous = storage.findByUserId(target.id()).map(UserStorage::quotaBytes).orElse(null);
-        storage.upsertQuota(target.tenantId(), target.id(), normalised, Instant.now());
-        audit.recordOnUser(actor, AdminAudit.QUOTA_SET, target,
-                "quota " + describe(previous) + " -> " + describe(normalised));
+        String detail = txManager.executeWrite(status -> {
+            var previous = storage.findByUserId(target.id()).map(UserStorage::quotaBytes).orElse(null);
+            storage.upsertQuota(target.tenantId(), target.id(), normalised, Instant.now());
+            return "quota " + describe(previous) + " -> " + describe(normalised);
+        });
+        // Run AuditService (REQUIRES_NEW) strictly after executeWrite returns so the outer JDBC
+        // connection is already back in Hikari and rolled-back writes are never audited.
+        audit.recordOnUser(actor, AdminAudit.QUOTA_SET, target, detail);
     }
 
     private String describe(@Nullable Long quota) {

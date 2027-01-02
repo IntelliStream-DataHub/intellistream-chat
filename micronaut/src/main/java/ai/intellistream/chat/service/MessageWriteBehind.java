@@ -51,6 +51,17 @@ import java.util.concurrent.atomic.LongAdder;
  * Sharded JDBC write-behind batching for channel message {@code INSERT}s with lock-free sequence
  * block allocation, background prefetch, commit-before-broadcast ordering, and row-by-row fallback
  * on partial batch failure.
+ *
+ * <p>Ordering &amp; durability invariants:
+ * <ul>
+ *   <li>Both the flusher queues ({@code queues[]}) and post-commit broadcast executors
+ *       ({@code broadcasters[]}) are sharded by {@code floorMod(channelId, N)}, preserving strict
+ *       per-channel FIFO ordering from enqueue through DB commit to WebSocket broadcast.</li>
+ *   <li>{@link Durability#committed()} is invoked only <em>after</em> the Postgres batch commits
+ *       (or single-row fallback succeeds), so clients never observe a message that later rolls back.</li>
+ *   <li>Unwraps Micronaut's {@code DelegatingDataSource} to open raw JDBC connections directly on
+ *       the primary pool without Spring/Micronaut transaction-proxy overhead.</li>
+ * </ul>
  */
 @Singleton
 public class MessageWriteBehind {

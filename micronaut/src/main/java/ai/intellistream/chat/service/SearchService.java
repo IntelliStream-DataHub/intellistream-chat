@@ -358,9 +358,39 @@ public class SearchService {
         return out;
     }
 
+    /**
+     * Escapes unquoted {@code :} characters so free-text tokens (including crafted inputs like
+     * {@code ""author:alice}, {@code \"author:alice~1\"}, or {@code ""id:[0 TO z]}) cannot invoke
+     * Lucene's {@code field:term} syntax. Tracks backslash escapes so {@code \"} does not toggle
+     * quote state (matching Lucene's lexer), while colons inside balanced quotes (e.g.
+     * {@code "http://..."}) stay unescaped for exact phrase searches. Backed by a second
+     * defense-in-depth allowlist in {@code MessageIndexService.FuzzyTermQueryParser}.
+     */
     private static String asBodyText(String token) {
-        if (token.startsWith("\"") || token.indexOf(':') < 0) return token;
-        return token.replace(":", "\\:");
+        if (token.indexOf(':') < 0) return token;
+        var sb = new StringBuilder(token.length() + 4);
+        boolean inQuotes = false;
+        boolean escaped = false;
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (escaped) {
+                sb.append(c);
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                sb.append(c);
+                escaped = true;
+            } else if (c == '"') {
+                inQuotes = !inQuotes;
+                sb.append(c);
+            } else if (c == ':' && !inQuotes) {
+                sb.append("\\:");
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static String strip(String value, char sigil) {

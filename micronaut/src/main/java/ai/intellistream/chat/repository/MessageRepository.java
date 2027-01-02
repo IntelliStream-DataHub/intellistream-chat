@@ -40,6 +40,10 @@ public interface MessageRepository extends CrudRepository<Message, Long> {
     @Query("SELECT * FROM messages WHERE id = :id AND deleted_at IS NULL FOR UPDATE")
     Optional<Message> findByIdForUpdate(Long id);
 
+    /** Tenant-scoped row lock so cross-tenant delete attempts never lock another tenant's row. */
+    @Query("SELECT * FROM messages WHERE id = :id AND tenant_id = :tenantId AND deleted_at IS NULL FOR UPDATE")
+    Optional<Message> findByIdAndTenantIdForUpdate(Long id, Long tenantId);
+
     @Query("SELECT * FROM messages WHERE id IN (:ids) AND deleted_at IS NULL")
     List<Message> findLiveByIdIn(Collection<Long> ids);
 

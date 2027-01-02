@@ -150,7 +150,12 @@ public class SavedMessageService {
     @ReadOnly
     public List<SavedMessageDto> listFor(User viewer, int page, int size) {
         int capped = Math.min(Math.max(size, 1), MAX_PAGE_SIZE);
-        int offset = Math.max(page, 0) * capped;
+        // Compute in long so a large page parameter cannot overflow int into a negative SQL OFFSET.
+        long offsetLong = (long) Math.max(page, 0) * capped;
+        if (offsetLong > Integer.MAX_VALUE) {
+            return List.of();
+        }
+        int offset = (int) offsetLong;
         var rows = saves.findPageForUser(viewer.id(), capped, offset);
         if (rows.isEmpty()) {
             return List.of();

@@ -24,6 +24,7 @@ import ai.intellistream.chat.security.KeycloakOrgMembership;
 import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.security.TenantSummary;
 import io.micronaut.context.annotation.Value;
+import io.micronaut.data.exceptions.DataAccessException;
 import io.micronaut.data.jdbc.runtime.JdbcOperations;
 import io.micronaut.transaction.SynchronousTransactionManager;
 import io.micronaut.transaction.annotation.ReadOnly;
@@ -37,6 +38,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Instant;
@@ -188,10 +191,20 @@ public class TenantService {
         }
 
         return txManager.executeWrite(status -> {
+            Connection conn = status.getConnection();
             Instant now = Instant.now();
             var existing = tenantRepository.findByKeycloakOrgId(orgId);
             if (existing.isEmpty()) {
-                existing = tryRelinkDefaultTenant(orgId, desiredSlug, now);
+                existing = tryRelinkDefaultTenant(conn, orgId, desiredSlug, now);
+            } else if (!Tenant.DEFAULT_KEYCLOAK_ORG_ID.equals(defaultOrgId)
+                    && defaultOrgId.equals(orgId)
+                    && !Objects.equals(existing.get().id(), Tenant.DEFAULT_TENANT_ID)
+                    && tenantRepository.findByKeycloakOrgId(Tenant.DEFAULT_KEYCLOAK_ORG_ID).isPresent()) {
+                log.warn("Configured ichat.tenancy.default-org-id='{}' already resolved to tenant #{} "
+                                + "(slug '{}') while the seeded default tenant #{} remains unlinked; "
+                                + "migrated V21 data stays on tenant #{} until manually consolidated.",
+                        defaultOrgId, existing.get().id(), existing.get().slug(),
+                        Tenant.DEFAULT_TENANT_ID, Tenant.DEFAULT_TENANT_ID);
             }
             Tenant tenant;
             if (existing.isPresent()) {
@@ -200,14 +213,19 @@ public class TenantService {
                     var slugHolder = tenantRepository.findBySlugIgnoreCase(desiredSlug);
                     if (slugHolder.isEmpty() || Objects.equals(slugHolder.get().id(), tenant.id())) {
                         // Update ONLY slug and updated_at so a concurrent DB-level deactivation
-                        // (active = false) is never overwritten.
-                        updateSlugOnly(tenant.id(), desiredSlug, now);
-                        tenant = tenantRepository.findById(tenant.id()).orElse(tenant);
+                        // (active = false) is never overwritten. Isolate the UPDATE behind a JDBC
+                        // savepoint so a concurrent uk_tenants_slug_lower violation (23505) can be
+                        // rolled back without leaving the PostgreSQL transaction in 25P02 aborted
+                        // state for the subsequent app_settings insert.
+                        if (tryUpdateSlugOnly(conn, tenant.id(), desiredSlug, now)) {
+                            tenant = tenantRepository.findById(tenant.id()).orElse(tenant);
+                        }
                     }
                 }
             } else {
                 String name = humanizeSlug(desiredSlug);
                 tenant = insertTenantHandlingSlugCollision(orgId, desiredSlug, name, now);
+                warnIfDefaultTenantStillUnlinked(tenant, orgId, desiredSlug);
             }
             appSettingsRepository.insertIgnore(tenant.id(), tenant.name(), now);
             Tenant finalTenant = tenant;
@@ -269,16 +287,17 @@ public class TenantService {
      * Relinks the V22-seeded default workspace row ({@code keycloak_org_id = 'default'}) to its
      * real Keycloak organization UUID at most once, guarded by
      * {@code WHERE id = ? AND keycloak_org_id = 'default'} so concurrent logins cannot overwrite
-     * each other. When {@code ichat.tenancy.default-org-id} is explicitly configured to a non-default
-     * value, ONLY that configured org (by UUID or alias) is eligible — never an unrelated org
-     * aliased {@code default}.
+     * each other.
+     *
+     * <p><strong>Security invariant:</strong> Relinking requires an explicit opt-in via
+     * {@code ichat.tenancy.default-org-id} set to the target organization's <em>immutable Keycloak
+     * organization UUID</em> ({@code defaultOrgId.equals(orgId)}). Mutable aliases/slugs are never
+     * matched, and the unconfigured default ({@code "default"}) never auto-relinks an arbitrary
+     * organization aliased {@code "default"} onto migrated V21 single-tenant data.
      */
-    private Optional<Tenant> tryRelinkDefaultTenant(String orgId, String desiredSlug, Instant now) {
+    private Optional<Tenant> tryRelinkDefaultTenant(Connection conn, String orgId, String desiredSlug, Instant now) {
         boolean explicitConfig = !Tenant.DEFAULT_KEYCLOAK_ORG_ID.equals(defaultOrgId);
-        boolean eligible = explicitConfig
-                ? (defaultOrgId.equals(orgId) || defaultOrgId.equalsIgnoreCase(desiredSlug))
-                : Tenant.DEFAULT_SLUG.equalsIgnoreCase(desiredSlug);
-        if (!eligible) {
+        if (!explicitConfig || !defaultOrgId.equals(orgId)) {
             return Optional.empty();
         }
         var seeded = tenantRepository.findByKeycloakOrgId(Tenant.DEFAULT_KEYCLOAK_ORG_ID);
@@ -286,17 +305,132 @@ public class TenantService {
             return Optional.empty();
         }
         var row = seeded.get();
+        String targetSlug = resolveRelinkSlug(row, orgId, desiredSlug);
+        String actualSlug = targetSlug;
         String nextName = Tenant.DEFAULT_SLUG.equalsIgnoreCase(row.slug())
                 && !Tenant.DEFAULT_SLUG.equalsIgnoreCase(desiredSlug)
                 ? humanizeSlug(desiredSlug)
                 : row.name();
-        int updated = jdbc.prepareStatement(
+        int updated;
+        Savepoint sp = setSavepoint(conn, "relink_slug");
+        try {
+            updated = executeRelinkUpdate(row, orgId, targetSlug, nextName, now);
+            releaseSavepointQuietly(conn, sp);
+        } catch (DataAccessException ex) {
+            // Concurrent slug collision on uk_tenants_slug_lower: roll back the savepoint so the
+            // PostgreSQL transaction exits 25P02 aborted state, then retry keeping the seeded slug
+            // (which this row already owns).
+            rollbackAndReleaseSavepoint(conn, sp);
+            actualSlug = row.slug();
+            log.warn("Slug '{}' collided while relinking default tenant #{} to org '{}'; "
+                            + "keeping existing slug '{}': {}",
+                    targetSlug, row.id(), orgId, actualSlug, ex.getMessage());
+            updated = executeRelinkUpdate(row, orgId, actualSlug, nextName, now);
+        }
+        if (updated == 0) {
+            // Another concurrent transaction already relinked the seeded row.
+            return tenantRepository.findByKeycloakOrgId(orgId);
+        }
+        log.info("Relinked seeded default tenant #{} to Keycloak organization '{}' (slug '{}')",
+                row.id(), orgId, actualSlug);
+        return tenantRepository.findById(row.id());
+    }
+
+    private void warnIfDefaultTenantStillUnlinked(Tenant provisioned, String orgId, String desiredSlug) {
+        if (Objects.equals(provisioned.id(), Tenant.DEFAULT_TENANT_ID)) {
+            return;
+        }
+        if (tenantRepository.findByKeycloakOrgId(Tenant.DEFAULT_KEYCLOAK_ORG_ID).isEmpty()) {
+            return;
+        }
+        if (Tenant.DEFAULT_KEYCLOAK_ORG_ID.equals(defaultOrgId)) {
+            log.warn("Provisioned new tenant #{} (slug '{}', org '{}') while seeded default tenant #{} "
+                            + "remains unlinked; if upgrading from single-tenant V21, set "
+                            + "ICHAT_DEFAULT_ORG_ID to the organization's immutable Keycloak UUID.",
+                    provisioned.id(), provisioned.slug(), orgId, Tenant.DEFAULT_TENANT_ID);
+        } else if (defaultOrgId.equalsIgnoreCase(desiredSlug)) {
+            log.warn("Provisioned new tenant #{} (slug '{}', org '{}') while seeded default tenant #{} "
+                            + "remains unlinked; configured ichat.tenancy.default-org-id='{}' matches "
+                            + "the organization's mutable alias rather than its immutable Keycloak UUID "
+                            + "'{}' — relinking requires the UUID.",
+                    provisioned.id(), provisioned.slug(), orgId, Tenant.DEFAULT_TENANT_ID, defaultOrgId, orgId);
+        } else {
+            log.warn("Provisioned new tenant #{} (slug '{}', org '{}') while seeded default tenant #{} "
+                            + "remains unlinked (configured ichat.tenancy.default-org-id='{}').",
+                    provisioned.id(), provisioned.slug(), orgId, Tenant.DEFAULT_TENANT_ID, defaultOrgId);
+        }
+    }
+
+    private boolean tryUpdateSlugOnly(Connection conn, long tenantId, String desiredSlug, Instant now) {
+        Savepoint sp = setSavepoint(conn, "slug_rename");
+        try {
+            updateSlugOnly(tenantId, desiredSlug, now);
+            releaseSavepointQuietly(conn, sp);
+            return true;
+        } catch (DataAccessException ex) {
+            rollbackAndReleaseSavepoint(conn, sp);
+            log.warn("Skipping slug rename for tenant #{} to '{}' due to concurrent collision: {}",
+                    tenantId, desiredSlug, ex.getMessage());
+            return false;
+        }
+    }
+
+    private static Savepoint setSavepoint(Connection conn, String name) {
+        try {
+            return conn.setSavepoint(name);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to create JDBC savepoint " + name, e);
+        }
+    }
+
+    private static void releaseSavepointQuietly(Connection conn, @Nullable Savepoint sp) {
+        if (sp == null) return;
+        try {
+            conn.releaseSavepoint(sp);
+        } catch (SQLException e) {
+            log.debug("Ignoring savepoint release error: {}", e.getMessage());
+        }
+    }
+
+    private static void rollbackAndReleaseSavepoint(Connection conn, @Nullable Savepoint sp) {
+        if (sp == null) return;
+        try {
+            conn.rollback(sp);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to rollback JDBC savepoint", e);
+        }
+        releaseSavepointQuietly(conn, sp);
+    }
+
+    private String resolveRelinkSlug(Tenant seededRow, String orgId, String desiredSlug) {
+        var holder = tenantRepository.findBySlugIgnoreCase(desiredSlug);
+        if (holder.isEmpty() || Objects.equals(holder.get().id(), seededRow.id())) {
+            return desiredSlug;
+        }
+        for (int attempt = 1; attempt <= 8; attempt++) {
+            String candidate = disambiguatedSlug(desiredSlug, orgId, attempt);
+            var cHolder = tenantRepository.findBySlugIgnoreCase(candidate);
+            if (cHolder.isEmpty() || Objects.equals(cHolder.get().id(), seededRow.id())) {
+                log.warn("Slug '{}' already held by tenant #{}; relinking default tenant #{} to org '{}' "
+                                + "using disambiguated slug '{}'",
+                        desiredSlug, holder.get().id(), seededRow.id(), orgId, candidate);
+                return candidate;
+            }
+        }
+        log.warn("Slug '{}' already held by tenant #{}; keeping seeded slug '{}' while relinking "
+                        + "default tenant #{} to org '{}'",
+                desiredSlug, holder.get().id(), seededRow.slug(), seededRow.id(), orgId);
+        return seededRow.slug();
+    }
+
+    private int executeRelinkUpdate(Tenant row, String orgId, String slug, String name, Instant now) {
+        return jdbc.prepareStatement(
                 "UPDATE tenants SET keycloak_org_id = ?, slug = ?, name = ?, domain = ?, updated_at = ? "
                         + "WHERE id = ? AND keycloak_org_id = ?",
                 ps -> {
                     ps.setString(1, orgId);
-                    ps.setString(2, desiredSlug);
-                    ps.setString(3, nextName);
+                    ps.setString(2, slug);
+                    ps.setString(3, name);
                     if (row.domain() == null) {
                         ps.setNull(4, Types.VARCHAR);
                     } else {
@@ -307,13 +441,6 @@ public class TenantService {
                     ps.setString(7, Tenant.DEFAULT_KEYCLOAK_ORG_ID);
                     return ps.executeUpdate();
                 });
-        if (updated == 0) {
-            // Another concurrent transaction already relinked the seeded row.
-            return tenantRepository.findByKeycloakOrgId(orgId);
-        }
-        log.info("Relinked seeded default tenant #{} to Keycloak organization '{}' (slug '{}')",
-                row.id(), orgId, desiredSlug);
-        return tenantRepository.findById(row.id());
     }
 
     private void updateSlugOnly(long tenantId, String slug, Instant now) {

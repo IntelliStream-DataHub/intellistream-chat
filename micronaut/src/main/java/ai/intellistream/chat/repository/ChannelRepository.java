@@ -43,8 +43,6 @@ public interface ChannelRepository extends CrudRepository<Channel, Long> {
 
     List<Channel> findByTenantIdAndIdIn(Long tenantId, Collection<Long> ids);
 
-    List<Channel> findByTenantIdAndTypeOrderByNameAsc(Long tenantId, ChannelType type);
-
     @Query("SELECT * FROM channels WHERE tenant_id = :tenantId AND type = :type AND archived_at IS NULL ORDER BY name ASC")
     List<Channel> findAllLiveByTenantIdAndTypeOrderByNameAsc(Long tenantId, ChannelType type);
 

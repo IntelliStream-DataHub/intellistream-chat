@@ -400,6 +400,15 @@ public class ChannelService {
         }
     }
 
+    /**
+     * Permanently destroys a channel and all its messages/attachments, crediting uploaders' storage
+     * quotas and evicting caches/Lucene/files after commit.
+     *
+     * <p>Follows the global DB lock hierarchy {@code channels(id) -> messages(id ASC) ->
+     * attachments(id ASC) -> user_storage(user_id ASC)} shared with {@link MessageService#delete},
+     * {@link UserFileService#delete}, and {@code RetentionPurgeScheduler} so concurrent deletes and
+     * message inserts serialize cleanly without deadlocks.
+     */
     public void destroy(Channel channel, User actor, boolean workspaceAdmin) {
         requireSameTenant(channel, actor);
         requireCanDestroy(workspaceAdmin);

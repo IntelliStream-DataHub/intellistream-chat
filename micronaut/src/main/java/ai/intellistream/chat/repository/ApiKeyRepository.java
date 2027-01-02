@@ -35,9 +35,6 @@ public interface ApiKeyRepository extends CrudRepository<ApiKey, Long> {
 
     List<ApiKey> findByTenantIdAndUserIdOrderByCreatedAtDesc(Long tenantId, Long userId);
 
-    @Query("SELECT COUNT(*) FROM api_keys WHERE user_id = :userId AND revoked_at IS NULL AND expires_at > :now")
-    long countActiveByUserId(Long userId, Instant now);
-
     @Query("SELECT COUNT(*) FROM api_keys WHERE tenant_id = :tenantId AND user_id = :userId "
             + "AND revoked_at IS NULL AND expires_at > :now")
     long countActiveByTenantIdAndUserId(Long tenantId, Long userId, Instant now);

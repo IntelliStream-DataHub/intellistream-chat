@@ -33,6 +33,14 @@ import java.util.List;
 /**
  * Append-only per-tenant administrative audit log. Writes in a {@code REQUIRES_NEW} transaction and
  * never throws so audit failures never abort an operator's moderation action.
+ *
+ * <p><strong>Transaction-boundary invariant:</strong> Because {@link #record} opens a
+ * {@code REQUIRES_NEW} transaction (borrowing a separate Hikari connection), callers MUST invoke it
+ * strictly <em>after</em> the write transaction returns — never inside {@code executeWrite} and
+ * never inside {@code TxCallbacks.afterCommit} (which runs before Micronaut returns the outer JDBC
+ * connection to Hikari). Nesting {@code record()} while an outer connection is still checked out
+ * risks 2-connection Hikari pool starvation deadlocks and (if called before commit) persists audit
+ * entries even when the outer transaction rolls back.
  */
 @Singleton
 public class AuditService {

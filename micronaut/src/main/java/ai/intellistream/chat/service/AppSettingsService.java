@@ -21,6 +21,7 @@ import ai.intellistream.chat.domain.ChannelCreationPolicy;
 import ai.intellistream.chat.repository.AppSettingsRepository;
 import ai.intellistream.chat.security.PublicBadRequestException;
 import io.micronaut.transaction.SynchronousTransactionManager;
+import io.micronaut.transaction.TransactionDefinition;
 import jakarta.inject.Singleton;
 import org.jspecify.annotations.Nullable;
 
@@ -62,11 +63,15 @@ public class AppSettingsService {
         var loaded = txManager.executeRead(status -> repo.findById(tenantId)).orElse(null);
         if (loaded == null) {
             // Auto-provision default settings row if a tenant exists without one yet.
-            loaded = txManager.executeWrite(status -> {
-                repo.insertIgnore(tenantId, AppSettings.DEFAULT_TITLE, Instant.now());
-                return repo.findById(tenantId)
-                        .orElseThrow(() -> new IllegalStateException("app_settings row missing for tenant " + tenantId));
-            });
+            // Use REQUIRES_NEW so calling current() from inside an outer @ReadOnly / executeRead
+            // transaction (e.g. AdminController dashboard load) never fails on a READ ONLY connection.
+            loaded = txManager.execute(TransactionDefinition.of(TransactionDefinition.Propagation.REQUIRES_NEW),
+                    status -> {
+                        repo.insertIgnore(tenantId, AppSettings.DEFAULT_TITLE, Instant.now());
+                        return repo.findById(tenantId)
+                                .orElseThrow(() -> new IllegalStateException(
+                                        "app_settings row missing for tenant " + tenantId));
+                    });
         }
         synchronized (cacheWriteLock) {
             if (writeVersion.get() == ver) {

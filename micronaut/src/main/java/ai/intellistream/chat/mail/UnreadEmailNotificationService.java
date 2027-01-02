@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
 import java.sql.Timestamp;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -610,7 +611,7 @@ public class UnreadEmailNotificationService {
             if (candidateZone != null && !candidateZone.isBlank()) {
                 try {
                     return ZoneId.of(candidateZone.trim());
-                } catch (Exception ignored) {
+                } catch (DateTimeException ignored) {
                 }
             }
         }

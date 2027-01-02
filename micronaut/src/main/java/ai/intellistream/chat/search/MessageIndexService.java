@@ -86,9 +86,15 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Embedded Apache Lucene 10.5 full-text index over channel messages and conversation messages.
- * Binary-compatible with the Spring Boot Lucene index on disk (same field names, keys, analyzers,
- * and schema version 3 stamp).
+ * Embedded Apache Lucene 10.5 full-text index over channel messages and conversation messages
+ * (schema version 4: per-document {@code tenant_id} {@link LongPoint} + {@link StoredField},
+ * forcing a one-time rebuild from Postgres when upgrading a single-tenant v3 index).
+ *
+ * <p><strong>Multi-tenant security invariant:</strong> Every public search method MUST attach a
+ * mandatory {@code LongPoint.newExactQuery(F_TENANT, tenantId)} {@link BooleanClause.Occur#FILTER}
+ * clause alongside room-ACL {@code FILTER} clauses so user-supplied query syntax can never escape
+ * tenant or room boundaries. {@link FuzzyTermQueryParser} additionally disables wildcards, prefixes,
+ * regexes, range queries, and explicit targeting of internal fields outside {@code body}/{@code filename}.
  */
 @Singleton
 public class MessageIndexService {
@@ -492,6 +498,11 @@ public class MessageIndexService {
         } catch (IOException e) {
             log.warn("Error closing Directory", e);
         }
+        try {
+            analyzer.close();
+        } catch (RuntimeException e) {
+            log.warn("Error closing Analyzer", e);
+        }
     }
 
     public HighlightSession startHighlight(@Nullable String query) {
@@ -694,9 +705,24 @@ public class MessageIndexService {
         }
     }
 
+    /**
+     * Restricted Lucene query parser enforcing the search trust boundary:
+     * <ul>
+     *   <li>Allows explicit {@code field:term} syntax ONLY for user-searchable fields
+     *       ({@code body}, {@code filename}), rejecting internal fields ({@code id},
+     *       {@code tenant_id}, {@code channelId}, {@code conversationId}, {@code kind},
+     *       {@code author}, {@code mentions}).</li>
+     *   <li>Disables wildcard, prefix, regexp, and range queries ({@code [a TO z]}) to prevent
+     *       full term-dictionary CPU DoS scans.</li>
+     * </ul>
+     */
     private static final class FuzzyTermQueryParser extends MultiFieldQueryParser {
         FuzzyTermQueryParser(String[] fields, Analyzer analyzer) {
             super(fields, analyzer);
+        }
+
+        private static boolean isAllowedExplicitField(String field) {
+            return F_BODY.equals(field) || F_FILENAME.equals(field);
         }
 
         @Override
@@ -713,6 +739,7 @@ public class MessageIndexService {
         @Override
         protected Query getFieldQuery(String field, String queryText, boolean quoted) throws ParseException {
             if (field != null) {
+                if (!isAllowedExplicitField(field)) return null;
                 return super.getFieldQuery(field, queryText, quoted);
             }
             var perField = new ArrayList<Query>(fields.length);
@@ -730,9 +757,27 @@ public class MessageIndexService {
                     .build();
         }
 
+        @Override
+        protected Query getFieldQuery(String field, String queryText, int slop) throws ParseException {
+            if (field != null && !isAllowedExplicitField(field)) {
+                return null;
+            }
+            return super.getFieldQuery(field, queryText, slop);
+        }
+
+        @Override
+        protected Query getFuzzyQuery(String field, String termStr, float minSimilarity) throws ParseException {
+            if (field != null && !isAllowedExplicitField(field)) {
+                return null;
+            }
+            return super.getFuzzyQuery(field, termStr, minSimilarity);
+        }
+
         @Override protected Query getWildcardQuery(String field, String termStr) { return null; }
         @Override protected Query getPrefixQuery(String field, String termStr)   { return null; }
         @Override protected Query getRegexpQuery(String field, String termStr)   { return null; }
+        @Override protected Query getRangeQuery(String field, String part1, String part2,
+                                                boolean startInclusive, boolean endInclusive) { return null; }
     }
 
     private Page runSearch(Query query, int offset, int limit) {

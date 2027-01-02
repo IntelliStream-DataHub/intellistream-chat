@@ -37,11 +37,12 @@ public interface ConversationMessageRepository extends CrudRepository<Conversati
     @Query("SELECT * FROM conversation_messages WHERE id = :id FOR UPDATE")
     Optional<ConversationMessage> findByIdForUpdate(Long id);
 
+    /** Tenant-scoped row lock so cross-tenant delete attempts never lock another tenant's row. */
+    @Query("SELECT * FROM conversation_messages WHERE id = :id AND tenant_id = :tenantId FOR UPDATE")
+    Optional<ConversationMessage> findByIdAndTenantIdForUpdate(Long id, Long tenantId);
+
     @Query("SELECT id FROM conversation_messages WHERE parent_id = :parentId ORDER BY id FOR UPDATE")
     List<Long> lockReplyIdsByParentId(Long parentId);
-
-    @Query("SELECT id FROM conversation_messages WHERE parent_id = :parentId ORDER BY id ASC")
-    List<Long> findReplyIds(Long parentId);
 
     @Query("SELECT * FROM conversation_messages WHERE conversation_id = :conversationId AND parent_id IS NULL "
             + "ORDER BY created_at DESC, id DESC LIMIT :limit")

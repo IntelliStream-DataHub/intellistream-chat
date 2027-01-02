@@ -41,8 +41,6 @@ public interface UserRepository extends CrudRepository<User, Long> {
     @Query("SELECT * FROM users WHERE subject = :subject ORDER BY id ASC")
     List<User> findAllBySubject(String subject);
 
-    Optional<User> findByTenantIdAndUsername(Long tenantId, String username);
-
     Optional<User> findByTenantIdAndUsernameIgnoreCase(Long tenantId, String username);
 
     List<User> findByTenantIdAndEmailIgnoreCase(Long tenantId, String email);
@@ -52,11 +50,6 @@ public interface UserRepository extends CrudRepository<User, Long> {
     List<User> findByIdIn(Collection<Long> ids);
 
     List<User> findByTenantIdAndIdIn(Long tenantId, Collection<Long> ids);
-
-    List<User> findByTenantIdAndUsernameIn(Long tenantId, Collection<String> usernames);
-
-    @Query("SELECT id FROM users WHERE tenant_id = :tenantId AND suspended_at IS NOT NULL")
-    List<Long> findSuspendedIds(Long tenantId);
 
     @Query("SELECT * FROM users WHERE id = :id FOR UPDATE")
     Optional<User> findByIdForUpdate(Long id);
@@ -75,9 +68,6 @@ public interface UserRepository extends CrudRepository<User, Long> {
             + "WHERE id = :id")
     void updateIdentity(Long id, String subject, String username, @Nullable String email,
                         boolean emailVerified, @Nullable String displayName, boolean admin);
-
-    @Query("UPDATE users SET last_active_at = :at WHERE id = :id")
-    void touchLastActive(Long id, Instant at);
 
     @Query("UPDATE users SET avatar_storage_key = :storageKey, avatar_content_type = :contentType, "
             + "avatar_updated_at = :updatedAt WHERE id = :id")

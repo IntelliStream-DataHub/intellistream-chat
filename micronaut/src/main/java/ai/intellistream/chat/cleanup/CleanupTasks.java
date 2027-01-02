@@ -37,6 +37,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.util.ArrayList;
@@ -98,6 +99,11 @@ public class CleanupTasks {
         this.brandingRoot = Path.of(brandingDir).toAbsolutePath().normalize();
     }
 
+    /**
+     * Runs live-key and Lucene-reconcile queries inside a writable transaction so they always hit
+     * the primary DB rather than a lagging read replica (preventing a lagging replica from making
+     * freshly uploaded files look like orphans).
+     */
     private <T> T readPrimary(Supplier<T> work) {
         return txManager.executeWrite(status -> work.get());
     }
@@ -128,25 +134,27 @@ public class CleanupTasks {
             log.warn("[cleanup:{}] skipping — could not load the live key set", label, e);
             return;
         }
+        // Safety valve: if the DB live-key set is empty, never delete files (protects against
+        // misconfigured storage pointing at a fresh/empty database wiping another install's data).
         boolean liveEmpty = live.isEmpty();
         long graceCutoff = System.currentTimeMillis() - props.getGrace().toMillis();
         int[] counts = new int[2]; // [orphans, deleted]
-        // Scan root and immediate tenant subdirectories independently so a single unreadable
-        // directory (e.g. root-owned lost+found on a mounted volume) is skipped without aborting
-        // the rest of this sweep or subsequent sweeps.
+        // Scan top-level regular files (legacy V21 flat keys) and immediate numeric tenant
+        // subdirectories (`^[1-9][0-9]*$`) only — never follow symlinks and never descend into
+        // unrelated volume directories such as `lost+found`, `.snapshots`, or backups.
         try (var topLevel = Files.list(root)) {
             for (var entry : (Iterable<Path>) topLevel::iterator) {
-                if (Files.isRegularFile(entry)) {
+                if (Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
                     inspectCandidate(label, root, entry, live, liveEmpty, graceCutoff, counts);
-                } else if (Files.isDirectory(entry) && !Files.isSymbolicLink(entry)) {
+                } else if (Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS) && isNumericTenantDir(entry)) {
                     try (var sub = Files.list(entry)) {
                         for (var child : (Iterable<Path>) sub::iterator) {
-                            if (Files.isRegularFile(child)) {
+                            if (Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)) {
                                 inspectCandidate(label, root, child, live, liveEmpty, graceCutoff, counts);
                             }
                         }
                     } catch (IOException | UncheckedIOException e) {
-                        log.warn("[cleanup:{}] skipping unreadable subdirectory {}", label, entry.getFileName(), e);
+                        log.warn("[cleanup:{}] skipping unreadable tenant directory {}", label, entry.getFileName(), e);
                     }
                 }
             }
@@ -158,6 +166,22 @@ public class CleanupTasks {
             log.info("[cleanup:{}] {} orphan file(s){}", label, counts[0],
                     props.isDryRun() || liveEmpty ? " (none deleted)" : ", deleted " + counts[1]);
         }
+    }
+
+    static boolean isNumericTenantDir(Path entry) {
+        Path fileName = entry.getFileName();
+        if (fileName == null) return false;
+        String name = fileName.toString();
+        if (name.isEmpty() || name.charAt(0) < '1' || name.charAt(0) > '9') {
+            return false;
+        }
+        for (int i = 1; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void inspectCandidate(String label, Path root, Path path, Set<String> live,

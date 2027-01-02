@@ -31,9 +31,20 @@ import java.util.function.Supplier;
 
 /**
  * Hot-path cache for channel metadata, positive write-access decisions, and channel member sets
- * (keyed both by {@code userId} for tenant-safe alert routing and by username). Coalesces
- * concurrent misses off-lock and guards writes with a monotonic invalidation version so a racing
- * pre-eviction load can never repopulate stale access data.
+ * (keyed both by {@code userId} for tenant-safe alert routing and by username).
+ *
+ * <p>Concurrency &amp; revocation-safety protocol:
+ * <ul>
+ *   <li>Concurrent misses coalesce off-lock via {@code inFlight*} {@link CompletableFuture}s
+ *       (singleflight) so reconnect storms do not stampede Postgres.</li>
+ *   <li>Every cache write captures {@code invalidationVersion} <em>before</em> querying the DB and
+ *       stores the entry under {@code cacheWriteLock} only if {@code invalidationVersion} did not
+ *       advance; every eviction bumps {@code invalidationVersion} and removes matching entries +
+ *       in-flight futures under {@code cacheWriteLock}. A racing load started before leave/kick can
+ *       therefore never repopulate stale access data.</li>
+ *   <li>Callers loading membership decisions MUST read from the primary DB (not a read replica),
+ *       because replica lag would defeat version-guarded cache population after a fresh kick.</li>
+ * </ul>
  */
 @Singleton
 public class ChannelAccessCache {

@@ -52,9 +52,6 @@ public interface ConversationMemberRepository extends CrudRepository<Conversatio
     @Query("SELECT cm.conversation_id FROM conversation_members cm WHERE cm.user_id = :userId")
     List<Long> findConversationIdsForUser(Long userId);
 
-    @Query("SELECT cm.user_id FROM conversation_members cm WHERE cm.conversation_id = :conversationId")
-    List<Long> findUserIdsByConversationId(Long conversationId);
-
     @Query("SELECT cm.conversation_id AS id, cm.notify_level FROM conversation_members cm WHERE cm.user_id = :userId")
     List<NotifyLevelRow> findNotifyLevelsForUser(Long userId);
 

@@ -74,8 +74,6 @@ public interface AttachmentRepository extends CrudRepository<Attachment, Long> {
             + "WHERE (m.id IN (:messageIds) OR m.parent_id IN (:messageIds)) AND a.deleted_at IS NULL ORDER BY a.id")
     List<AttachmentCreditRow> findLiveCreditsByMessageIdsIncludingReplies(Collection<Long> messageIds);
 
-    List<Attachment> findByMessageIdAndDeletedAtIsNullOrderByCreatedAtAsc(Long messageId);
-
     @Query("SELECT * FROM attachments WHERE message_id = :messageId ORDER BY created_at ASC, id ASC")
     List<Attachment> findByMessageIdOrderByCreatedAtAsc(Long messageId);
 
