@@ -46,10 +46,10 @@ public interface ChannelMemberRepository extends CrudRepository<ChannelMember, L
 
     long countByChannelId(Long channelId);
 
-    @Query("INSERT INTO channel_members (channel_id, user_id, role, joined_at, notify_level, favourite) "
-            + "VALUES (:channelId, :userId, 'MEMBER', :joinedAt, 'DEFAULT', FALSE) "
+    @Query("INSERT INTO channel_members (tenant_id, channel_id, user_id, role, joined_at, notify_level, favourite) "
+            + "VALUES (:tenantId, :channelId, :userId, 'MEMBER', :joinedAt, 'DEFAULT', FALSE) "
             + "ON CONFLICT (channel_id, user_id) DO NOTHING")
-    void insertMemberIgnore(Long channelId, Long userId, Instant joinedAt);
+    void insertMemberIgnore(Long tenantId, Long channelId, Long userId, Instant joinedAt);
 
     @Query("SELECT * FROM channel_members WHERE channel_id = :channelId AND role = :role ORDER BY id FOR UPDATE")
     List<ChannelMember> findByChannelIdAndRoleForUpdate(Long channelId, ChannelRole role);
@@ -108,8 +108,8 @@ public interface ChannelMemberRepository extends CrudRepository<ChannelMember, L
             + "AND (CASE WHEN cm.notify_level = 'DEFAULT' THEN u.notify_default ELSE cm.notify_level END) <> 'NONE'")
     List<UnmutedMemberRow> findUnmutedMembersByChannelId(Long channelId);
 
-    @Query("SELECT channel_id AS id, COUNT(*) AS cnt FROM channel_members GROUP BY channel_id")
-    List<IdCountRow> countMembersPerChannel();
+    @Query("SELECT channel_id AS id, COUNT(*) AS cnt FROM channel_members WHERE tenant_id = :tenantId GROUP BY channel_id")
+    List<IdCountRow> countMembersPerChannel(Long tenantId);
 
     @Query("UPDATE channel_members SET "
             + "last_email_notified_at = CASE WHEN last_email_notified_at IS NULL OR last_email_notified_at < :notifiedAt THEN :notifiedAt ELSE last_email_notified_at END, "

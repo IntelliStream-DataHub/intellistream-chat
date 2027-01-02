@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("link_previews")
 public record LinkPreview(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("url_hash") String urlHash,
         String url,
         Status status,

@@ -25,12 +25,13 @@ import org.jspecify.annotations.Nullable;
 import java.time.Instant;
 
 /**
- * Domain user row backed by {@code users}. Immutable Java record for Micronaut Data JDBC —
+ * Per-tenant domain user row backed by {@code users}. Immutable Java record for Micronaut Data JDBC —
  * zero Hibernate proxies or dirty-tracking snapshots.
  */
 @MappedEntity("users")
 public record User(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         String subject,
         String username,
         @Nullable String email,
@@ -60,10 +61,10 @@ public record User(
         @MappedProperty("suspension_note") @Nullable String suspensionNote
 ) {
 
-    public static User createNew(String subject, String username, @Nullable String email,
+    public static User createNew(Long tenantId, String subject, String username, @Nullable String email,
                                  boolean emailVerified, @Nullable String displayName, boolean admin) {
         return new User(
-                null, subject, username, email, emailVerified, displayName, Instant.now(),
+                null, tenantId, subject, username, email, emailVerified, displayName, Instant.now(),
                 "default", false, null, null, null,
                 HourCycle.AUTO, DateStyle.AUTO, false,
                 NotificationLevel.MENTIONS, NotificationLevel.ALL,
@@ -82,6 +83,11 @@ public record User(
 
     public long avatarVersion() {
         return avatarUpdatedAt == null ? 0L : avatarUpdatedAt.toEpochMilli();
+    }
+
+    /** Tenant-scoped rate-limiter key that never collides across workspaces or numeric usernames. */
+    public String rateLimitKey() {
+        return tenantId + (id != null ? ":u:" + id : ":n:" + username);
     }
 
     public java.time.ZoneId effectiveZone(java.time.ZoneId fallback) {

@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("secret_shares")
 public record SecretShare(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("public_id") String publicId,
         @MappedProperty("creator_id") Long creatorId,
         @Nullable String label,
@@ -43,17 +44,17 @@ public record SecretShare(
         @MappedProperty("revoked_at") @Nullable Instant revokedAt
 ) {
 
-    public static SecretShare createNew(String publicId, Long creatorId, @Nullable String label,
+    public static SecretShare createNew(Long tenantId, String publicId, Long creatorId, @Nullable String label,
                                         byte[] payload, byte[] verifierHash,
                                         SecretAudience audience, Instant expiresAt) {
-        return new SecretShare(null, publicId, creatorId, label, payload, verifierHash,
+        return new SecretShare(null, tenantId, publicId, creatorId, label, payload, verifierHash,
                 audience, Instant.now(), expiresAt, null, null, null, null, null, null);
     }
 
-    public static SecretShare createNew(String publicId, Long creatorId, @Nullable String label,
+    public static SecretShare createNew(Long tenantId, String publicId, Long creatorId, @Nullable String label,
                                         byte[] payload, byte[] verifierHash,
                                         SecretAudience audience, Instant createdAt, Instant expiresAt) {
-        return new SecretShare(null, publicId, creatorId, label, payload, verifierHash,
+        return new SecretShare(null, tenantId, publicId, creatorId, label, payload, verifierHash,
                 audience, createdAt, expiresAt, null, null, null, null, null, null);
     }
 

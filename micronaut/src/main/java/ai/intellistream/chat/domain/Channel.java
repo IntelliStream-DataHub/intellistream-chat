@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("channels")
 public record Channel(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         String slug,
         String name,
         @Nullable String description,
@@ -38,9 +39,9 @@ public record Channel(
         @MappedProperty("archived_by_username") @Nullable String archivedByUsername
 ) {
 
-    public static Channel createNew(String slug, String name, @Nullable String description,
+    public static Channel createNew(Long tenantId, String slug, String name, @Nullable String description,
                                     ChannelType type, Long createdBy) {
-        return new Channel(null, slug, name, description, type, createdBy, Instant.now(), null, null, null);
+        return new Channel(null, tenantId, slug, name, description, type, createdBy, Instant.now(), null, null, null);
     }
 
     public boolean isArchived() {

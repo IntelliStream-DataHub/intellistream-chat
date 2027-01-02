@@ -34,29 +34,41 @@ import java.util.Optional;
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface UserRepository extends CrudRepository<User, Long> {
 
-    Optional<User> findBySubject(String subject);
+    Optional<User> findByIdAndTenantId(Long id, Long tenantId);
 
-    Optional<User> findByUsername(String username);
+    Optional<User> findByTenantIdAndSubject(Long tenantId, String subject);
 
-    Optional<User> findByUsernameIgnoreCase(String username);
+    @Query("SELECT * FROM users WHERE subject = :subject ORDER BY id ASC")
+    List<User> findAllBySubject(String subject);
 
-    List<User> findByEmailIgnoreCase(String email);
+    Optional<User> findByTenantIdAndUsername(Long tenantId, String username);
+
+    Optional<User> findByTenantIdAndUsernameIgnoreCase(Long tenantId, String username);
+
+    List<User> findByTenantIdAndEmailIgnoreCase(Long tenantId, String email);
+
+    List<User> findByTenantIdOrderByCreatedAtAsc(Long tenantId);
 
     List<User> findByIdIn(Collection<Long> ids);
 
-    List<User> findByUsernameIn(Collection<String> usernames);
+    List<User> findByTenantIdAndIdIn(Long tenantId, Collection<Long> ids);
 
-    @Query("SELECT id FROM users WHERE suspended_at IS NOT NULL")
-    List<Long> findSuspendedIds();
+    List<User> findByTenantIdAndUsernameIn(Long tenantId, Collection<String> usernames);
+
+    @Query("SELECT id FROM users WHERE tenant_id = :tenantId AND suspended_at IS NOT NULL")
+    List<Long> findSuspendedIds(Long tenantId);
 
     @Query("SELECT * FROM users WHERE id = :id FOR UPDATE")
     Optional<User> findByIdForUpdate(Long id);
 
-    @Query("INSERT INTO users (subject, username, email, email_verified, display_name, admin, created_at) "
-            + "VALUES (:subject, :username, :email, :emailVerified, :displayName, :admin, :createdAt) "
+    @Query("SELECT * FROM users WHERE id = :id AND tenant_id = :tenantId FOR UPDATE")
+    Optional<User> findByIdAndTenantIdForUpdate(Long id, Long tenantId);
+
+    @Query("INSERT INTO users (tenant_id, subject, username, email, email_verified, display_name, admin, created_at) "
+            + "VALUES (:tenantId, :subject, :username, :email, :emailVerified, :displayName, :admin, :createdAt) "
             + "ON CONFLICT DO NOTHING")
-    void insertIgnore(String subject, String username, @Nullable String email, boolean emailVerified,
-                      @Nullable String displayName, boolean admin, Instant createdAt);
+    void insertIgnore(Long tenantId, String subject, String username, @Nullable String email,
+                      boolean emailVerified, @Nullable String displayName, boolean admin, Instant createdAt);
 
     @Query("UPDATE users SET subject = :subject, username = :username, email = :email, "
             + "email_verified = :emailVerified, display_name = :displayName, admin = :admin "
@@ -99,8 +111,8 @@ public interface UserRepository extends CrudRepository<User, Long> {
     @Query("SELECT avatar_storage_key FROM users WHERE avatar_storage_key IS NOT NULL")
     List<String> findAllAvatarStorageKeys();
 
-    @Query("SELECT * FROM users WHERE lower(username) IN (:lowerUsernames)")
-    List<User> findByLowerUsernameIn(Collection<String> lowerUsernames);
+    @Query("SELECT * FROM users WHERE tenant_id = :tenantId AND lower(username) IN (:lowerUsernames)")
+    List<User> findByTenantIdAndLowerUsernameIn(Long tenantId, Collection<String> lowerUsernames);
 
     @Query("UPDATE users SET suspended_at = :suspendedAt, suspension_note = :note, suspended_by = :suspendedBy "
             + "WHERE id = :id")
@@ -119,66 +131,73 @@ public interface UserRepository extends CrudRepository<User, Long> {
                                   @Nullable Integer delayMinutes, @Nullable Integer repeatMinutes);
 
     @Query("SELECT u.* FROM users u "
-            + "WHERE u.suspended_at IS NULL "
+            + "WHERE u.tenant_id = :tenantId "
+            + "AND u.suspended_at IS NULL "
             + "AND (CAST(:usernamePattern AS text) IS NULL OR lower(u.username) LIKE :usernamePattern ESCAPE '\\' "
             + "     OR lower(COALESCE(u.display_name, '')) LIKE :usernamePattern ESCAPE '\\') "
             + "AND (CAST(:domainPattern AS text) IS NULL OR lower(COALESCE(u.email, '')) LIKE :domainPattern ESCAPE '\\') "
             + "AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = :channelId AND cm.user_id = u.id) "
             + "ORDER BY u.created_at DESC, u.id DESC "
             + "LIMIT :limit")
-    List<User> searchInviteCandidatesRecent(Long channelId, @Nullable String usernamePattern,
+    List<User> searchInviteCandidatesRecent(Long tenantId, Long channelId, @Nullable String usernamePattern,
                                             @Nullable String domainPattern, int limit);
 
     @Query("SELECT u.* FROM users u "
-            + "WHERE u.suspended_at IS NULL "
+            + "WHERE u.tenant_id = :tenantId "
+            + "AND u.suspended_at IS NULL "
             + "AND (CAST(:usernamePattern AS text) IS NULL OR lower(u.username) LIKE :usernamePattern ESCAPE '\\' "
             + "     OR lower(COALESCE(u.display_name, '')) LIKE :usernamePattern ESCAPE '\\') "
             + "AND (CAST(:domainPattern AS text) IS NULL OR lower(COALESCE(u.email, '')) LIKE :domainPattern ESCAPE '\\') "
             + "AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = :channelId AND cm.user_id = u.id) "
             + "ORDER BY lower(u.username) ASC, u.id ASC "
             + "LIMIT :limit")
-    List<User> searchInviteCandidatesAlpha(Long channelId, @Nullable String usernamePattern,
+    List<User> searchInviteCandidatesAlpha(Long tenantId, Long channelId, @Nullable String usernamePattern,
                                            @Nullable String domainPattern, int limit);
 
     @Query("SELECT u.* FROM users u "
-            + "WHERE u.suspended_at IS NULL "
+            + "WHERE u.tenant_id = :tenantId "
+            + "AND u.suspended_at IS NULL "
             + "AND (CAST(:usernamePattern AS text) IS NULL OR lower(u.username) LIKE :usernamePattern ESCAPE '\\' "
             + "     OR lower(COALESCE(u.display_name, '')) LIKE :usernamePattern ESCAPE '\\') "
             + "AND (CAST(:domainPattern AS text) IS NULL OR lower(COALESCE(u.email, '')) LIKE :domainPattern ESCAPE '\\') "
             + "ORDER BY u.created_at DESC, u.id DESC "
             + "LIMIT :limit")
-    List<User> searchDirectoryRecent(@Nullable String usernamePattern, @Nullable String domainPattern, int limit);
+    List<User> searchDirectoryRecent(Long tenantId, @Nullable String usernamePattern,
+                                     @Nullable String domainPattern, int limit);
 
     @Query("SELECT u.* FROM users u "
-            + "WHERE u.suspended_at IS NULL "
+            + "WHERE u.tenant_id = :tenantId "
+            + "AND u.suspended_at IS NULL "
             + "AND (CAST(:usernamePattern AS text) IS NULL OR lower(u.username) LIKE :usernamePattern ESCAPE '\\' "
             + "     OR lower(COALESCE(u.display_name, '')) LIKE :usernamePattern ESCAPE '\\') "
             + "AND (CAST(:domainPattern AS text) IS NULL OR lower(COALESCE(u.email, '')) LIKE :domainPattern ESCAPE '\\') "
             + "ORDER BY lower(u.username) ASC, u.id ASC "
             + "LIMIT :limit")
-    List<User> searchDirectoryAlpha(@Nullable String usernamePattern, @Nullable String domainPattern, int limit);
+    List<User> searchDirectoryAlpha(Long tenantId, @Nullable String usernamePattern,
+                                    @Nullable String domainPattern, int limit);
 
     @Query("SELECT u.* FROM users u "
             + "JOIN channel_members cm ON cm.user_id = u.id "
-            + "WHERE cm.channel_id = :channelId AND u.suspended_at IS NULL "
+            + "WHERE u.tenant_id = :tenantId AND cm.channel_id = :channelId AND u.suspended_at IS NULL "
             + "AND (CAST(:pattern AS text) IS NULL OR lower(u.username) LIKE :pattern ESCAPE '\\' "
             + "     OR lower(COALESCE(u.display_name, '')) LIKE :pattern ESCAPE '\\') "
             + "ORDER BY lower(u.username) ASC, u.id ASC LIMIT :limit")
-    List<User> searchChannelMembersForMention(Long channelId, @Nullable String pattern, int limit);
+    List<User> searchChannelMembersForMention(Long tenantId, Long channelId, @Nullable String pattern, int limit);
 
     @Query("SELECT u.* FROM users u "
-            + "WHERE u.suspended_at IS NULL "
+            + "WHERE u.tenant_id = :tenantId AND u.suspended_at IS NULL "
             + "AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = :channelId AND cm.user_id = u.id) "
             + "AND (CAST(:pattern AS text) IS NULL OR lower(u.username) LIKE :pattern ESCAPE '\\' "
             + "     OR lower(COALESCE(u.display_name, '')) LIKE :pattern ESCAPE '\\') "
             + "ORDER BY lower(u.username) ASC, u.id ASC LIMIT :limit")
-    List<User> searchNonChannelMembersForMention(Long channelId, @Nullable String pattern, int limit);
+    List<User> searchNonChannelMembersForMention(Long tenantId, Long channelId, @Nullable String pattern, int limit);
 
     @Query("SELECT u.* FROM users u "
             + "JOIN conversation_members cm ON cm.user_id = u.id "
-            + "WHERE cm.conversation_id = :conversationId AND u.suspended_at IS NULL "
+            + "WHERE u.tenant_id = :tenantId AND cm.conversation_id = :conversationId AND u.suspended_at IS NULL "
             + "AND (CAST(:pattern AS text) IS NULL OR lower(u.username) LIKE :pattern ESCAPE '\\' "
             + "     OR lower(COALESCE(u.display_name, '')) LIKE :pattern ESCAPE '\\') "
             + "ORDER BY lower(u.username) ASC, u.id ASC LIMIT :limit")
-    List<User> searchConversationMembersForMention(Long conversationId, @Nullable String pattern, int limit);
+    List<User> searchConversationMembersForMention(Long tenantId, Long conversationId,
+                                                   @Nullable String pattern, int limit);
 }

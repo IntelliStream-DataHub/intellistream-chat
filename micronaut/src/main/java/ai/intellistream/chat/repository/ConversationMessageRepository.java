@@ -30,6 +30,8 @@ import java.util.Optional;
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface ConversationMessageRepository extends CrudRepository<ConversationMessage, Long> {
 
+    Optional<ConversationMessage> findByIdAndTenantId(Long id, Long tenantId);
+
     List<ConversationMessage> findByIdIn(Collection<Long> ids);
 
     @Query("SELECT * FROM conversation_messages WHERE id = :id FOR UPDATE")
@@ -82,12 +84,12 @@ public interface ConversationMessageRepository extends CrudRepository<Conversati
     @Query("SELECT id FROM conversation_messages")
     List<Long> findAllIds();
 
-    @Query("SELECT m.id, m.conversation_id AS container_id, u.username AS author, m.body_markdown "
+    @Query("SELECT m.id, m.tenant_id, m.conversation_id AS container_id, u.username AS author, m.body_markdown "
             + "FROM conversation_messages m JOIN users u ON u.id = m.author_id "
             + "WHERE m.id IN (:ids)")
     List<MessageIndexRow> findIndexRowsByIds(Collection<Long> ids);
 
-    @Query("SELECT m.id, m.conversation_id AS container_id, u.username AS author, m.body_markdown "
+    @Query("SELECT m.id, m.tenant_id, m.conversation_id AS container_id, u.username AS author, m.body_markdown "
             + "FROM conversation_messages m JOIN users u ON u.id = m.author_id "
             + "WHERE m.author_id = :authorId ORDER BY m.id ASC")
     List<MessageIndexRow> findIndexRowsByAuthorId(Long authorId);

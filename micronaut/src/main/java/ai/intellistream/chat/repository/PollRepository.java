@@ -29,10 +29,15 @@ import java.util.Optional;
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface PollRepository extends CrudRepository<Poll, Long> {
 
+    Optional<Poll> findByIdAndTenantId(Long id, Long tenantId);
+
     Optional<Poll> findByMessageId(Long messageId);
 
     @Query("SELECT * FROM polls WHERE id = :id FOR UPDATE")
     Optional<Poll> findByIdForUpdate(Long id);
+
+    @Query("SELECT * FROM polls WHERE id = :id AND tenant_id = :tenantId FOR UPDATE")
+    Optional<Poll> findByIdAndTenantIdForUpdate(Long id, Long tenantId);
 
     @Query("SELECT * FROM polls WHERE message_id = :messageId FOR UPDATE")
     Optional<Poll> findByMessageIdForUpdate(Long messageId);

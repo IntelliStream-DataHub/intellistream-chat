@@ -22,6 +22,7 @@ import io.micronaut.data.annotation.MappedProperty;
 @Introspected
 public record MessageIndexRow(
         long id,
+        @MappedProperty("tenant_id") long tenantId,
         @MappedProperty("container_id") long containerId,
         String author,
         @MappedProperty("body_markdown") String bodyMarkdown

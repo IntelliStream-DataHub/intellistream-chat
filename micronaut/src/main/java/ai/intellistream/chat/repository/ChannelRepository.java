@@ -32,20 +32,27 @@ import java.util.Optional;
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface ChannelRepository extends CrudRepository<Channel, Long> {
 
-    Optional<Channel> findBySlug(String slug);
+    Optional<Channel> findByIdAndTenantId(Long id, Long tenantId);
+
+    @Query("SELECT * FROM channels WHERE tenant_id = :tenantId AND lower(slug) = lower(:slug)")
+    Optional<Channel> findByTenantIdAndSlug(Long tenantId, String slug);
+
+    List<Channel> findByTenantIdOrderByNameAsc(Long tenantId);
 
     List<Channel> findByIdIn(Collection<Long> ids);
 
-    List<Channel> findByTypeOrderByNameAsc(ChannelType type);
+    List<Channel> findByTenantIdAndIdIn(Long tenantId, Collection<Long> ids);
 
-    @Query("SELECT * FROM channels WHERE type = :type AND archived_at IS NULL ORDER BY name ASC")
-    List<Channel> findAllLiveByTypeOrderByNameAsc(ChannelType type);
+    List<Channel> findByTenantIdAndTypeOrderByNameAsc(Long tenantId, ChannelType type);
 
-    @Query("SELECT * FROM channels WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, id DESC")
-    List<Channel> findAllArchivedOrderByArchivedAtDesc();
+    @Query("SELECT * FROM channels WHERE tenant_id = :tenantId AND type = :type AND archived_at IS NULL ORDER BY name ASC")
+    List<Channel> findAllLiveByTenantIdAndTypeOrderByNameAsc(Long tenantId, ChannelType type);
 
-    @Query("SELECT EXISTS(SELECT 1 FROM channels WHERE slug = :slug AND id <> :excludeId)")
-    boolean existsBySlugAndIdNot(String slug, Long excludeId);
+    @Query("SELECT * FROM channels WHERE tenant_id = :tenantId AND archived_at IS NOT NULL ORDER BY archived_at DESC, id DESC")
+    List<Channel> findAllArchivedByTenantIdOrderByArchivedAtDesc(Long tenantId);
+
+    @Query("SELECT EXISTS(SELECT 1 FROM channels WHERE tenant_id = :tenantId AND lower(slug) = lower(:slug) AND id <> :excludeId)")
+    boolean existsByTenantIdAndSlugAndIdNot(Long tenantId, String slug, Long excludeId);
 
     @Query("UPDATE channels SET slug = :slug, name = :name, description = :description WHERE id = :id")
     long renameById(Long id, String slug, String name, @Nullable String description);
@@ -58,20 +65,20 @@ public interface ChannelRepository extends CrudRepository<Channel, Long> {
     @Query("SELECT c.id, c.slug, c.name, c.description, COUNT(cm.id) AS member_count "
             + "FROM channels c "
             + "LEFT JOIN channel_members cm ON cm.channel_id = c.id "
-            + "WHERE c.type = 'PUBLIC' AND c.archived_at IS NULL "
+            + "WHERE c.tenant_id = :tenantId AND c.type = 'PUBLIC' AND c.archived_at IS NULL "
             + "GROUP BY c.id, c.slug, c.name, c.description "
             + "ORDER BY member_count DESC, lower(c.name) ASC, c.id ASC "
             + "LIMIT :limit")
-    List<ChannelBrowseRow> findLargestPublic(int limit);
+    List<ChannelBrowseRow> findLargestPublic(Long tenantId, int limit);
 
     @Query("SELECT c.* FROM channels c "
-            + "WHERE c.archived_at IS NULL "
+            + "WHERE c.tenant_id = :tenantId AND c.archived_at IS NULL "
             + "AND (lower(c.name) LIKE :pattern ESCAPE '\\' OR lower(c.slug) LIKE :pattern ESCAPE '\\') "
             + "AND (c.type = 'PUBLIC' OR EXISTS ("
             + "  SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.user_id = :userId)) "
             + "ORDER BY lower(c.name) ASC, c.id ASC "
             + "LIMIT :limit")
-    List<Channel> searchVisibleTo(String pattern, Long userId, int limit);
+    List<Channel> searchVisibleTo(Long tenantId, String pattern, Long userId, int limit);
 
     /**
      * Takes a full row-level {@code FOR UPDATE} lock on {@code channels} so concurrent message
@@ -81,13 +88,17 @@ public interface ChannelRepository extends CrudRepository<Channel, Long> {
     @Query("SELECT id FROM channels WHERE id = :id FOR UPDATE")
     Optional<Long> lockById(Long id);
 
+    @Query("SELECT id FROM channels WHERE id = :id AND tenant_id = :tenantId FOR UPDATE")
+    Optional<Long> lockByIdAndTenantId(Long id, Long tenantId);
+
     @Query("DELETE FROM channels WHERE id = :id")
     long deleteChannelById(Long id);
 
-    @Query("SELECT id FROM channels WHERE type = :type")
-    List<Long> findIdsByType(ChannelType type);
+    @Query("SELECT id FROM channels WHERE tenant_id = :tenantId AND type = :type")
+    List<Long> findIdsByTenantIdAndType(Long tenantId, ChannelType type);
 
-    @Query("SELECT * FROM channels WHERE lower(slug) = lower(:name) OR lower(name) = lower(:name) "
+    @Query("SELECT * FROM channels WHERE tenant_id = :tenantId "
+            + "AND (lower(slug) = lower(:name) OR lower(name) = lower(:name)) "
             + "ORDER BY id ASC LIMIT 1")
-    Optional<Channel> findFirstBySlugOrNameIgnoreCase(String name);
+    Optional<Channel> findFirstByTenantIdAndSlugOrNameIgnoreCase(Long tenantId, String name);
 }

@@ -30,14 +30,18 @@ import java.util.Optional;
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface ConversationRepository extends CrudRepository<Conversation, Long> {
 
-    Optional<Conversation> findByDmKey(String dmKey);
+    Optional<Conversation> findByIdAndTenantId(Long id, Long tenantId);
+
+    Optional<Conversation> findByTenantIdAndDmKey(Long tenantId, String dmKey);
 
     List<Conversation> findByIdIn(Collection<Long> ids);
 
-    @Query("INSERT INTO conversations (type, title, dm_key, created_by, created_at) "
-            + "VALUES ('DIRECT', NULL, :dmKey, :createdBy, :createdAt) "
-            + "ON CONFLICT (dm_key) DO NOTHING")
-    void insertDirectIgnore(String dmKey, Long createdBy, Instant createdAt);
+    List<Conversation> findByTenantIdAndIdIn(Long tenantId, Collection<Long> ids);
+
+    @Query("INSERT INTO conversations (tenant_id, type, title, dm_key, created_by, created_at) "
+            + "VALUES (:tenantId, 'DIRECT', NULL, :dmKey, :createdBy, :createdAt) "
+            + "ON CONFLICT (tenant_id, dm_key) DO NOTHING")
+    void insertDirectIgnore(Long tenantId, String dmKey, Long createdBy, Instant createdAt);
 
     @Query("SELECT * FROM conversations WHERE id = :id FOR UPDATE")
     Optional<Conversation> findByIdForUpdate(Long id);

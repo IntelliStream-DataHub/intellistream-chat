@@ -17,6 +17,7 @@
 package ai.intellistream.chat.repository;
 
 import io.micronaut.core.annotation.Introspected;
+import io.micronaut.data.annotation.MappedProperty;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -24,4 +25,10 @@ import org.jspecify.annotations.Nullable;
  * ascending {@code id} order prior to parent hard-deletion.
  */
 @Introspected
-public record ReplyLockRow(Long id, @Nullable Long parentId, boolean live, boolean eligible) {}
+public record ReplyLockRow(
+        Long id,
+        @MappedProperty("tenant_id") Long tenantId,
+        @Nullable Long parentId,
+        boolean live,
+        boolean eligible
+) {}

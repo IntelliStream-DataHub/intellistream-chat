@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("channel_members")
 public record ChannelMember(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("channel_id") Long channelId,
         @MappedProperty("user_id") Long userId,
         ChannelRole role,
@@ -40,8 +41,8 @@ public record ChannelMember(
         @MappedProperty("last_email_message_at") @Nullable Instant lastEmailMessageAt
 ) {
 
-    public static ChannelMember createNew(Long channelId, Long userId, ChannelRole role) {
-        return new ChannelMember(null, channelId, userId, role, Instant.now(),
+    public static ChannelMember createNew(Long tenantId, Long channelId, Long userId, ChannelRole role) {
+        return new ChannelMember(null, tenantId, channelId, userId, role, Instant.now(),
                 NotificationLevel.DEFAULT, false, null, null, null, null, null);
     }
 

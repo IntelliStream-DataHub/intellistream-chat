@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("admin_audit")
 public record AdminAudit(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("actor_id") @Nullable Long actorId,
         String action,
         @MappedProperty("target_user") @Nullable Long targetUser,
@@ -43,8 +44,9 @@ public record AdminAudit(
     public static final String QUOTA_SET = "user.quota.set";
     public static final String RETENTION_PURGE = "system.retention.purge";
 
-    public static AdminAudit createNew(@Nullable Long actorId, String action, @Nullable Long targetUser,
-                                       @Nullable String targetRef, @Nullable String detail) {
-        return new AdminAudit(null, actorId, action, targetUser, targetRef, detail, Instant.now());
+    public static AdminAudit createNew(Long tenantId, @Nullable Long actorId, String action,
+                                       @Nullable Long targetUser, @Nullable String targetRef,
+                                       @Nullable String detail) {
+        return new AdminAudit(null, tenantId, actorId, action, targetUser, targetRef, detail, Instant.now());
     }
 }

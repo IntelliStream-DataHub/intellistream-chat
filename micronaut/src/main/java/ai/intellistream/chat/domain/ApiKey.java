@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("api_keys")
 public record ApiKey(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("user_id") Long userId,
         String name,
         @MappedProperty("key_prefix") String keyPrefix,
@@ -37,8 +38,9 @@ public record ApiKey(
         @MappedProperty("revoked_at") @Nullable Instant revokedAt
 ) {
 
-    public static ApiKey createNew(Long userId, String name, String keyPrefix, String keyHash, Instant expiresAt) {
-        return new ApiKey(null, userId, name, keyPrefix, keyHash, Instant.now(), expiresAt, null, null);
+    public static ApiKey createNew(Long tenantId, Long userId, String name, String keyPrefix,
+                                   String keyHash, Instant expiresAt) {
+        return new ApiKey(null, tenantId, userId, name, keyPrefix, keyHash, Instant.now(), expiresAt, null, null);
     }
 
     public boolean isActiveAt(Instant now) {

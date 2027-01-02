@@ -27,12 +27,13 @@ import java.time.Instant;
 @MappedEntity("polls")
 public record Poll(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("message_id") Long messageId,
         String question,
         @MappedProperty("created_at") Instant createdAt
 ) {
 
-    public static Poll createNew(Long messageId, String question) {
-        return new Poll(null, messageId, question, Instant.now());
+    public static Poll createNew(Long tenantId, Long messageId, String question) {
+        return new Poll(null, tenantId, messageId, question, Instant.now());
     }
 }
