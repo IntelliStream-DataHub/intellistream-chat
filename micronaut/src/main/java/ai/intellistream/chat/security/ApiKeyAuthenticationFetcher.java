@@ -152,7 +152,9 @@ public class ApiKeyAuthenticationFetcher implements AuthenticationFetcher<HttpRe
                                 }
                                 if (result instanceof ApiKeyService.VerifyResult.Valid valid) {
                                     var owner = valid.owner();
-                                    subscriber.onNext(new ApiKeyAuthentication(owner.id(), owner.username(), owner.subject()));
+                                    var tenant = valid.tenant();
+                                    subscriber.onNext(new ApiKeyAuthentication(
+                                            tenant.id(), tenant.slug(), owner.id(), owner.username(), owner.subject()));
                                     if (!cancelled.get()) {
                                         subscriber.onComplete();
                                     }

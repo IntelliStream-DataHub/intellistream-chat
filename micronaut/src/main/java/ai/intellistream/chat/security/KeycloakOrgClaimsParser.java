@@ -73,6 +73,17 @@ public class KeycloakOrgClaimsParser {
     private static final Argument<Map<String, Object>> JSON_MAP = Argument.mapOf(String.class, Object.class);
     private static final Argument<List<Object>> JSON_LIST = Argument.listOf(Object.class);
 
+    /**
+     * Detailed parse result distinguishing a cleanly absent/empty {@code organization} claim
+     * ({@code malformed == false}) from a misconfigured or corrupted claim such as alias-only
+     * arrays or entries missing {@code id} ({@code malformed == true}).
+     */
+    public record ParseResult(List<KeycloakOrgMembership> memberships, boolean malformed) {
+        public ParseResult {
+            memberships = memberships == null ? List.of() : List.copyOf(memberships);
+        }
+    }
+
     private final String orgAdminGroup;
 
     public KeycloakOrgClaimsParser() {
@@ -106,6 +117,17 @@ public class KeycloakOrgClaimsParser {
     }
 
     /**
+     * Parses the {@code organization} claim with detailed malformation status so callers such as
+     * {@link OidcSessionRefreshService} never treat a misconfigured mapper as org removal.
+     */
+    public ParseResult parseDetailed(@Nullable Map<String, Object> claims) {
+        if (claims == null || claims.isEmpty() || !claims.containsKey(ORGANIZATION_CLAIM)) {
+            return new ParseResult(List.of(), false);
+        }
+        return parseOrganizationClaimDetailed(claims.get(ORGANIZATION_CLAIM));
+    }
+
+    /**
      * Static pure parser for an OIDC/JWT claims map.
      */
     public static List<KeycloakOrgMembership> parseClaims(@Nullable Map<String, Object> claims) {
@@ -120,8 +142,12 @@ public class KeycloakOrgClaimsParser {
      * as well as JSON-encoded string edge cases and rejecting alias-only collections fail-closed.
      */
     public static List<KeycloakOrgMembership> parseOrganizationClaim(@Nullable Object rawOrgClaim) {
+        return parseOrganizationClaimDetailed(rawOrgClaim).memberships();
+    }
+
+    public static ParseResult parseOrganizationClaimDetailed(@Nullable Object rawOrgClaim) {
         if (rawOrgClaim == null) {
-            return List.of();
+            return new ParseResult(List.of(), false);
         }
         Map<?, ?> orgMap = asMap(rawOrgClaim);
         if (orgMap == null) {
@@ -129,24 +155,31 @@ public class KeycloakOrgClaimsParser {
                 log.warn("Ignoring alias-only 'organization' claim ({} entries without organization IDs); "
                         + "enable addOrganizationId=true and jsonType.label=JSON on Keycloak's "
                         + "oidc-organization-membership-mapper.", col.size());
+                return new ParseResult(List.of(), true);
             }
-            return List.of();
+            if (rawOrgClaim instanceof Collection<?>) {
+                return new ParseResult(List.of(), false);
+            }
+            return new ParseResult(List.of(), true);
         }
         if (orgMap.isEmpty()) {
-            return List.of();
+            return new ParseResult(List.of(), false);
         }
 
         // Key by immutable keycloakOrgId to deduplicate deterministically if the same org appears twice.
         var byOrgId = new LinkedHashMap<String, MutableOrg>();
+        boolean malformed = false;
         for (Map.Entry<?, ?> entry : orgMap.entrySet()) {
             String alias = normalizeAlias(entry.getKey() == null ? null : entry.getKey().toString());
             if (alias == null) {
-                log.warn("Skipping organization claim entry with invalid alias '{}'", entry.getKey());
+                log.warn("Skipping organization claim entry with invalid alias");
+                malformed = true;
                 continue;
             }
             Map<?, ?> body = asMap(entry.getValue());
             if (body == null) {
                 log.warn("Skipping organization '{}' with non-object claim payload", alias);
+                malformed = true;
                 continue;
             }
             if (isExplicitlyDisabled(body.get("enabled"))) {
@@ -156,6 +189,7 @@ public class KeycloakOrgClaimsParser {
             if (orgId == null) {
                 log.warn("Skipping organization '{}' missing required 'id' field; enable "
                         + "addOrganizationId=true on Keycloak's oidc-organization-membership-mapper.", alias);
+                malformed = true;
                 continue;
             }
             List<String> groups = extractGroups(body.get("groups"));
@@ -164,13 +198,13 @@ public class KeycloakOrgClaimsParser {
         }
 
         if (byOrgId.isEmpty()) {
-            return List.of();
+            return new ParseResult(List.of(), malformed);
         }
         var result = new ArrayList<KeycloakOrgMembership>(byOrgId.size());
         for (MutableOrg acc : byOrgId.values()) {
             result.add(new KeycloakOrgMembership(acc.orgId, acc.alias, List.copyOf(acc.groups)));
         }
-        return List.copyOf(result);
+        return new ParseResult(List.copyOf(result), malformed);
     }
 
     /**

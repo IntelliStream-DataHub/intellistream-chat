@@ -147,7 +147,9 @@ public final class SameOriginPriorToLoginPersistence
         if (path.equals("/api") || path.startsWith("/api/")
                 || path.equals("/ws") || path.startsWith("/ws/")
                 || path.equals("/mcp") || path.startsWith("/mcp/")
-                || path.equals("/actuator") || path.startsWith("/actuator/")) {
+                || path.equals("/actuator") || path.startsWith("/actuator/")
+                || path.equals("/no-workspace")
+                || path.equals("/workspaces/switch")) {
             return null;
         }
         return raw;

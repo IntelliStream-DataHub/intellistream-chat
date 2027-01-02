@@ -21,34 +21,59 @@ import io.micronaut.security.authentication.Authentication;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
- * Dedicated {@link Authentication} type minted exclusively by {@link ApiKeyAuthenticationFetcher}.
+ * Dedicated {@link Authentication} type minted exclusively by {@link ApiKeyAuthenticationFetcher}
+ * (and benchmark auth in {@code bench} env). Bound strictly to a single tenant and user, carrying
+ * {@code ROLE_USER} only — never workspace or platform admin privileges.
  *
  * <p>Using a concrete Java type rather than string attributes prevents a misconfigured OIDC/JWT
- * claim mapper from forging internal API-key provenance or targeting another user's id.
+ * claim mapper from forging internal API-key provenance or targeting another tenant or user id.
  */
 public final class ApiKeyAuthentication implements Authentication {
 
     private static final List<String> ROLES = List.of(KeycloakRolesFinder.ROLE_USER);
 
+    private final long tenantId;
+    private final String tenantSlug;
     private final long userId;
     private final String username;
     private final String subject;
     private final Map<String, Object> attributes;
 
-    public ApiKeyAuthentication(long userId, String username, String subject) {
+    public ApiKeyAuthentication(long tenantId,
+                                String tenantSlug,
+                                long userId,
+                                String username,
+                                String subject) {
+        this.tenantId = tenantId;
+        this.tenantSlug = Objects.requireNonNull(tenantSlug, "tenantSlug");
         this.userId = userId;
-        this.username = username;
-        this.subject = subject;
+        this.username = Objects.requireNonNull(username, "username");
+        this.subject = Objects.requireNonNull(subject, "subject");
         this.attributes = Map.of(
-                "sub", subject,
-                "preferred_username", username
+                "sub", this.subject,
+                "preferred_username", this.username,
+                "tenant_id", this.tenantId,
+                "tenant_slug", this.tenantSlug
         );
+    }
+
+    public long getTenantId() {
+        return tenantId;
+    }
+
+    public String getTenantSlug() {
+        return tenantSlug;
     }
 
     public long getUserId() {
         return userId;
+    }
+
+    public String getUsername() {
+        return username;
     }
 
     public String getSubject() {

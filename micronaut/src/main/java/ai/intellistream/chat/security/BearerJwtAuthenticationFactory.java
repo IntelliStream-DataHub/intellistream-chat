@@ -22,25 +22,37 @@ import io.micronaut.security.authentication.Authentication;
 import io.micronaut.security.token.RolesFinder;
 import io.micronaut.security.token.config.TokenConfiguration;
 import io.micronaut.security.token.jwt.validator.DefaultJwtAuthenticationFactory;
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 
 import java.util.Optional;
 
 /**
- * Wraps fully validated JWT authentications in {@link BearerJwtAuthentication} so downstream
- * filters can verify Bearer-JWT provenance strictly via {@code instanceof}, only after every
- * signature, expiration, and claims validator has succeeded.
+ * Wraps fully validated JWT authentications in {@link BearerJwtAuthentication} with pre-parsed
+ * Keycloak organization memberships so downstream filters can verify Bearer-JWT provenance strictly
+ * via {@code instanceof}, only after every signature, expiration, and claims validator has succeeded.
  */
 @Singleton
 @Replaces(DefaultJwtAuthenticationFactory.class)
 public class BearerJwtAuthenticationFactory extends DefaultJwtAuthenticationFactory {
 
+    private final KeycloakOrgClaimsParser orgClaimsParser;
+
     public BearerJwtAuthenticationFactory(TokenConfiguration tokenConfiguration, RolesFinder rolesFinder) {
+        this(tokenConfiguration, rolesFinder, new KeycloakOrgClaimsParser());
+    }
+
+    @Inject
+    public BearerJwtAuthenticationFactory(TokenConfiguration tokenConfiguration,
+                                          RolesFinder rolesFinder,
+                                          KeycloakOrgClaimsParser orgClaimsParser) {
         super(tokenConfiguration, rolesFinder);
+        this.orgClaimsParser = orgClaimsParser;
     }
 
     @Override
     public Optional<Authentication> createAuthentication(JWT token) {
-        return super.createAuthentication(token).map(BearerJwtAuthentication::new);
+        return super.createAuthentication(token)
+                .map(auth -> new BearerJwtAuthentication(auth, orgClaimsParser.parse(auth.getAttributes())));
     }
 }
