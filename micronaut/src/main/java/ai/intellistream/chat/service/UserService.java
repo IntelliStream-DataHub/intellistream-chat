@@ -143,8 +143,10 @@ public class UserService {
             // handle). If findBySubject is empty after insertIgnore, another subject won the handle;
             // recompute a collision-suffixed handle and retry within a bounded loop.
             User winner = null;
-            for (int attempt = 0; attempt < 5; attempt++) {
-                String resolvedUsername = uniqueUsername(desiredUsername, claims.subject(), null);
+            for (int attempt = 0; attempt < 16; attempt++) {
+                String resolvedUsername = attempt < 4
+                        ? uniqueUsername(desiredUsername, claims.subject(), null)
+                        : uniqueUsernameWithSubjectHash(desiredUsername, claims.subject(), attempt);
                 users.insertIgnore(claims.subject(), resolvedUsername, claims.email(),
                         claims.emailVerified(), claims.displayName(), claims.admin(), Instant.now());
                 var found = users.findBySubject(claims.subject());
@@ -156,13 +158,11 @@ public class UserService {
             if (winner == null) {
                 throw new IllegalStateException("Unable to provision unique username for subject " + claims.subject());
             }
-            String settledUsername = uniqueUsername(desiredUsername, claims.subject(), winner);
-            if (!Objects.equals(winner.username(), settledUsername)
-                    || !Objects.equals(winner.email(), claims.email())
+            if (!Objects.equals(winner.email(), claims.email())
                     || winner.emailVerified() != claims.emailVerified()
                     || !Objects.equals(winner.displayName(), claims.displayName())
                     || winner.admin() != claims.admin()) {
-                users.updateIdentity(winner.id(), claims.subject(), settledUsername, claims.email(),
+                users.updateIdentity(winner.id(), claims.subject(), winner.username(), claims.email(),
                         claims.emailVerified(), claims.displayName(), claims.admin());
                 return users.findById(winner.id()).orElseThrow();
             }
@@ -199,6 +199,15 @@ public class UserService {
                 || (held != null && Objects.equals(holder.get().id(), held.id()))) {
             return desired;
         }
+        // Keep an already-assigned collision-suffixed handle (whether sequential or hash-suffixed
+        // from a concurrent first-login burst) stable on subsequent logins so existing users are
+        // never renamed or raced through updateIdentity.
+        if (held != null && held.username() != null
+                && held.username().length() > desired.length() + 1
+                && held.username().regionMatches(true, 0, desired, 0, desired.length())
+                && held.username().charAt(desired.length()) == '-') {
+            return held.username();
+        }
         String suffix = subject == null ? "x" : subject.replaceAll("[^A-Za-z0-9]", "");
         if (suffix.length() > 6) {
             suffix = suffix.substring(0, 6);
@@ -210,6 +219,30 @@ public class UserService {
         int n = 2;
         while (takenByOther(candidate, subject, held)) {
             candidate = desired + "-" + suffix + n++;
+        }
+        return candidate;
+    }
+
+    /**
+     * Collision-divergent fallback used only after two concurrent {@code insertIgnore} races miss
+     * (e.g. many distinct subjects sharing a common prefix such as {@code auth0|...} arriving
+     * simultaneously with the same {@code preferred_username}). Hashes the full subject so
+     * concurrent threads diverge immediately instead of thundering-herding on sequential suffixes.
+     */
+    private String uniqueUsernameWithSubjectHash(String desired, @Nullable String subject, int attempt) {
+        String raw = subject == null ? "" : subject;
+        String hex;
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((raw + ":" + attempt).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            hex = String.format("%02x%02x%02x", digest[0], digest[1], digest[2]);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+        String candidate = desired + "-" + hex;
+        int n = 2;
+        while (takenByOther(candidate, subject, null)) {
+            candidate = desired + "-" + hex + n++;
         }
         return candidate;
     }
