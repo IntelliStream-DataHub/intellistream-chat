@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("messages")
 public record Message(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("channel_id") Long channelId,
         @MappedProperty("author_id") Long authorId,
         @MappedProperty("body_markdown") String bodyMarkdown,
@@ -39,13 +40,15 @@ public record Message(
         @MappedProperty("deleted_by") @Nullable Long deletedBy
 ) {
 
-    public static Message createNew(Long channelId, Long authorId, String bodyMarkdown, @Nullable Long parentId) {
-        return new Message(null, channelId, authorId, bodyMarkdown, Instant.now(),
+    public static Message createNew(Long tenantId, Long channelId, Long authorId,
+                                    String bodyMarkdown, @Nullable Long parentId) {
+        return new Message(null, tenantId, channelId, authorId, bodyMarkdown, Instant.now(),
                 null, null, null, parentId, null, null);
     }
 
-    public static Message preAssigned(Long id, Long channelId, Long authorId, String bodyMarkdown, Instant createdAt) {
-        return new Message(id, channelId, authorId, bodyMarkdown, createdAt,
+    public static Message preAssigned(Long id, Long tenantId, Long channelId, Long authorId,
+                                      String bodyMarkdown, Instant createdAt) {
+        return new Message(id, tenantId, channelId, authorId, bodyMarkdown, createdAt,
                 null, null, null, null, null, null);
     }
 

@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("conversation_messages")
 public record ConversationMessage(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("conversation_id") Long conversationId,
         @MappedProperty("author_id") Long authorId,
         @MappedProperty("parent_id") @Nullable Long parentId,
@@ -35,9 +36,10 @@ public record ConversationMessage(
         @MappedProperty("edited_at") @Nullable Instant editedAt
 ) {
 
-    public static ConversationMessage createNew(Long conversationId, Long authorId,
+    public static ConversationMessage createNew(Long tenantId, Long conversationId, Long authorId,
                                                 String bodyMarkdown, @Nullable Long parentId) {
-        return new ConversationMessage(null, conversationId, authorId, parentId, bodyMarkdown, Instant.now(), null);
+        return new ConversationMessage(null, tenantId, conversationId, authorId, parentId,
+                bodyMarkdown, Instant.now(), null);
     }
 
     public boolean isThreadReply() {

@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("attachments")
 public record Attachment(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("message_id") Long messageId,
         String filename,
         @MappedProperty("content_type") String contentType,
@@ -38,9 +39,9 @@ public record Attachment(
         @MappedProperty("deleted_by_username") @Nullable String deletedByUsername
 ) {
 
-    public static Attachment createNew(Long messageId, String filename, String contentType,
+    public static Attachment createNew(Long tenantId, Long messageId, String filename, String contentType,
                                        long sizeBytes, String storageKey) {
-        return new Attachment(null, messageId, filename, contentType, sizeBytes, storageKey,
+        return new Attachment(null, tenantId, messageId, filename, contentType, sizeBytes, storageKey,
                 Instant.now(), null, null, null);
     }
 

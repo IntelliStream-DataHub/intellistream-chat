@@ -26,6 +26,7 @@ import java.time.Instant;
 @MappedEntity("user_storage")
 public record UserStorage(
         @Id @MappedProperty("user_id") Long userId,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("bytes_used") long bytesUsed,
         @MappedProperty("quota_bytes") @Nullable Long quotaBytes,
         @MappedProperty("updated_at") Instant updatedAt

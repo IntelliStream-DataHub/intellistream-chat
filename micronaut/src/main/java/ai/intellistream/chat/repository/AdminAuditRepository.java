@@ -27,12 +27,13 @@ import java.util.List;
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface AdminAuditRepository extends CrudRepository<AdminAudit, Long> {
 
-    @Query("SELECT * FROM admin_audit ORDER BY created_at DESC, id DESC LIMIT :limit")
-    List<AdminAudit> findRecent(int limit);
+    @Query("SELECT * FROM admin_audit WHERE tenant_id = :tenantId ORDER BY created_at DESC, id DESC LIMIT :limit")
+    List<AdminAudit> findRecent(Long tenantId, int limit);
 
-    @Query("SELECT * FROM admin_audit ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset")
-    List<AdminAudit> findRecentPaged(int limit, int offset);
+    @Query("SELECT * FROM admin_audit WHERE tenant_id = :tenantId ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset")
+    List<AdminAudit> findRecentPaged(Long tenantId, int limit, int offset);
 
-    @Query("SELECT * FROM admin_audit WHERE target_user = :targetUser ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset")
-    List<AdminAudit> findByTargetUserPaged(Long targetUser, int limit, int offset);
+    @Query("SELECT * FROM admin_audit WHERE tenant_id = :tenantId AND target_user = :targetUser "
+            + "ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset")
+    List<AdminAudit> findByTargetUserPaged(Long tenantId, Long targetUser, int limit, int offset);
 }

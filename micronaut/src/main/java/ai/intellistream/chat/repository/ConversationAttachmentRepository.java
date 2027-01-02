@@ -30,8 +30,13 @@ import java.util.Optional;
 @JdbcRepository(dialect = Dialect.POSTGRES)
 public interface ConversationAttachmentRepository extends CrudRepository<ConversationAttachment, Long> {
 
+    Optional<ConversationAttachment> findByIdAndTenantId(Long id, Long tenantId);
+
     @Query("SELECT * FROM conversation_attachments WHERE id = :id FOR UPDATE")
     Optional<ConversationAttachment> findByIdForUpdate(Long id);
+
+    @Query("SELECT * FROM conversation_attachments WHERE id = :id AND tenant_id = :tenantId FOR UPDATE")
+    Optional<ConversationAttachment> findByIdAndTenantIdForUpdate(Long id, Long tenantId);
 
     @Query("SELECT id FROM conversation_attachments WHERE conversation_message_id IN (:messageIds) ORDER BY id FOR UPDATE")
     List<Long> lockByMessageIds(Collection<Long> messageIds);

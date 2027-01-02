@@ -33,8 +33,14 @@ public interface ApiKeyRepository extends CrudRepository<ApiKey, Long> {
 
     List<ApiKey> findByUserIdOrderByCreatedAtDesc(Long userId);
 
+    List<ApiKey> findByTenantIdAndUserIdOrderByCreatedAtDesc(Long tenantId, Long userId);
+
     @Query("SELECT COUNT(*) FROM api_keys WHERE user_id = :userId AND revoked_at IS NULL AND expires_at > :now")
     long countActiveByUserId(Long userId, Instant now);
+
+    @Query("SELECT COUNT(*) FROM api_keys WHERE tenant_id = :tenantId AND user_id = :userId "
+            + "AND revoked_at IS NULL AND expires_at > :now")
+    long countActiveByTenantIdAndUserId(Long tenantId, Long userId, Instant now);
 
     @Query("UPDATE api_keys SET last_used_at = :at WHERE id = :id")
     void touchLastUsed(Long id, Instant at);
@@ -42,6 +48,13 @@ public interface ApiKeyRepository extends CrudRepository<ApiKey, Long> {
     @Query("UPDATE api_keys SET revoked_at = :at WHERE id = :id AND user_id = :userId AND revoked_at IS NULL")
     long revoke(Long id, Long userId, Instant at);
 
+    @Query("UPDATE api_keys SET revoked_at = :at WHERE id = :id AND tenant_id = :tenantId "
+            + "AND user_id = :userId AND revoked_at IS NULL")
+    long revokeForTenant(Long id, Long tenantId, Long userId, Instant at);
+
     @Query("UPDATE api_keys SET revoked_at = :at WHERE user_id = :userId AND revoked_at IS NULL")
     long revokeAllForUser(Long userId, Instant at);
+
+    @Query("UPDATE api_keys SET revoked_at = :at WHERE tenant_id = :tenantId AND user_id = :userId AND revoked_at IS NULL")
+    long revokeAllForTenantUser(Long tenantId, Long userId, Instant at);
 }

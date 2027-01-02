@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("reminders")
 public record Reminder(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("channel_id") Long channelId,
         @MappedProperty("creator_id") Long creatorId,
         @MappedProperty("target_id") @Nullable Long targetId,
@@ -36,8 +37,8 @@ public record Reminder(
         @MappedProperty("created_at") Instant createdAt
 ) {
 
-    public static Reminder createNew(Long channelId, Long creatorId, @Nullable Long targetId,
+    public static Reminder createNew(Long tenantId, Long channelId, Long creatorId, @Nullable Long targetId,
                                      Instant fireAt, String body) {
-        return new Reminder(null, channelId, creatorId, targetId, fireAt, body, null, Instant.now());
+        return new Reminder(null, tenantId, channelId, creatorId, targetId, fireAt, body, null, Instant.now());
     }
 }

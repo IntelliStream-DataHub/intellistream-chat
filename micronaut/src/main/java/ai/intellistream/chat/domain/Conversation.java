@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("conversations")
 public record Conversation(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         ConversationType type,
         @Nullable String title,
         @MappedProperty("dm_key") @Nullable String dmKey,
@@ -34,9 +35,9 @@ public record Conversation(
         @MappedProperty("created_at") Instant createdAt
 ) {
 
-    public static Conversation createNew(ConversationType type, @Nullable String title,
+    public static Conversation createNew(Long tenantId, ConversationType type, @Nullable String title,
                                          @Nullable String dmKey, Long createdBy) {
-        return new Conversation(null, type, title, dmKey, createdBy, Instant.now());
+        return new Conversation(null, tenantId, type, title, dmKey, createdBy, Instant.now());
     }
 
     public boolean isSelfDirect() {

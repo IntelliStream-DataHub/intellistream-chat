@@ -34,6 +34,9 @@ public interface MessageRepository extends CrudRepository<Message, Long> {
     @Query("SELECT * FROM messages WHERE id = :id AND deleted_at IS NULL")
     Optional<Message> findLiveById(Long id);
 
+    @Query("SELECT * FROM messages WHERE id = :id AND tenant_id = :tenantId AND deleted_at IS NULL")
+    Optional<Message> findLiveByIdAndTenantId(Long id, Long tenantId);
+
     @Query("SELECT * FROM messages WHERE id = :id AND deleted_at IS NULL FOR UPDATE")
     Optional<Message> findByIdForUpdate(Long id);
 
@@ -120,18 +123,18 @@ public interface MessageRepository extends CrudRepository<Message, Long> {
     @Query("SELECT COUNT(*) FROM messages WHERE deleted_at IS NULL")
     long countLive();
 
-    @Query("SELECT m.id, m.channel_id AS container_id, u.username AS author, m.body_markdown "
+    @Query("SELECT m.id, m.tenant_id, m.channel_id AS container_id, u.username AS author, m.body_markdown "
             + "FROM messages m JOIN users u ON u.id = m.author_id "
             + "WHERE m.id > :afterId AND m.deleted_at IS NULL "
             + "ORDER BY m.id ASC LIMIT :limit")
     List<MessageIndexRow> findIndexRowsAfter(long afterId, int limit);
 
-    @Query("SELECT m.id, m.channel_id AS container_id, u.username AS author, m.body_markdown "
+    @Query("SELECT m.id, m.tenant_id, m.channel_id AS container_id, u.username AS author, m.body_markdown "
             + "FROM messages m JOIN users u ON u.id = m.author_id "
             + "WHERE m.id IN (:ids) AND m.deleted_at IS NULL")
     List<MessageIndexRow> findIndexRowsByIds(Collection<Long> ids);
 
-    @Query("SELECT m.id, m.channel_id AS container_id, u.username AS author, m.body_markdown "
+    @Query("SELECT m.id, m.tenant_id, m.channel_id AS container_id, u.username AS author, m.body_markdown "
             + "FROM messages m JOIN users u ON u.id = m.author_id "
             + "WHERE m.author_id = :authorId AND m.deleted_at IS NULL "
             + "ORDER BY m.id ASC")
@@ -147,11 +150,15 @@ public interface MessageRepository extends CrudRepository<Message, Long> {
             + "GROUP BY msg.channel_id")
     List<IdCountRow> countUnreadPerChannel(Long userId, Collection<Long> channelIds);
 
-    @Query("SELECT channel_id AS id, COUNT(*) AS cnt FROM messages WHERE parent_id IS NULL AND deleted_at IS NULL GROUP BY channel_id")
-    List<IdCountRow> countTopLevelLivePerChannel();
+    @Query("SELECT channel_id AS id, COUNT(*) AS cnt FROM messages "
+            + "WHERE tenant_id = :tenantId AND parent_id IS NULL AND deleted_at IS NULL GROUP BY channel_id")
+    List<IdCountRow> countTopLevelLivePerChannel(Long tenantId);
 
     @Query("SELECT * FROM messages WHERE id = :id")
     Optional<Message> findByIdIncludingDeleted(Long id);
+
+    @Query("SELECT * FROM messages WHERE id = :id AND tenant_id = :tenantId")
+    Optional<Message> findByIdAndTenantIdIncludingDeleted(Long id, Long tenantId);
 
     @Query("SELECT id FROM messages WHERE author_id = :authorId AND deleted_at IS NULL AND id > :afterId ORDER BY id ASC LIMIT :limit")
     List<Long> findLiveIdsByAuthorAfter(Long authorId, long afterId, int limit);
@@ -171,7 +178,7 @@ public interface MessageRepository extends CrudRepository<Message, Long> {
             + "ORDER BY m.id ASC LIMIT :limit")
     List<Long> findPurgeableIds(Instant cutoff, int limit);
 
-    @Query("SELECT m.id AS id, m.parent_id AS parent_id, (m.deleted_at IS NULL) AS live, "
+    @Query("SELECT m.id AS id, m.tenant_id AS tenant_id, m.parent_id AS parent_id, (m.deleted_at IS NULL) AS live, "
             + "(m.deleted_at IS NOT NULL AND m.deleted_at < :cutoff) AS eligible "
             + "FROM messages m WHERE m.id IN (:ids) OR m.parent_id IN (:ids) ORDER BY m.id ASC FOR UPDATE")
     List<ReplyLockRow> lockCandidatesAndReplies(Collection<Long> ids, Instant cutoff);

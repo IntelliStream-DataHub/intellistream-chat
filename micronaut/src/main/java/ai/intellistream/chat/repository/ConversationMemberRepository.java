@@ -40,10 +40,10 @@ public interface ConversationMemberRepository extends CrudRepository<Conversatio
 
     List<ConversationMember> findByUserId(Long userId);
 
-    @Query("INSERT INTO conversation_members (conversation_id, user_id, joined_at, notify_level) "
-            + "VALUES (:conversationId, :userId, :joinedAt, 'DEFAULT') "
+    @Query("INSERT INTO conversation_members (tenant_id, conversation_id, user_id, joined_at, notify_level) "
+            + "VALUES (:tenantId, :conversationId, :userId, :joinedAt, 'DEFAULT') "
             + "ON CONFLICT (conversation_id, user_id) DO NOTHING")
-    void insertMemberIgnore(Long conversationId, Long userId, Instant joinedAt);
+    void insertMemberIgnore(Long tenantId, Long conversationId, Long userId, Instant joinedAt);
 
     @Query("SELECT c.* FROM conversation_members cm JOIN conversations c ON c.id = cm.conversation_id "
             + "WHERE cm.user_id = :userId ORDER BY c.created_at DESC, c.id DESC")
@@ -51,6 +51,9 @@ public interface ConversationMemberRepository extends CrudRepository<Conversatio
 
     @Query("SELECT cm.conversation_id FROM conversation_members cm WHERE cm.user_id = :userId")
     List<Long> findConversationIdsForUser(Long userId);
+
+    @Query("SELECT cm.user_id FROM conversation_members cm WHERE cm.conversation_id = :conversationId")
+    List<Long> findUserIdsByConversationId(Long conversationId);
 
     @Query("SELECT cm.conversation_id AS id, cm.notify_level FROM conversation_members cm WHERE cm.user_id = :userId")
     List<NotifyLevelRow> findNotifyLevelsForUser(Long userId);

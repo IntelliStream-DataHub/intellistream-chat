@@ -25,7 +25,7 @@ import java.time.Instant;
 
 @MappedEntity("app_settings")
 public record AppSettings(
-        @Id Short id,
+        @Id @MappedProperty("tenant_id") Long tenantId,
         String title,
         @MappedProperty("logo_path") @Nullable String logoPath,
         @MappedProperty("logo_content_type") @Nullable String logoContentType,
@@ -35,7 +35,14 @@ public record AppSettings(
         @MappedProperty("allow_public_secrets") boolean allowPublicSecrets,
         @MappedProperty("updated_at") Instant updatedAt
 ) {
-    public static final short SINGLETON_ID = 1;
+
+    public static final String DEFAULT_TITLE = "IntelliStream Chat";
+
+    public static AppSettings createDefault(Long tenantId, @Nullable String title) {
+        String resolved = (title == null || title.isBlank()) ? DEFAULT_TITLE : title.trim();
+        return new AppSettings(tenantId, resolved, null, null, null,
+                true, ChannelCreationPolicy.EVERYONE, true, Instant.now());
+    }
 
     public boolean hasCustomLogo() {
         return logoPath != null && !logoPath.isBlank();

@@ -27,6 +27,7 @@ import java.time.Instant;
 @MappedEntity("conversation_members")
 public record ConversationMember(
         @Id @GeneratedValue(GeneratedValue.Type.IDENTITY) @Nullable Long id,
+        @MappedProperty("tenant_id") Long tenantId,
         @MappedProperty("conversation_id") Long conversationId,
         @MappedProperty("user_id") Long userId,
         @MappedProperty("joined_at") Instant joinedAt,
@@ -36,8 +37,8 @@ public record ConversationMember(
         @MappedProperty("last_email_message_at") @Nullable Instant lastEmailMessageAt
 ) {
 
-    public static ConversationMember createNew(Long conversationId, Long userId) {
-        return new ConversationMember(null, conversationId, userId, Instant.now(),
+    public static ConversationMember createNew(Long tenantId, Long conversationId, Long userId) {
+        return new ConversationMember(null, tenantId, conversationId, userId, Instant.now(),
                 null, NotificationLevel.DEFAULT, null, null);
     }
 

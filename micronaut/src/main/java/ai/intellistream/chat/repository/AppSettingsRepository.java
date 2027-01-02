@@ -22,11 +22,21 @@ import io.micronaut.data.jdbc.annotation.JdbcRepository;
 import io.micronaut.data.model.query.builder.sql.Dialect;
 import io.micronaut.data.repository.CrudRepository;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 
 @JdbcRepository(dialect = Dialect.POSTGRES)
-public interface AppSettingsRepository extends CrudRepository<AppSettings, Short> {
+public interface AppSettingsRepository extends CrudRepository<AppSettings, Long> {
 
-    @Query("SELECT * FROM app_settings WHERE id = :id FOR UPDATE")
-    Optional<AppSettings> findByIdForUpdate(Short id);
+    @Query("SELECT * FROM app_settings WHERE tenant_id = :tenantId FOR UPDATE")
+    Optional<AppSettings> findByTenantIdForUpdate(Long tenantId);
+
+    @Query("INSERT INTO app_settings (tenant_id, title, updated_at) "
+            + "VALUES (:tenantId, :title, :updatedAt) "
+            + "ON CONFLICT (tenant_id) DO NOTHING")
+    void insertIgnore(Long tenantId, String title, Instant updatedAt);
+
+    @Query("SELECT logo_path FROM app_settings WHERE logo_path IS NOT NULL")
+    List<String> findAllLogoPaths();
 }
