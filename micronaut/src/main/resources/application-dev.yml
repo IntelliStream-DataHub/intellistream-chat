@@ -1,0 +1,13 @@
+# Local development defaults — activate with MICRONAUT_ENVIRONMENTS=dev
+datasources:
+  default:
+    url: ${ICHAT_DB_URL:`jdbc:postgresql://localhost:5432/intellistream_chat`}
+    username: ${ICHAT_DB_USERNAME:ichat_role}
+    password: ${ICHAT_DB_PASSWORD:ichat_role}
+
+ichat:
+  assets:
+    unbundled: true
+  security:
+    keycloak:
+      issuer-uri: ${KEYCLOAK_ISSUER_URI:`http://localhost:8081/realms/ichat-realm`}

@@ -1437,6 +1437,7 @@ presenceMenu.init();
       { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
     const markPendingSend = (clientId, body) => {
+      flushLiveAppends();
       appendMessage({
         id: pendingIdFor(clientId),
         channelId: activeChannelId,
@@ -1483,10 +1484,11 @@ presenceMenu.init();
     };
 
     const resolvePendingSend = (clientId) => {
-      if (!clientId || !pendingSends.has(clientId)) return;
+      if (!clientId || !pendingSends.has(clientId)) return false;
       clearTimeout(pendingSends.get(clientId));
       pendingSends.delete(clientId);
       removeMessageDom(pendingIdFor(clientId));
+      return true;
     };
 
     const handleMessageEvent = (event) => {
@@ -1497,8 +1499,9 @@ presenceMenu.init();
       if (event.type.startsWith('channel-')) { applyChannelEvent(event); return; }
       if (event.type === 'created') {
         // Retire our placeholder before the real one is appended, so the two never coexist.
-        resolvePendingSend(event.clientId);
+        const retiredPlaceholder = resolvePendingSend(event.clientId);
         if (event.parentId) {
+          flushLiveAppends();
           appendThreadReply(event.message);
           bumpThreadIndicator(event.parentId, +1);
           // A reply counts toward the channel's unread now, so the read marker has to move for the
@@ -1531,7 +1534,12 @@ presenceMenu.init();
           // once they reach it (or click it), infiniteScrollDownDone flips and live appends
           // resume normally.
           if (!infiniteScrollDownDone) return;
-          appendMessage(event.message);
+          if (retiredPlaceholder) {
+            flushLiveAppends();
+            appendMessage(event.message);
+          } else {
+            enqueueLiveAppend(event.message);
+          }
           // Active channel is being read live — advance the read marker so navigating away
           // doesn't leave these messages counted as unread on next page load. Only when the
           // tab is actually in the foreground: a channel left open in a background tab must NOT
@@ -1552,19 +1560,23 @@ presenceMenu.init();
           }
         }
       } else if (event.type === 'updated') {
+        flushLiveAppends();
         replaceMessageDom(event.message);
       } else if (event.type === 'deleted') {
+        flushLiveAppends();
         removeMessageDom(event.id);
         if (event.parentId) bumpThreadIndicator(event.parentId, -1);
       } else if (event.type === 'link-preview') {
-      // The card for a message that contained a link, a moment after the message itself. Same
-      // narrow shape as poll-vote: id + one field, no MessageDto. Falls silently through if the
-      // message is not on screen (older than the loaded window, or in a thread panel that is
-      // closed) — the next load carries it on the DTO.
-      // Both copies, when the thread panel shows the same message as the feed.
-      const sel = 'li.message[data-id="' + CSS.escape(event.id) + '"]';
-      document.querySelectorAll(sel).forEach((li) => ChatKit.applyLinkPreview(li, event.linkPreview));
-    } else if (event.type === 'poll-vote') {
+        flushLiveAppends();
+        // The card for a message that contained a link, a moment after the message itself. Same
+        // narrow shape as poll-vote: id + one field, no MessageDto. Falls silently through if the
+        // message is not on screen (older than the loaded window, or in a thread panel that is
+        // closed) — the next load carries it on the DTO.
+        // Both copies, when the thread panel shows the same message as the feed.
+        const sel = 'li.message[data-id="' + CSS.escape(event.id) + '"]';
+        document.querySelectorAll(sel).forEach((li) => ChatKit.applyLinkPreview(li, event.linkPreview));
+      } else if (event.type === 'poll-vote') {
+        flushLiveAppends();
         applyPollUpdate(event.id, event.poll);
       }
     };
@@ -1659,7 +1671,10 @@ presenceMenu.init();
         });
         if (!res.ok) { alert('Message not sent — please try again.'); return false; }
         const dto = await res.json().catch(() => null);
-        if (dto) appendMessage(dto);
+        if (dto) {
+          flushLiveAppends();
+          appendMessage(dto);
+        }
         return true;
       } catch (err) {
         alert('Could not send: ' + (err?.message || err));
@@ -2113,6 +2128,44 @@ presenceMenu.init();
       stickToBottomThroughImageLoads(attached);
     }
   };
+
+  const liveAppendQueue = [];
+  let liveAppendRaf = 0;
+  let liveAppendTimer = 0;
+
+  const flushLiveAppends = () => {
+    if (liveAppendRaf) { cancelAnimationFrame(liveAppendRaf); liveAppendRaf = 0; }
+    if (liveAppendTimer) { clearTimeout(liveAppendTimer); liveAppendTimer = 0; }
+    if (!liveAppendQueue.length) return;
+    const batch = liveAppendQueue.splice(0, liveAppendQueue.length);
+    if (batch.length === 1) {
+      appendMessage(batch[0]);
+    } else {
+      appendMessages(batch);
+    }
+  };
+
+  /**
+   * Coalesce bursty live WebSocket arrivals into a single animation-frame DOM flush (1 DocumentFragment,
+   * 1 layout read, 1 scroll) instead of 2 forced reflows per incoming message. Background tabs flush on
+   * a 0ms timer because requestAnimationFrame is paused while hidden.
+   */
+  const enqueueLiveAppend = (msg) => {
+    if (!msg || !msg.id) return;
+    liveAppendQueue.push(msg);
+    if (liveAppendRaf || liveAppendTimer) return;
+    if (document.hidden) {
+      liveAppendTimer = setTimeout(flushLiveAppends, 0);
+    } else {
+      liveAppendRaf = requestAnimationFrame(flushLiveAppends);
+    }
+  };
+
+  // Flush on BOTH transitions (hidden and visible) so a rAF scheduled just before hiding never
+  // stalls the queue while the tab is backgrounded, and returning to the tab paints immediately.
+  document.addEventListener('visibilitychange', () => {
+    if (liveAppendQueue.length) flushLiveAppends();
+  });
 
   /**
    * @return the appended <li>, or undefined when the message was a duplicate

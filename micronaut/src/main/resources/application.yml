@@ -1,0 +1,305 @@
+micronaut:
+  application:
+    name: intellistream-chat
+  serde:
+    serialization:
+      # Match Spring Boot Jackson's default (serialize empty lists as [] rather than omitting them).
+      inclusion: ALWAYS
+      # Micronaut Serde 3 source-generated serializers inline encoder.encodeLong() for boxed Long
+      # fields and bypass custom Serializer<Long> beans; fall back to introspection-backed
+      # ObjectSerializer so LongIdSerializer consistently encodes boxed Long IDs as JSON strings.
+      disable-generated-serializer: true
+  server:
+    host: ${SERVER_ADDRESS:127.0.0.1}
+    port: ${SERVER_PORT:8080}
+    idle-timeout: 75s
+    max-request-size: ${ICHAT_MAX_REQUEST_SIZE:10737418240}
+    max-request-buffer-size: 10MB
+    host-resolution:
+      protocol-header: X-Forwarded-Proto
+      host-header: X-Forwarded-Host
+      port-header: X-Forwarded-Port
+      port-in-host: true
+    netty:
+      max-initial-line-length: 8192
+      max-header-size: 16384
+      max-chunk-size: 65536
+  executors:
+    io:
+      type: THREAD_PER_TASK
+      virtual: true
+    blocking:
+      type: THREAD_PER_TASK
+      virtual: true
+  router:
+    static-resources:
+      default:
+        enabled: true
+        mapping: /**
+        paths: classpath:static
+  session:
+    max-inactive-interval: 8h
+    http:
+      cookie-same-site: Strict
+      cookie-http-only: true
+  security:
+    enabled: true
+    authentication: session
+    intercept-url-map:
+      - pattern: /
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /actuator/health
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /login
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /login/oauth2/**
+        access:
+          - isAnonymous()
+      - pattern: /logout
+        http-method: POST
+        access:
+          - isAnonymous()
+      - pattern: /oauth2/**
+        access:
+          - isAnonymous()
+      - pattern: /js/**
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /css/**
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /img/**
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /fonts/**
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /branding/logo
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /api/session
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /api-docs
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /openapi.yaml
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /s/*
+        http-method: GET
+        access:
+          - isAnonymous()
+      - pattern: /api/secrets/*/status
+        http-method: POST
+        access:
+          - isAnonymous()
+      - pattern: /api/secrets/*/open
+        http-method: POST
+        access:
+          - isAnonymous()
+    redirect:
+      login-success: /channels
+      login-failure: /?login=failed
+      unauthorized:
+        enabled: true
+        url: /oauth2/authorization/keycloak
+      forbidden:
+        enabled: false
+      prior-to-login: true
+    endpoints:
+      login:
+        enabled: false
+      logout:
+        enabled: false
+    oauth2:
+      enabled: ${ICHAT_OIDC_ENABLED:true}
+      login-uri: /oauth2/authorization{/provider}
+      callback-uri: /login/oauth2/code{/provider}
+      openid:
+        end-session:
+          redirect-uri: /
+      clients:
+        keycloak:
+          client-id: ${ichat.security.keycloak.client-id}
+          client-secret: ${KEYCLOAK_CLIENT_SECRET:}
+          scopes:
+            - openid
+            - profile
+            - email
+          openid:
+            fetch-configuration: false
+            issuer: ${ichat.security.keycloak.issuer-uri}
+            issuer-identifier: ${ichat.security.keycloak.issuer-uri}
+            jwks-uri: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/certs
+            authorization:
+              url: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/auth
+            token:
+              url: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/token
+            end-session:
+              enabled: true
+              url: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/logout
+    token:
+      jwt:
+        signatures:
+          jwks:
+            keycloak:
+              url: ${ichat.security.keycloak.issuer-uri}/protocol/openid-connect/certs
+  views:
+    thymeleaf:
+      enabled: true
+      cacheable: ${ICHAT_THYMELEAF_CACHE:true}
+
+datasources:
+  default:
+    url: ${ICHAT_DB_URL:`jdbc:postgresql://localhost:5432/intellistream_chat`}
+    username: ${ICHAT_DB_USERNAME:ichat_role}
+    password: ${ICHAT_DB_PASSWORD:ichat_role}
+    driver-class-name: org.postgresql.Driver
+    dialect: POSTGRES
+    pool-name: ${ICHAT_DB_POOL_NAME:ichat-writer}
+    maximum-pool-size: ${ICHAT_DB_POOL_SIZE:20}
+    minimum-idle: ${ICHAT_DB_MIN_IDLE:2}
+    data-source-properties:
+      reWriteBatchedInserts: true
+
+flyway:
+  datasources:
+    default:
+      enabled: true
+      locations:
+        - classpath:db/migration
+
+endpoints:
+  all:
+    enabled: false
+
+ichat:
+  assets:
+    unbundled: ${ICHAT_ASSETS_UNBUNDLED:false}
+  datasource:
+    replica:
+      enabled: ${ICHAT_DB_REPLICA_ENABLED:false}
+      url: ${ICHAT_DB_REPLICA_URL:}
+      username: ${ICHAT_DB_REPLICA_USERNAME:}
+      password: ${ICHAT_DB_REPLICA_PASSWORD:}
+  vault:
+    enabled: ${ICHAT_VAULT_ENABLED:false}
+    uri: ${ICHAT_VAULT_URI:}
+    path: ${ICHAT_VAULT_PATH:intellistream-chat}
+    token: ${ICHAT_VAULT_TOKEN:}
+    role-id: ${ICHAT_VAULT_ROLE_ID:}
+    role-id-file: ${ICHAT_VAULT_ROLE_ID_FILE:}
+    secret-id: ${ICHAT_VAULT_SECRET_ID:}
+    secret-id-file: ${ICHAT_VAULT_SECRET_ID_FILE:}
+    approle-path: ${ICHAT_VAULT_APPROLE_PATH:approle}
+  security:
+    keycloak:
+      client-id: ${KEYCLOAK_CLIENT_ID:ichat-client}
+      issuer-uri: ${KEYCLOAK_ISSUER_URI:`http://localhost:8081/realms/ichat-realm`}
+    jwt:
+      accepted-clients: ${ICHAT_JWT_ACCEPTED_CLIENTS:${ichat.security.keycloak.client-id}}
+  api-keys:
+    enabled: ${ICHAT_API_KEYS_ENABLED:true}
+    max-active-per-user: ${ICHAT_API_KEYS_MAX_ACTIVE_PER_USER:10}
+  attachments:
+    dir: ${ICHAT_ATTACHMENTS_DIR:./data/attachments}
+    user-quota-bytes: ${ICHAT_USER_QUOTA_BYTES:2147483648}
+    min-free-bytes: ${ICHAT_MIN_FREE_BYTES:67108864}
+  avatars:
+    dir: ${ICHAT_AVATARS_DIR:./data/avatars}
+  branding:
+    dir: ${ICHAT_BRANDING_DIR:./data/branding}
+  search:
+    lucene-dir: ${ICHAT_SEARCH_LUCENE_DIR:./data/lucene}
+    ram-buffer-mb: ${ICHAT_SEARCH_RAM_BUFFER_MB:32}
+  link-previews:
+    enabled: ${ICHAT_LINK_PREVIEWS_ENABLED:true}
+    dir: ${ICHAT_LINK_PREVIEWS_DIR:./data/link-previews}
+    max-html-bytes: ${ICHAT_LINK_PREVIEWS_MAX_HTML_BYTES:10485760}
+    max-image-bytes: ${ICHAT_LINK_PREVIEWS_MAX_IMAGE_BYTES:3145728}
+    timeout: ${ICHAT_LINK_PREVIEWS_TIMEOUT:6s}
+    refresh-after: ${ICHAT_LINK_PREVIEWS_REFRESH_AFTER:7d}
+    retry-failed-after: ${ICHAT_LINK_PREVIEWS_RETRY_FAILED_AFTER:1h}
+    retention: ${ICHAT_LINK_PREVIEWS_RETENTION:180d}
+    threads: ${ICHAT_LINK_PREVIEWS_THREADS:2}
+    queue-capacity: ${ICHAT_LINK_PREVIEWS_QUEUE_CAPACITY:500}
+  default-zone: ${ICHAT_DEFAULT_ZONE:}
+  moderation:
+    retention-days: ${ICHAT_RETENTION_DAYS:30}
+    purge-enabled: ${ICHAT_PURGE_ENABLED:true}
+    purge-interval-ms: ${ICHAT_PURGE_INTERVAL_MS:3600000}
+    purge-batch-size: ${ICHAT_PURGE_BATCH_SIZE:500}
+    purge-max-batches: ${ICHAT_PURGE_MAX_BATCHES:200}
+    keycloak-writethrough:
+      enabled: ${ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_ENABLED:false}
+      server-url: ${ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_SERVER_URL:}
+      timeout-millis: ${ICHAT_MODERATION_KEYCLOAK_WRITETHROUGH_TIMEOUT_MILLIS:5000}
+  cleanup:
+    enabled: ${ICHAT_CLEANUP_ENABLED:true}
+    dry-run: ${ICHAT_CLEANUP_DRY_RUN:true}
+    grace: ${ICHAT_CLEANUP_GRACE:24h}
+  secrets:
+    max-plaintext-bytes: ${ICHAT_SECRETS_MAX_PLAINTEXT_BYTES:16384}
+    max-waiting-per-user: ${ICHAT_SECRETS_MAX_WAITING_PER_USER:50}
+    display-seconds: ${ICHAT_SECRETS_DISPLAY_SECONDS:300}
+    lifetimes: ${ICHAT_SECRETS_LIFETIMES:1h,1d,7d}
+    default-lifetime: ${ICHAT_SECRETS_DEFAULT_LIFETIME:1d}
+    retention: ${ICHAT_SECRETS_RETENTION:30d}
+    sweep-ms: ${ICHAT_SECRETS_SWEEP_MS:300000}
+  calls:
+    enabled: ${ICHAT_CALLS_ENABLED:true}
+    turn-urls: ${ICHAT_TURN_URLS:}
+    turn-secret: ${ICHAT_TURN_SECRET:}
+    stun-urls: ${ICHAT_STUN_URLS:}
+    credential-ttl: ${ICHAT_TURN_CREDENTIAL_TTL:10m}
+    force-relay: ${ICHAT_CALLS_FORCE_RELAY:true}
+    video: ${ICHAT_CALLS_VIDEO:true}
+    ring-timeout: ${ICHAT_CALLS_RING_TIMEOUT:45s}
+  mail:
+    enabled: ${ICHAT_MAIL_ENABLED:false}
+    host: ${ICHAT_MAIL_HOST:}
+    port: ${ICHAT_MAIL_PORT:587}
+    username: ${ICHAT_MAIL_USERNAME:}
+    password: ${ICHAT_MAIL_PASSWORD:}
+    security: ${ICHAT_MAIL_SECURITY:STARTTLS}
+    ssl-trust: ${ICHAT_MAIL_SSL_TRUST:}
+    from: ${ICHAT_MAIL_FROM:}
+    from-name: ${ICHAT_MAIL_FROM_NAME:}
+    subject: ${ICHAT_MAIL_SUBJECT:}
+    base-url: ${ICHAT_MAIL_BASE_URL:}
+    require-verified-email: ${ICHAT_MAIL_REQUIRE_VERIFIED_EMAIL:true}
+    default-unread-delay-minutes: ${ICHAT_MAIL_DEFAULT_UNREAD_DELAY_MINUTES:15}
+    default-repeat-delay-minutes: ${ICHAT_MAIL_DEFAULT_REPEAT_DELAY_MINUTES:120}
+    max-snippets: ${ICHAT_MAIL_MAX_SNIPPETS:5}
+    poll-ms: ${ICHAT_MAIL_POLL_MS:60000}
+    scheduler-enabled: ${ICHAT_MAIL_SCHEDULER_ENABLED:true}
+    batch-size: ${ICHAT_MAIL_BATCH_SIZE:100}
+    max-lookback-hours: ${ICHAT_MAIL_MAX_LOOKBACK_HOURS:48}
+    connect-timeout-ms: ${ICHAT_MAIL_CONNECT_TIMEOUT_MS:10000}
+    read-timeout-ms: ${ICHAT_MAIL_READ_TIMEOUT_MS:10000}
+    write-timeout-ms: ${ICHAT_MAIL_WRITE_TIMEOUT_MS:10000}
+  mcp:
+    enabled: ${ICHAT_MCP_ENABLED:true}
+  api-docs:
+    enabled: ${ICHAT_API_DOCS_ENABLED:true}
+  identity:
+    link-by-verified-email: ${ICHAT_IDENTITY_LINK_BY_VERIFIED_EMAIL:true}
+  ratelimit:
+    enabled: ${ICHAT_RATELIMIT_ENABLED:true}
+  write-behind:
+    enabled: ${ICHAT_WRITE_BEHIND_ENABLED:true}

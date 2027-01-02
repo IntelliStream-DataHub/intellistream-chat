@@ -80,8 +80,10 @@
     // data-presence-kind drives the dot's color variant (CSS selects on the value).
     // ACTIVE → green, AWAY → yellow, DND → red, OFFLINE → gray (or hidden by CSS).
     if (dto.kind) {
-      el.setAttribute('data-presence-kind', dto.kind);
-    } else {
+      if (el.getAttribute('data-presence-kind') !== dto.kind) {
+        el.setAttribute('data-presence-kind', dto.kind);
+      }
+    } else if (el.hasAttribute('data-presence-kind')) {
       el.removeAttribute('data-presence-kind');
     }
     // Status emoji overlay — only on the avatar elements themselves; reactions / mention
@@ -95,9 +97,13 @@
         badge.className = 'avatar-status-emoji';
         el.appendChild(badge);
       }
-      badge.textContent = dto.statusEmoji;
+      if (badge.textContent !== dto.statusEmoji) {
+        badge.textContent = dto.statusEmoji;
+      }
       const tooltip = dto.statusText ? dto.statusEmoji + ' ' + dto.statusText : dto.statusEmoji;
-      badge.title = tooltip;
+      if (badge.title !== tooltip) {
+        badge.title = tooltip;
+      }
       el.classList.add('has-status-emoji');
     } else if (badge) {
       badge.remove();
@@ -112,20 +118,32 @@
     document.querySelectorAll(sel).forEach((el) => applyToElement(el, dto));
   }
 
+  /** Apply multiple changed presence DTOs in ONE DOM scan instead of N full-document queries. */
+  function applyBatchEverywhere(changedByUsername) {
+    if (changedByUsername.size === 1) {
+      for (const [username, dto] of changedByUsername) applyEverywhere(username, dto);
+      return;
+    }
+    document.querySelectorAll('[data-author]').forEach((el) => {
+      const u = el.getAttribute('data-author');
+      const dto = u && changedByUsername.get(u);
+      if (dto) applyToElement(el, dto);
+    });
+  }
+
   /** Everything about a user that the DOM shows, so an unchanged sweep can be skipped. */
   function paintKey(dto) {
     return [dto.kind, dto.online, dto.statusEmoji, dto.statusText, dto.busy].join('\u0001');
   }
 
   function update(dto, opts) {
-    if (!dto || !dto.username) return;
-    // A periodic sweep re-reports the same state for everyone almost every time. Writing it anyway
-    // meant a querySelectorAll per user plus class and attribute writes on every avatar on the
-    // page, once a minute, for no visible change.
+    if (!dto || !dto.username) return false;
+    // A periodic sweep or reconnect broadcast often re-reports the same state. Skipping unchanged
+    // entries avoids unnecessary querySelectorAll sweeps and class/attribute writes.
     const previous = state.get(dto.username);
     const unchanged = previous && paintKey(previous) === paintKey(dto);
     state.set(dto.username, dto);
-    if (unchanged && opts && opts.skipUnchanged) return;
+    if (unchanged && opts && opts.skipUnchanged) return false;
     if (myUsername && dto.username.toLowerCase() === myUsername.toLowerCase()) {
       selfState = dto;
       // Hoisted onto <html> so the stylesheet can react to your own state without a second
@@ -133,10 +151,27 @@
       // status emoji has taken the corner the presence dot normally occupies.
       document.documentElement.setAttribute('data-self-presence', dto.kind || 'ACTIVE');
     }
-    applyEverywhere(dto.username, dto);
+    if (!opts || !opts.deferDom) {
+      applyEverywhere(dto.username, dto);
+    }
     listeners.forEach((cb) => {
       try { cb(dto.username, dto); } catch (e) { /* listener errors must not break the bus */ }
     });
+    return true;
+  }
+
+  function updateBatch(list, opts) {
+    if (!Array.isArray(list) || !list.length) return;
+    const changed = new Map();
+    const batchOpts = Object.assign({}, opts, { deferDom: true });
+    for (const dto of list) {
+      if (update(dto, batchOpts)) {
+        changed.set(dto.username, dto);
+      }
+    }
+    if (changed.size > 0) {
+      applyBatchEverywhere(changed);
+    }
   }
 
   async function refreshAll() {
@@ -148,7 +183,7 @@
       const res = await fetch(url, { headers: csrfHeader(), credentials: 'same-origin' });
       if (!res.ok) return;
       const list = await res.json();
-      list.forEach((dto) => update(dto, { skipUnchanged: true }));
+      updateBatch(list, { skipUnchanged: true });
     } catch (e) {
       // Network blip — try again next refresh cycle.
     }
@@ -243,9 +278,9 @@
         // Accept both single PresenceDto objects and coalesced batches from PresenceBroadcaster.
         const payload = JSON.parse(frame.body);
         if (Array.isArray(payload)) {
-          payload.forEach((dto) => update(dto));
+          updateBatch(payload, { skipUnchanged: true });
         } else {
-          update(payload);
+          update(payload, { skipUnchanged: true });
         }
       } catch (e) {
         // Ignore malformed frames.

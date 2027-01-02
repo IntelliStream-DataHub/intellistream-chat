@@ -1,0 +1,169 @@
+/*
+ * Copyright 2026 IntelliStream AS
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package ai.intellistream.chat.service;
+
+import ai.intellistream.chat.domain.ApiKey;
+import ai.intellistream.chat.domain.User;
+import ai.intellistream.chat.repository.ApiKeyRepository;
+import ai.intellistream.chat.repository.UserRepository;
+import ai.intellistream.chat.security.PublicBadRequestException;
+import ai.intellistream.chat.security.ResourceNotFoundException;
+import io.micronaut.context.annotation.Value;
+import io.micronaut.transaction.annotation.Transactional;
+import jakarta.inject.Singleton;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+/**
+ * Personal API keys ({@code ichat_} prefix, 256 bits CSPRNG entropy, stored only as SHA-256 hex).
+ * Creation locks the owning {@code users} row {@code FOR UPDATE} so concurrent requests cannot
+ * bypass {@code maxActivePerUser}.
+ */
+@Singleton
+public class ApiKeyService {
+
+    public static final String TOKEN_PREFIX = "ichat_";
+    public static final Set<Integer> ALLOWED_DAYS = Set.of(1, 7, 30);
+    private static final int ENTROPY_BYTES = 32;
+    private static final int PREFIX_LEN = 12;
+    // 32 random bytes base64url without padding = 43 characters.
+    private static final Pattern TOKEN_PATTERN = Pattern.compile("^ichat_[A-Za-z0-9_-]{43}$");
+
+    private static final SecureRandom RNG = new SecureRandom();
+    private static final Base64.Encoder B64_URL = Base64.getUrlEncoder().withoutPadding();
+    private static final HexFormat HEX = HexFormat.of();
+
+    public record CreatedKey(ApiKey key, String rawToken) {}
+
+    public sealed interface VerifyResult {
+        record Valid(ApiKey key, User owner) implements VerifyResult {}
+        record Suspended(User owner) implements VerifyResult {}
+        enum Invalid implements VerifyResult { INSTANCE }
+    }
+
+    private final ApiKeyRepository keys;
+    private final UserRepository users;
+    private final boolean enabled;
+    private final int maxActivePerUser;
+
+    public ApiKeyService(ApiKeyRepository keys,
+                         UserRepository users,
+                         @Value("${ichat.api-keys.enabled:true}") boolean enabled,
+                         @Value("${ichat.api-keys.max-active-per-user:10}") int maxActivePerUser) {
+        this.keys = keys;
+        this.users = users;
+        this.enabled = enabled;
+        this.maxActivePerUser = maxActivePerUser;
+    }
+
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    public static boolean looksLikeApiKey(String rawToken) {
+        return rawToken != null && TOKEN_PATTERN.matcher(rawToken).matches();
+    }
+
+    @Transactional
+    public CreatedKey create(Long userId, String rawName, int lifetimeDays) {
+        if (!enabled) {
+            throw new PublicBadRequestException("Personal API keys are disabled");
+        }
+        String name = rawName == null ? "" : rawName.trim();
+        if (name.isEmpty() || name.length() > 80) {
+            throw new PublicBadRequestException("API key name must be 1–80 characters");
+        }
+        if (!ALLOWED_DAYS.contains(lifetimeDays)) {
+            throw new PublicBadRequestException("API key lifetime must be 1, 7, or 30 days");
+        }
+        users.findByIdForUpdate(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + userId));
+        Instant now = Instant.now();
+        if (keys.countActiveByUserId(userId, now) >= maxActivePerUser) {
+            throw new PublicBadRequestException("Maximum active API keys reached (" + maxActivePerUser + ")");
+        }
+        byte[] entropy = new byte[ENTROPY_BYTES];
+        RNG.nextBytes(entropy);
+        String token = TOKEN_PREFIX + B64_URL.encodeToString(entropy);
+        String prefix = token.substring(0, Math.min(PREFIX_LEN, token.length()));
+        String hash = sha256Hex(token);
+        var saved = keys.save(ApiKey.createNew(userId, name, prefix, hash, now.plus(Duration.ofDays(lifetimeDays))));
+        return new CreatedKey(saved, token);
+    }
+
+    @Transactional
+    public VerifyResult verify(String rawToken) {
+        if (!enabled || !looksLikeApiKey(rawToken)) {
+            return VerifyResult.Invalid.INSTANCE;
+        }
+        var found = keys.findByKeyHash(sha256Hex(rawToken));
+        if (found.isEmpty()) {
+            return VerifyResult.Invalid.INSTANCE;
+        }
+        var key = found.get();
+        Instant now = Instant.now();
+        if (!key.isActiveAt(now)) {
+            return VerifyResult.Invalid.INSTANCE;
+        }
+        var owner = users.findById(key.userId()).orElse(null);
+        if (owner == null) {
+            return VerifyResult.Invalid.INSTANCE;
+        }
+        if (owner.isSuspended()) {
+            return new VerifyResult.Suspended(owner);
+        }
+        if (key.lastUsedAt() == null || key.lastUsedAt().isBefore(now.minusSeconds(60))) {
+            keys.touchLastUsed(key.id(), now);
+        }
+        return new VerifyResult.Valid(key, owner);
+    }
+
+    public List<ApiKey> listForUser(Long userId) {
+        return keys.findByUserIdOrderByCreatedAtDesc(userId);
+    }
+
+    @Transactional
+    public void revoke(Long userId, Long keyId) {
+        if (keys.revoke(keyId, userId, Instant.now()) == 0) {
+            throw new ResourceNotFoundException("API key not found: " + keyId);
+        }
+    }
+
+    @Transactional
+    public long revokeAllForUser(Long userId) {
+        return keys.revokeAllForUser(userId, Instant.now());
+    }
+
+    public static String sha256Hex(String value) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HEX.formatHex(md.digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+}
