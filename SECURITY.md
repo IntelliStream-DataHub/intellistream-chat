@@ -40,14 +40,27 @@ getting fixes. Run a current 1.0.x build.
 Several controls are the deploying operator's responsibility — the defaults are safe for local
 development but **must** be changed before exposing an instance:
 
-- **Rotate the bundled Keycloak client secret.** `keycloak/realm.json` ships a well-known
-  dev secret. Regenerate it in Keycloak and supply the new value via `KEYCLOAK_CLIENT_SECRET`
-  (the app fails fast if it's unset in the `prod` profile).
-- **Remove the demo users and demo organizations.** `keycloak/realm.json` seeds four demo
-  accounts — `alice` (admin in `acme`, member in `globex`), `bob` (member in `acme`), `carol`
-  (admin in `globex`), and `outsider` (0 organizations, fail-closed demo) — plus the `acme` and
-  `globex` demo organizations. Delete all four demo users, remove the demo organizations, and
-  disable or replace the `admin/admin` Keycloak bootstrap account before exposing an instance.
+- **Harden `keycloak/realm.json` dev defaults before exposing an instance.** The bundled realm is
+  a local quickstart and intentionally ships permissive defaults that **must** be tightened in
+  production:
+  - **Rotate the client secret:** `keycloak/realm.json` ships a well-known dev secret. Regenerate
+    it in Keycloak and supply the new value via `KEYCLOAK_CLIENT_SECRET` (the app fails fast at
+    startup when OAuth2 is enabled and the secret is unset).
+  - **Lock down `redirectUris` and `webOrigins`:** Replace the wildcard `http://localhost:8080/*`
+    / `http://127.0.0.1:8080/*` redirect URIs with exact HTTPS endpoints
+    (`https://<your-host>/login/oauth2/code/keycloak` and `https://<your-host>/`) and set
+    `webOrigins` to `https://<your-host>`.
+  - **Require email verification & tighten registration:** Set `verifyEmail: true` (with SMTP
+    configured in Keycloak) and disable `registrationAllowed` unless you intentionally run open
+    self-registration with CAPTCHA and password policies.
+  - **Disable ROPC (`directAccessGrantsEnabled: false`):** Turn off Direct Access Grants on
+    `ichat-client` in production; interactive logins use Authorization Code flow and programmatic
+    clients should use personal API keys or dedicated confidential clients.
+  - **Remove the demo users, demo organizations, and bootstrap admin:** `keycloak/realm.json` seeds
+    four demo accounts — `alice` (admin in `acme`, member in `globex`), `bob` (member in `acme`),
+    `carol` (admin in `globex`), and `outsider` (0 organizations, fail-closed demo) — plus the
+    `acme` and `globex` demo organizations. Delete all four demo users, remove the demo
+    organizations, and disable or replace the `admin/admin` Keycloak bootstrap account.
 - **Terminate TLS in front of the app** and keep it bound to loopback (`SERVER_ADDRESS=127.0.0.1`)
   behind the proxy — see [`frontend.md`](frontend.md). The app trusts `X-Forwarded-*` from its upstream.
 - **Set a concrete upload body cap** at the edge (`client_max_body_size`) — workspace admins have

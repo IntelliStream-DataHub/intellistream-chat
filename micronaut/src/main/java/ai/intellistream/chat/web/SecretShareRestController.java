@@ -63,6 +63,14 @@ import java.util.regex.Pattern;
 /**
  * One-time secrets REST API. Creator endpoints require authentication; {@code status} and
  * {@code open} are anonymous + CSRF-exempt and authenticate via the link's 32-byte verifier.
+ *
+ * <p><strong>Netty {@code StreamingNettyByteBody} discard ordering:</strong> {@code status} and
+ * {@code open} accept {@link ServerHttpRequest} and read the raw body manually so oversized payloads
+ * are rejected before buffering. Micronaut's {@code StreamingNettyByteBody} retains off-heap Netty
+ * buffers until either consumed via {@code toInputStream()} or explicitly released via
+ * {@code allowDiscard()}; every early exit (rate-limit/auth failure before {@link #readVerifier},
+ * or oversized {@code Content-Length}) must call {@code allowDiscard()} to avoid direct-memory
+ * leaks and stalled HTTP/1.1 keep-alive connections.
  */
 @Controller("/api/secrets")
 @ExecuteOn(TaskExecutors.BLOCKING)
@@ -140,6 +148,8 @@ public class SecretShareRestController {
                 requireAnonymousBudget(request);
             }
         } catch (RuntimeException ex) {
+            // Must release StreamingNettyByteBody before throwing; otherwise Netty holds the
+            // unread request body buffer and stalls the keep-alive connection.
             request.byteBody().allowDiscard();
             throw ex;
         }
@@ -172,6 +182,7 @@ public class SecretShareRestController {
                 requireAnonymousBudget(request);
             }
         } catch (RuntimeException ex) {
+            // Must release StreamingNettyByteBody before throwing (same Netty buffer contract as status()).
             request.byteBody().allowDiscard();
             throw ex;
         }
@@ -215,6 +226,12 @@ public class SecretShareRestController {
                 .body(body);
     }
 
+    /**
+     * Reads at most {@value #MAX_VERIFIER_BODY_BYTES} bytes from the streaming request body and
+     * extracts the 43-character base64url verifier. Declares {@code allowDiscard()} immediately
+     * when {@code Content-Length} exceeds the cap so oversized bodies are drained/released without
+     * allocating an input stream.
+     */
     static @Nullable String readVerifier(ServerHttpRequest<?> request) {
         var byteBody = request.byteBody();
         long declared = byteBody.expectedLength().orElse(request.getContentLength());

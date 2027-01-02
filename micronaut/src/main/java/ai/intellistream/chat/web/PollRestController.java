@@ -119,7 +119,7 @@ public class PollRestController {
     private record LoadedPoll(Poll poll, Channel channel) {}
 
     private LoadedPoll loadPollWithChannel(long tenantId, Long pollId) {
-        var poll = pollRepository.findById(pollId)
+        var poll = pollRepository.findByIdAndTenantId(pollId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("Poll not found: " + pollId));
         var msg = messageRepository.findLiveByIdAndTenantId(poll.messageId(), tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("Poll not found: " + pollId));

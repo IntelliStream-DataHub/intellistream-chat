@@ -54,6 +54,11 @@ import java.util.List;
 /**
  * Multi-tenant workspace picker ({@code GET /workspaces}), active-workspace switcher
  * ({@code POST /workspaces/switch}), and 0-organization empty state ({@code GET /no-workspace}).
+ *
+ * <p><strong>Reachability when suspended:</strong> Both {@code SuspensionEnforcementFilter} and
+ * {@link #workspaces} intentionally keep {@code /workspaces} reachable even when the user is
+ * suspended in their currently selected organization, so they can switch to another organization
+ * where they remain active rather than being trapped behind a workspace-local ban.
  */
 @Controller
 @Secured(SecurityRule.IS_AUTHENTICATED)
@@ -178,6 +183,16 @@ public class WorkspaceController {
         return response;
     }
 
+    /**
+     * Validates a saved post-login URI before redirecting after workspace selection:
+     * <ul>
+     *   <li>Enforces same-origin relative path via {@link SameOriginPriorToLoginPersistence}
+     *       to block open redirects (cross-origin, scheme-relative {@code //}, or backslash tricks).</li>
+     *   <li>Drops {@code /workspaces*} and {@code /no-workspace} to prevent redirect loops.</li>
+     *   <li>Drops {@code /admin*} when the selected workspace does not grant {@code tenantAdmin}
+     *       so switching from an admin org to a member org lands cleanly on {@code /channels}.</li>
+     * </ul>
+     */
     private static @Nullable String safePostSwitchTarget(URI uri, TenantSummary selected) {
         String safe = SameOriginPriorToLoginPersistence.sameOriginTarget(uri);
         if (safe == null) {

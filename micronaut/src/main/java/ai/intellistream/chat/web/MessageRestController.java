@@ -260,9 +260,10 @@ public class MessageRestController {
         var attachments = attachmentHook.findForChannelMessage(message.id());
         var reactions = reactionService.groupingsFor(message.id(), viewer);
         var poll = extras.pollFor(message.id(), viewer);
+        long replyCount = message.isThreadReply() ? 0L : messageService.threadReplyCount(message.id());
         var dto = extras.decorateChannelMessage(viewer.tenantId(), MessageDto.from(
                 message, author, markdown.render(viewer.tenantId(), message.bodyMarkdown()),
-                attachments, reactions, 0L, List.of(), poll, null));
+                attachments, reactions, replyCount, List.of(), poll, null));
         wsHub.broadcast("/topic/channels/" + dto.channelId(), MessageEvent.updated(dto));
         return dto;
     }

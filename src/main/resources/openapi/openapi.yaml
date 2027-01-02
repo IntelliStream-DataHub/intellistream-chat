@@ -44,7 +44,7 @@ info:
       |---|---|---|
       | `400 Bad Request` | `tenant_required` | Caller belongs to 2+ organizations and no workspace was selected (pass `X-Tenant: <slug>` or switch workspaces). |
       | `403 Forbidden` | `no_organization` | Authenticated caller belongs to zero enabled Keycloak organizations (fails closed). |
-      | `403 Forbidden` | `tenant_access_denied` | Requested `X-Tenant` workspace does not exist, is inactive, or the caller is not a member. |
+      | `403 Forbidden` | `tenant_access_denied` | Requested `X-Tenant` header or custom-domain (`Host` / `X-Forwarded-Host`) workspace does not exist, is inactive, or the caller is not a member. |
       | `403 Forbidden` | `tenant_mismatch` | Personal API key was presented with a conflicting `X-Tenant` header. |
       | `403 Forbidden` | `tenant_disabled` | Personal API key belongs to a workspace deactivated between authentication and tenant resolution (keys for already-inactive workspaces normally return `401 Unauthorized`). |
       | `409 Conflict` | `tenant_switched` | Browser session's active workspace changed in another tab; reload before retrying (`activeTenant` names the current workspace). |
@@ -255,7 +255,7 @@ paths:
           content:
             application/json:
               schema:
-                oneOf:
+                anyOf:
                   - $ref: '#/components/schemas/JsonRpcResponse'
                   - $ref: '#/components/schemas/ErrorEnvelope'
         '401':
@@ -3478,7 +3478,7 @@ components:
       required: false
       description: |
         Optional target workspace slug for multi-tenant deployments (e.g. `acme`).
-        - **Multi-org Bearer JWT (`scope=organization:*`):** Required unless the request targets a tenant's custom domain (`Host` / `X-Forwarded-Host`) or the token contains exactly one organization (`scope=organization:<alias>`). Missing with 2+ orgs → `400 tenant_required`; unknown/unauthorized org → `403 tenant_access_denied`.
+        - **Multi-org Bearer JWT (`scope=organization:*`):** Required unless the request targets a tenant's custom domain (`Host` / `X-Forwarded-Host`) or the token contains exactly one organization (`scope=organization:<alias>`). Missing with 2+ orgs → `400 tenant_required`; unknown/unauthorized `X-Tenant` or custom-domain (`Host` / `X-Forwarded-Host`) workspace → `403 tenant_access_denied`.
         - **Personal API Key (`ichat_...`):** Optional; keys are strictly bound to one workspace and a conflicting `X-Tenant` value returns `403 tenant_mismatch`.
         - **Browser OIDC session:** Attached automatically by web clients as a stale-tab guard; mismatches against the session's active workspace return `409 tenant_switched`.
       schema:

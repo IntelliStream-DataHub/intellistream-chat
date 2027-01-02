@@ -19,7 +19,7 @@
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
     <meta name="theme-color" content="#1e325c"/>
-    <title th:text="'Files in #' + ${channel.name} + ' · ' + ${appTitle}">Files · IntelliStream Chat</title>
+    <title th:text="${canRead ? 'Files in #' + channel.name + ' · ' + appTitle : 'Files · ' + appTitle}">Files · IntelliStream Chat</title>
     <link rel="icon" th:href="${brandingLogoUrl != null ? brandingLogoUrl : appFaviconUrl}"/>
     <link rel="preload" href="/fonts/figtree-latin.woff2?v=1" as="font" type="font/woff2" crossorigin/>
     <th:block th:replace="~{fragments/assets :: css('app')}"/>
@@ -46,8 +46,9 @@
     </div>
     <div class="topbar-center"></div>
     <div class="topbar-right">
-        <a th:href="@{'/channels/' + ${channel.id}}" class="link-btn"
+        <a th:if="${canRead}" th:href="@{'/channels/' + ${channel.id}}" class="link-btn"
            th:text="'Back to #' + ${channel.name}">Back to #general</a>
+        <a th:unless="${canRead}" th:href="@{/channels}" class="link-btn">Back to channels</a>
         <span class="me">
             <span class="avatar" th:data-author="${me.username}">
                 <img th:if="${me.hasAvatar()}" class="avatar-image" alt=""
@@ -64,16 +65,12 @@
 
 <main class="files-content">
     <div class="files-wrap">
-        <h1>Files in <span th:text="'#' + ${channel.name}">#general</span></h1>
+        <h1 th:if="${canRead}">Files in <span th:text="'#' + ${channel.name}">#general</span></h1>
 
-        <!--/* Not a member of a private channel. The same answer /channels/{id} gives, and it says
-               the same thing: the channel's name is already visible from the sidebar and from any
-               link to it, so what is withheld is the contents, not the fact that it exists. The
-               table below is not rendered at all — and the API the script would fill it from
-               refuses the same request with a 403, so this branch is a courtesy and not the
-               control. */-->
+        <!--/* Defense-in-depth: FilesController returns 404 for non-members of private channels
+               before rendering this view so neither existence nor channel name is disclosed. */-->
         <div th:unless="${canRead}" class="empty-state">
-            <p>This is a private channel. Ask an admin for an invitation.</p>
+            <p>Channel not found.</p>
         </div>
 
         <th:block th:if="${canRead}">

@@ -82,11 +82,27 @@ window.ChatSession = (function () {
     bar.id = 'session-lost';
     bar.className = 'session-lost';
     bar.setAttribute('role', 'alert');
+    bar.setAttribute('data-reason', kind || 'lost');
 
     const text = document.createElement('p');
     text.className = 'session-lost-text';
     const strong = document.createElement('strong');
-    if (kind === 'tenant-switched') {
+    let primaryAction = null;
+    if (kind === 'suspended') {
+      strong.textContent = 'Your account has been suspended.';
+      if (pageTenant) {
+        // Use workspace-neutral copy because /api/session intentionally omits X-Tenant: if another
+        // tab switched the session into a different org where the user is suspended, naming
+        // pageTenant here would blame the wrong workspace.
+        text.append(strong, document.createTextNode(
+            ' Access to your active workspace has been disabled by an administrator.'
+            + ' Switch to another workspace or contact your administrator.'));
+      } else {
+        text.append(strong, document.createTextNode(
+            ' Access to this workspace has been disabled by an administrator.'
+            + ' Contact an administrator if you think this is a mistake, or reload to check again.'));
+      }
+    } else if (kind === 'tenant-switched') {
       strong.textContent = 'You switched workspaces.';
       const shown = pageTenantName || pageTenant;
       text.append(strong, document.createTextNode(
@@ -117,12 +133,27 @@ window.ChatSession = (function () {
       }
     });
 
-    bar.append(text, button);
+    if (kind === 'suspended' && pageTenant) {
+      // /workspaces stays reachable even when suspended in the current workspace so a multi-org
+      // user can switch to another organization where they remain active.
+      const switchBtn = document.createElement('button');
+      switchBtn.type = 'button';
+      switchBtn.className = 'session-lost-reload';
+      switchBtn.textContent = 'Switch workspace';
+      switchBtn.addEventListener('click', () => {
+        window.location.assign('/workspaces');
+      });
+      bar.append(text, switchBtn, button);
+      primaryAction = switchBtn;
+    } else {
+      bar.append(text, button);
+      primaryAction = button;
+    }
     document.body.classList.add('has-session-lost');
     document.body.appendChild(bar);
-    // Focus the one thing there is to do. The bar is an alert, so a screen reader announces it
+    // Focus the primary action. The bar is an alert, so a screen reader announces it
     // regardless; this is for everybody else who just alt-tabbed back.
-    button.focus({ preventScroll: true });
+    primaryAction.focus({ preventScroll: true });
   };
 
   // ---------- Multi-tenant stale-tab guard ----------
@@ -148,9 +179,21 @@ window.ChatSession = (function () {
     return false;
   };
 
+  const handleSuspendedResponse = async (res) => {
+    if (!res || res.status !== 403 || typeof res.clone !== 'function') return false;
+    try {
+      const body = await res.clone().json();
+      if (body && body.code === 'account_suspended') {
+        announce('suspended');
+        return true;
+      }
+    } catch (_) { /* non-JSON 403 */ }
+    return false;
+  };
+
   // When a tenant slug is present on the page, attach X-Tenant automatically on every same-origin
-  // /api/** fetch (except /api/session) and surface 409 tenant_switched responses immediately.
-  // Completely skipped when me-tenant-slug is absent (single-tenant Spring Boot).
+  // /api/** fetch (except /api/session) and surface 409 tenant_switched and 403 account_suspended
+  // responses immediately. Completely skipped when me-tenant-slug is absent (single-tenant mode).
   if (pageTenant && rawFetch) {
     const isTenantApiUrl = (input) => {
       let rawUrl = '';
@@ -163,6 +206,9 @@ window.ChatSession = (function () {
         if (!baseOrigin) return false;
         const parsed = new URL(rawUrl, baseOrigin);
         if (parsed.origin !== baseOrigin) return false;
+        // Exclude /api/session from X-Tenant injection: it is the probe used to discover the
+        // server's actual active workspace, sign-out state, or live suspension. Sending a stale
+        // tab's X-Tenant header to /api/session would conflict with the probe itself.
         if (parsed.pathname === '/api/session') return false;
         return parsed.pathname === '/api' || parsed.pathname.startsWith('/api/');
       } catch (_) {
@@ -186,12 +232,21 @@ window.ChatSession = (function () {
       return rawFetch(input, nextInit).then((res) => {
         if (res && res.status === 409) {
           handleTenantConflict(res);
+        } else if (res && res.status === 403) {
+          handleSuspendedResponse(res);
         }
         return res;
       });
     };
   }
 
+  // Cross-tab workspace-switch coordination via BroadcastChannel:
+  // 1. A tab broadcasts { type: 'tenant-switch', tenantSlug: pageTenant } only AFTER the server
+  //    has rendered a page in that workspace (never optimistically on form submit, so a failed
+  //    POST /workspaces/switch cannot poison other tabs).
+  // 2. Receiving tabs with a different pageTenant treat the broadcast solely as a wakeup hint and
+  //    verify against GET /api/session via check(), so a slow-loading tab from an older workspace
+  //    cannot falsely lock out a tab in the newly active workspace.
   if (pageTenant && typeof BroadcastChannel === 'function') {
     try {
       sessionBc = new BroadcastChannel(SESSION_CHANNEL);
@@ -319,6 +374,20 @@ window.ChatSession = (function () {
         headers: { Accept: 'application/json' },
         cache: 'no-store',
       });
+      // When an account is suspended mid-session, WsHub closes the WebSocket with 1008 and
+      // shared-stomp.js calls ChatSession.check(). SuspensionEnforcementFilter answers
+      // GET /api/session with 403 {"code":"account_suspended"} — surface it instead of
+      // treating !res.ok as a transient network error and leaving the tab silently dead.
+      if (res.status === 403) {
+        try {
+          const err = await res.json();
+          if (err && err.code === 'account_suspended') {
+            announce('suspended');
+            return false;
+          }
+        } catch (_) { /* non-JSON 403 */ }
+        return null;
+      }
       if (!res.ok) return null;
       status = await res.json();
     } catch (offlineOrRestarting) {
