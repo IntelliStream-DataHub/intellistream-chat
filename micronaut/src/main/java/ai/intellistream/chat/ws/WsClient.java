@@ -34,14 +34,16 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Compact per-connection state held by {@link WsHub}. Stores the Netty {@link Channel} directly
- * for zero-copy {@code retainedDuplicate()} room fan-out, tracks active subscriptions up to
- * {@link #MAX_ACTIVE_SUBSCRIPTIONS}, embeds a primitive sliding-window subscribe rate limiter,
+ * Compact per-connection state held by {@link WsHub}. Pins an immutable {@code tenantId} and
+ * {@code tenantSlug} alongside the tenant-scoped {@link User}, stores the Netty {@link Channel}
+ * directly for zero-copy {@code retainedDuplicate()} room fan-out, tracks active subscriptions up
+ * to {@link #MAX_ACTIVE_SUBSCRIPTIONS}, embeds a primitive sliding-window subscribe rate limiter,
  * and provides a lazily-allocated bounded FIFO serial queue (up to {@link #MAX_PENDING_SUB_TASKS}
  * pending {@code sub}/{@code unsub} frames and {@link #MAX_PENDING_SEND_TASKS} pending blocking
  * {@code send} frames counted independently) so frames never overtake each other.
@@ -57,12 +59,15 @@ public final class WsClient {
     private final String sessionId;
     private final WebSocketSession session;
     private final @Nullable Channel nettyChannel;
+    private final long tenantId;
+    private final String tenantSlug;
     private final User user;
     private final long userId;
     private final String username;
     private final Instant connectedAt;
     private volatile Instant lastInputAt;
     private volatile long lastInboundNano = System.nanoTime();
+    private volatile @Nullable String offlineUsername;
 
     // Inline sliding-window subscribe budget (guarded by `this`)
     private long subWindowStart = System.nanoTime();
@@ -86,16 +91,32 @@ public final class WsClient {
 
     public WsClient(WebSocketSession session,
                     @Nullable Channel nettyChannel,
+                    long tenantId,
+                    @Nullable String tenantSlug,
                     User user,
                     Instant lastInputAt) {
         this.sessionId = session.getId();
         this.session = session;
         this.nettyChannel = nettyChannel;
+        this.tenantId = tenantId;
+        this.tenantSlug = tenantSlug != null ? tenantSlug : "";
         this.user = user;
         this.userId = user.id() != null ? user.id() : -1L;
         this.username = user.username();
         this.connectedAt = Instant.now();
         this.lastInputAt = lastInputAt != null ? lastInputAt : this.connectedAt;
+    }
+
+    public WsClient(WebSocketSession session,
+                    @Nullable Channel nettyChannel,
+                    User user,
+                    Instant lastInputAt) {
+        this(session,
+                nettyChannel,
+                Objects.requireNonNull(user.tenantId(), "user.tenantId"),
+                "",
+                user,
+                lastInputAt);
     }
 
     public String sessionId() {
@@ -110,6 +131,14 @@ public final class WsClient {
         return nettyChannel;
     }
 
+    public long tenantId() {
+        return tenantId;
+    }
+
+    public String tenantSlug() {
+        return tenantSlug;
+    }
+
     public User user() {
         return user;
     }
@@ -120,6 +149,16 @@ public final class WsClient {
 
     public String username() {
         return username;
+    }
+
+    /** Canonical username that went offline (may differ from {@link #username()} if renamed while online). */
+    public String offlineUsername() {
+        String resolved = offlineUsername;
+        return resolved != null ? resolved : username;
+    }
+
+    void setOfflineUsername(@Nullable String offlineUsername) {
+        this.offlineUsername = offlineUsername;
     }
 
     public Instant connectedAt() {

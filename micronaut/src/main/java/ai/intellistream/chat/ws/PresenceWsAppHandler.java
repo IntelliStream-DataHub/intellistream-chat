@@ -28,9 +28,9 @@ import java.time.Instant;
 
 /**
  * Handles client real-input activity pings ({@code /app/presence/activity}) rate-limited at
- * 60/min per user (matching Spring's {@code PresenceWebSocketController}). Pure in-memory on the
- * Netty event loop: updates {@link PresenceTracker} and enqueues the username on the batched
- * {@link PresenceBroadcaster} (which computes fresh state off the event loop at flush time).
+ * 60/min per tenant-scoped user (matching Spring's {@code PresenceWebSocketController}). Pure
+ * in-memory on the Netty event loop: updates {@link PresenceTracker} and enqueues the user on the
+ * tenant-partitioned {@link PresenceBroadcaster}.
  */
 @Singleton
 public class PresenceWsAppHandler implements WsAppHandler {
@@ -69,16 +69,17 @@ public class PresenceWsAppHandler implements WsAppHandler {
 
     @Override
     public void handle(WsClient client, String destination, @Nullable JsonNode body) {
-        if (!rateLimiter.tryAcquire(client.username(), "presence-activity", ACTIVITY_LIMIT_PER_MIN, ACTIVITY_WINDOW)) {
+        if (!rateLimiter.tryAcquire(client.user().rateLimitKey(), "presence-activity",
+                ACTIVITY_LIMIT_PER_MIN, ACTIVITY_WINDOW)) {
             return;
         }
         Instant now = Instant.now();
-        boolean wasIdle = tracker.isIdle(client.username(), presenceService.awayThreshold(), now);
-        tracker.noteActivity(client.username(), now);
+        boolean wasIdle = tracker.isIdle(client.userId(), presenceService.awayThreshold(), now);
+        tracker.noteActivity(client.userId(), now);
         client.updateLastInputAt(now);
-        sweepScheduler.clearAnnounced(client.username());
+        sweepScheduler.clearAnnounced(client.userId());
         if (wasIdle) {
-            broadcaster.publish(client.username());
+            broadcaster.publish(client.tenantId(), client.username());
         }
     }
 }

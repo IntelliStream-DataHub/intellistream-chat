@@ -23,7 +23,10 @@ import ai.intellistream.chat.domain.ChannelType;
 import ai.intellistream.chat.repository.ChannelMemberRepository;
 import ai.intellistream.chat.repository.ChannelRepository;
 import ai.intellistream.chat.security.CurrentUser;
+import ai.intellistream.chat.security.TenantContext;
+import ai.intellistream.chat.security.UnauthenticatedException;
 import io.micronaut.context.annotation.Requires;
+import io.micronaut.http.HttpRequest;
 import io.micronaut.http.annotation.Controller;
 import io.micronaut.http.annotation.Post;
 import io.micronaut.http.annotation.QueryValue;
@@ -62,17 +65,23 @@ public class BenchSetupController {
 
     @Post("/setup-rooms")
     @Transactional
-    public SetupResponse setupRooms(@QueryValue(defaultValue = "2000") int count, Authentication auth) {
-        var user = currentUser.resolve(auth);
+    public SetupResponse setupRooms(@QueryValue(defaultValue = "2000") int count,
+                                    Authentication auth,
+                                    HttpRequest<?> request) {
+        TenantContext tenant = request.getAttribute(TenantContext.REQUEST_ATTR, TenantContext.class)
+                .orElseThrow(() -> new UnauthenticatedException("Tenant context required"));
+        var user = currentUser.resolve(auth, tenant);
+        long tenantId = user.tenantId();
         int clamped = Math.max(1, Math.min(count, 10_000));
         List<Long> ids = new ArrayList<>(clamped);
         for (int i = 1; i <= clamped; i++) {
             final int roomNum = i;
             String slug = "bench-room-" + roomNum;
-            var existing = channels.findBySlug(slug);
+            var existing = channels.findByTenantIdAndSlug(tenantId, slug);
             Channel ch = existing.orElseGet(() -> {
-                var saved = channels.save(Channel.createNew(slug, "Bench Room " + roomNum, null, ChannelType.PUBLIC, user.id()));
-                members.save(ChannelMember.createNew(saved.id(), user.id(), ChannelRole.ADMIN));
+                var saved = channels.save(Channel.createNew(
+                        tenantId, slug, "Bench Room " + roomNum, null, ChannelType.PUBLIC, user.id()));
+                members.save(ChannelMember.createNew(tenantId, saved.id(), user.id(), ChannelRole.ADMIN));
                 return saved;
             });
             ids.add(ch.id());

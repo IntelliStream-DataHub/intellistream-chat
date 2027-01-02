@@ -22,8 +22,11 @@ import java.time.Duration;
 import java.time.Instant;
 
 public record Call(String id,
+                   long tenantId,
                    Long conversationId,
+                   long callerUserId,
                    String caller,
+                   long calleeUserId,
                    String callee,
                    CallMedia media,
                    CallState state,
@@ -34,26 +37,38 @@ public record Call(String id,
                    @Nullable Instant endedAt,
                    @Nullable CallEndReason endReason) {
 
-    static Call ringing(String id, Long conversationId, String caller, String callee,
+    static Call ringing(String id, long tenantId, Long conversationId,
+                        long callerUserId, String caller,
+                        long calleeUserId, String callee,
                         CallMedia media, @Nullable String callerSession, Instant now) {
-        return new Call(id, conversationId, caller, callee, media,
+        return new Call(id, tenantId, conversationId, callerUserId, caller, calleeUserId, callee, media,
                 CallState.RINGING, callerSession, null, now, null, null, null);
     }
 
     Call answered(@Nullable String calleeSession, Instant now) {
-        return new Call(id, conversationId, caller, callee, media,
+        return new Call(id, tenantId, conversationId, callerUserId, caller, calleeUserId, callee, media,
                 CallState.ACTIVE, callerSession, calleeSession, ringingSince, now, null, null);
     }
 
     Call ended(CallEndReason reason, Instant now) {
-        return new Call(id, conversationId, caller, callee, media,
+        return new Call(id, tenantId, conversationId, callerUserId, caller, calleeUserId, callee, media,
                 CallState.ENDED, callerSession, calleeSession, ringingSince, answeredAt, now, reason);
+    }
+
+    public @Nullable Long peerUserIdOf(long userId) {
+        if (callerUserId == userId) return calleeUserId;
+        if (calleeUserId == userId) return callerUserId;
+        return null;
     }
 
     public @Nullable String peerOf(String username) {
         if (caller.equals(username)) return callee;
         if (callee.equals(username)) return caller;
         return null;
+    }
+
+    public boolean involvesUserId(long userId) {
+        return callerUserId == userId || calleeUserId == userId;
     }
 
     public boolean involves(String username) {

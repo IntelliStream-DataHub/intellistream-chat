@@ -51,6 +51,11 @@ import java.util.regex.Pattern;
  * Pushes lightweight channel unread, mention, thread-reply, and lifecycle alerts to each online
  * member's {@code /user/queue/channel-alerts} queue asynchronously off the send hot path.
  *
+ * <p>Tenant isolation: intersects cached channel {@code memberUserIds} with
+ * {@link PresenceTracker#onlineUserIdsView(long)} for the channel's {@code tenantId} and fans out
+ * via {@link WsHub#sendRawJsonToUserIds(java.util.Collection, String, String)} — zero cross-tenant
+ * leakage even when two workspaces both have {@code @alice}.
+ *
  * <p>Membership cache misses read from the primary DB via a write transaction so a lagging replica
  * can never re-cache a kicked/left user, and the JSON payload is encoded once before the fan-out
  * loop.
@@ -131,62 +136,73 @@ public class ChannelAlertPublisher {
         this.ownedExecutor = ownsExecutor && executor instanceof ExecutorService es ? es : null;
     }
 
-    public void alertMessage(MessageDto dto) {
+    public void alertMessage(long tenantId, MessageDto dto) {
+        alertMessage(tenantId, null, dto);
+    }
+
+    public void alertMessage(long tenantId, @Nullable Long authorUserId, MessageDto dto) {
         if (dto == null || dto.channelId() == null) return;
-        if (presenceTracker.onlineUsernamesView().isEmpty()) return;
+        if (presenceTracker.onlineUserIdsView(tenantId).isEmpty()) return;
         try {
-            executor.execute(() -> deliverMessage(dto));
+            executor.execute(() -> deliverMessage(tenantId, authorUserId, dto));
         } catch (RejectedExecutionException ex) {
             log.warn("Channel alert queue saturated; dropping alert for message {}", dto.id());
         }
     }
 
-    public void alertChannelEvent(Long channelId, ChannelEvent event) {
-        alertChannelEvent(channelId, event, null);
+    public void alertChannelEvent(long tenantId, Long channelId, ChannelEvent event) {
+        alertChannelEvent(tenantId, channelId, event, null);
     }
 
-    public void alertChannelEvent(Long channelId, ChannelEvent event, @Nullable Set<String> preloadedMembers) {
+    public void alertChannelEvent(long tenantId, Long channelId, ChannelEvent event,
+                                  @Nullable Set<Long> preloadedMemberIds) {
         if (channelId == null || event == null) return;
-        if (presenceTracker.onlineUsernamesView().isEmpty()) return;
+        if (presenceTracker.onlineUserIdsView(tenantId).isEmpty()) return;
         try {
-            executor.execute(() -> deliverChannelEvent(channelId, event, preloadedMembers));
+            executor.execute(() -> deliverChannelEvent(tenantId, channelId, event, preloadedMemberIds));
         } catch (RejectedExecutionException ex) {
             log.warn("Channel alert queue saturated; dropping {} for channel {}", event.type(), channelId);
         }
     }
 
-    public Set<String> snapshotMembers(@Nullable Long channelId) {
+    public Set<Long> snapshotMemberIds(@Nullable Long channelId) {
         if (channelId == null) return Set.of();
-        return loadMembersPrimary(channelId);
+        return loadMemberIdsPrimary(channelId);
     }
 
-    private Set<String> loadMembersPrimary(long channelId) {
-        List<String> rows = txManager == null
-                ? memberRepository.findMemberUsernamesByChannelId(channelId)
-                : txManager.executeWrite(status -> memberRepository.findMemberUsernamesByChannelId(channelId));
+    private Set<Long> loadMemberIdsPrimary(long channelId) {
+        List<Long> rows = txManager == null
+                ? memberRepository.findUserIdsByChannelId(channelId)
+                : txManager.executeWrite(status -> memberRepository.findUserIdsByChannelId(channelId));
         return rows == null || rows.isEmpty() ? Set.of() : Set.copyOf(new HashSet<>(rows));
     }
 
-    private void deliverMessage(MessageDto dto) {
+    private void deliverMessage(long tenantId, @Nullable Long authorUserId, MessageDto dto) {
         try {
-            var online = presenceTracker.onlineUsernamesView();
+            var online = presenceTracker.onlineUserIdsView(tenantId);
             if (online.isEmpty()) return;
-            var members = accessCache.memberUsernames(dto.channelId(), this::loadMembersPrimary);
+            long channelId = dto.channelId();
+            var members = accessCache.memberUserIds(channelId, () -> loadMemberIdsPrimary(channelId));
             if (members.isEmpty()) return;
 
             String author = dto.authorUsername();
             var smaller = members.size() <= online.size() ? members : online;
             var larger = members.size() <= online.size() ? online : members;
-            var recipients = new ArrayList<String>(Math.min(smaller.size(), 32));
-            for (String username : smaller) {
-                if (!larger.contains(username) || username.equals(author)) continue;
-                recipients.add(username);
+            var recipients = new ArrayList<Long>(Math.min(smaller.size(), 32));
+            for (Long userId : smaller) {
+                if (userId == null || !larger.contains(userId)) continue;
+                if (authorUserId != null) {
+                    if (userId.equals(authorUserId)) continue;
+                } else if (author != null && author.equals(presenceTracker.usernameForOnlineUser(userId))) {
+                    continue;
+                }
+                recipients.add(userId);
             }
             if (recipients.isEmpty()) return;
 
             var alert = new ChannelMessageAlert(
                     "created",
-                    dto.channelId(),
+                    channelId,
                     dto.id(),
                     dto.parentId(),
                     author,
@@ -196,33 +212,34 @@ public class ChannelAlertPublisher {
                     dto.threadParticipants() != null ? dto.threadParticipants() : List.of());
 
             String rawJson = jsonMapper.writeValueAsString(alert);
-            wsHub.sendRawJsonToUsernames(recipients, USER_QUEUE, rawJson);
+            wsHub.sendRawJsonToUserIds(recipients, USER_QUEUE, rawJson);
         } catch (IOException | RuntimeException ex) {
             log.warn("Could not publish channel alerts for channel {}", dto.channelId(), ex);
         }
     }
 
-    private void deliverChannelEvent(Long channelId, ChannelEvent event, @Nullable Set<String> preloadedMembers) {
+    private void deliverChannelEvent(long tenantId, Long channelId, ChannelEvent event,
+                                     @Nullable Set<Long> preloadedMemberIds) {
         try {
-            var online = presenceTracker.onlineUsernamesView();
+            var online = presenceTracker.onlineUserIdsView(tenantId);
             if (online.isEmpty()) return;
-            var members = preloadedMembers != null
-                    ? preloadedMembers
-                    : accessCache.memberUsernames(channelId, this::loadMembersPrimary);
+            var members = preloadedMemberIds != null
+                    ? preloadedMemberIds
+                    : accessCache.memberUserIds(channelId, () -> loadMemberIdsPrimary(channelId));
             if (members.isEmpty()) return;
 
             var smaller = members.size() <= online.size() ? members : online;
             var larger = members.size() <= online.size() ? online : members;
-            var recipients = new ArrayList<String>(Math.min(smaller.size(), 32));
-            for (String username : smaller) {
-                if (larger.contains(username)) {
-                    recipients.add(username);
+            var recipients = new ArrayList<Long>(Math.min(smaller.size(), 32));
+            for (Long userId : smaller) {
+                if (userId != null && larger.contains(userId)) {
+                    recipients.add(userId);
                 }
             }
             if (recipients.isEmpty()) return;
 
             String rawJson = jsonMapper.writeValueAsString(event);
-            wsHub.sendRawJsonToUsernames(recipients, USER_QUEUE, rawJson);
+            wsHub.sendRawJsonToUserIds(recipients, USER_QUEUE, rawJson);
         } catch (IOException | RuntimeException ex) {
             log.warn("Could not publish channel lifecycle alert for channel {}", channelId, ex);
         }

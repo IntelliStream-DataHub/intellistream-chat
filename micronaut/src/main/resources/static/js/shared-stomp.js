@@ -17,8 +17,8 @@
 /*
  * Native JSON-over-WebSocket client facade (zero STOMP dependency) preserving the exact
  * window.SharedStomp API used across chat, DM, presence, and calls scripts. Shares ONE socket per
- * browser profile via SharedWorker (/js/ws-shared-worker.js) partitioned by username, falling back
- * to a direct native WebSocket on browsers without SharedWorker (e.g. iOS Safari).
+ * browser profile via SharedWorker (/js/ws-shared-worker.js) partitioned by (tenantSlug, username),
+ * falling back to a direct native WebSocket on browsers without SharedWorker (e.g. iOS Safari).
  */
 window.SharedStomp = (() => {
   const WORKER_URL = '/js/ws-shared-worker.js';
@@ -62,6 +62,31 @@ window.SharedStomp = (() => {
     return document.querySelector('meta[name="me-username"]')?.getAttribute('content') || '';
   }
 
+  function currentTenantSlug() {
+    return document.querySelector('meta[name="me-tenant-slug"]')?.getAttribute('content') || '';
+  }
+
+  function workerOwnerKey(tenantSlug, username) {
+    return tenantSlug ? (tenantSlug + ':' + username) : username;
+  }
+
+  function appendTenantParam(url, tenantSlug) {
+    if (!url || !tenantSlug) return url;
+    if (/[?&]tenant=/.test(url)) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return url + sep + 'tenant=' + encodeURIComponent(tenantSlug);
+  }
+
+  function shouldDeactivateForSessionEvent(data, tenantSlug) {
+    if (!data || typeof data !== 'object') return false;
+    if (data.type === 'logout') return true;
+    if (data.type === 'tenant-switch' || data.type === 'workspace-switched') {
+      // Tear down whenever the active workspace changed (or no target slug was supplied).
+      return !data.tenantSlug || !tenantSlug || data.tenantSlug !== tenantSlug;
+    }
+    return false;
+  }
+
   function readIdleMs(options) {
     if (typeof options.beforeConnect !== 'function') return '0';
     const probe = { connectHeaders: {} };
@@ -72,8 +97,9 @@ window.SharedStomp = (() => {
     return '0';
   }
 
-  function createDirect(options) {
+  function createDirect(options, tenantSlug) {
     const opts = options || {};
+    const slug = typeof tenantSlug === 'string' ? tenantSlug : currentTenantSlug();
     const reconnectDelay = opts.reconnectDelay || 4000;
     const heartbeatMs = opts.heartbeatIncoming || DEFAULT_HEARTBEAT_MS;
     const listenersByDest = new Map();
@@ -87,6 +113,7 @@ window.SharedStomp = (() => {
     let heartbeatWorker = null;
     let heartbeatWorkerUrl = null;
     let missedPongs = 0;
+    let sessionBc = null;
 
     const client = {
       onConnect: null,
@@ -147,6 +174,10 @@ window.SharedStomp = (() => {
         clearTimers();
         listenersByDest.clear();
         destBySubId.clear();
+        if (sessionBc) {
+          try { sessionBc.close(); } catch (_) { /* ignore */ }
+          sessionBc = null;
+        }
         if (ws) {
           const s = ws;
           ws = null;
@@ -154,6 +185,20 @@ window.SharedStomp = (() => {
         }
       },
     };
+
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        sessionBc = new BroadcastChannel(SESSION_CHANNEL);
+        sessionBc.onmessage = (e) => {
+          if (shouldDeactivateForSessionEvent(e.data, slug)) {
+            client.deactivate();
+            if (window.ChatSession && typeof window.ChatSession.check === 'function') {
+              window.ChatSession.check();
+            }
+          }
+        };
+      } catch (_) { /* ignore */ }
+    }
 
     function clearTimers() {
       if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
@@ -210,8 +255,9 @@ window.SharedStomp = (() => {
       if (!active || !opts.brokerURL) return;
       clearTimers();
       const idle = readIdleMs(opts);
-      const sep = opts.brokerURL.includes('?') ? '&' : '?';
-      const socket = new WebSocket(opts.brokerURL + sep + 'idleMs=' + encodeURIComponent(idle));
+      const baseUrl = appendTenantParam(opts.brokerURL, slug);
+      const sep = baseUrl.includes('?') ? '&' : '?';
+      const socket = new WebSocket(baseUrl + sep + 'idleMs=' + encodeURIComponent(idle));
       ws = socket;
 
       socket.onopen = () => {
@@ -265,8 +311,12 @@ window.SharedStomp = (() => {
         connected = false;
         ws = null;
         const code = evt ? evt.code : 1006;
+        const reason = evt ? evt.reason : '';
         if (typeof client.onWebSocketClose === 'function') {
-          client.onWebSocketClose({ code: code, reason: evt ? evt.reason : '' });
+          client.onWebSocketClose({ code: code, reason: reason });
+        }
+        if (code === 1008 && window.ChatSession && typeof window.ChatSession.check === 'function') {
+          window.ChatSession.check();
         }
         if (active && code !== 1008) {
           reconnectTimer = setTimeout(open, reconnectDelay);
@@ -277,7 +327,9 @@ window.SharedStomp = (() => {
     return client;
   }
 
-  function createShared(options, username) {
+  function createShared(options, username, tenantSlug) {
+    const ownerKey = workerOwnerKey(tenantSlug, username);
+    const workerBrokerURL = appendTenantParam(options.brokerURL, tenantSlug);
     const callbacks = new Map();
     let subSeq = 0;
     let connected = false;
@@ -304,8 +356,10 @@ window.SharedStomp = (() => {
         if (!port) return;
         port.postMessage({
           type: 'activate',
+          ownerKey: ownerKey,
+          tenantSlug: tenantSlug,
           username: username,
-          brokerURL: options.brokerURL,
+          brokerURL: workerBrokerURL,
           reconnectDelay: options.reconnectDelay || 4000,
           heartbeatMs: options.heartbeatIncoming || DEFAULT_HEARTBEAT_MS,
           idleMs: readIdleMs(options),
@@ -366,7 +420,7 @@ window.SharedStomp = (() => {
         try { port.close(); } catch (_) { /* ignore */ }
         port = null;
       }
-      fallback = createDirect(options);
+      fallback = createDirect(options, tenantSlug);
       fallback.onConnect = (f) => { if (typeof proxy.onConnect === 'function') proxy.onConnect(f); };
       fallback.onWebSocketClose = (e) => { if (typeof proxy.onWebSocketClose === 'function') proxy.onWebSocketClose(e); };
       fallback.onWebSocketError = (e) => { if (typeof proxy.onWebSocketError === 'function') proxy.onWebSocketError(e); };
@@ -387,8 +441,10 @@ window.SharedStomp = (() => {
       if (activated && port) {
         port.postMessage({
           type: 'activate',
+          ownerKey: ownerKey,
+          tenantSlug: tenantSlug,
           username: username,
-          brokerURL: options.brokerURL,
+          brokerURL: workerBrokerURL,
           reconnectDelay: options.reconnectDelay || 4000,
           heartbeatMs: options.heartbeatIncoming || DEFAULT_HEARTBEAT_MS,
           idleMs: readIdleMs(options),
@@ -398,7 +454,7 @@ window.SharedStomp = (() => {
 
     function attachWorker() {
       try {
-        worker = new SharedWorker(WORKER_URL, { name: 'ichat-ws-v2:' + username });
+        worker = new SharedWorker(WORKER_URL, { name: 'ichat-ws-v3:' + ownerKey });
         port = worker.port;
       } catch (_) {
         switchToDirect();
@@ -461,6 +517,9 @@ window.SharedStomp = (() => {
             if (typeof proxy.onWebSocketClose === 'function') {
               proxy.onWebSocketClose({ code: msg.code, reason: msg.reason });
             }
+            if (msg.code === 1008 && window.ChatSession && typeof window.ChatSession.check === 'function') {
+              window.ChatSession.check();
+            }
             break;
           case 'ws-error':
             if (typeof proxy.onWebSocketError === 'function') {
@@ -486,8 +545,11 @@ window.SharedStomp = (() => {
       try {
         sessionBc = new BroadcastChannel(SESSION_CHANNEL);
         sessionBc.onmessage = (e) => {
-          if (e.data && e.data.type === 'logout') {
+          if (shouldDeactivateForSessionEvent(e.data, tenantSlug)) {
             proxy.deactivate();
+            if (window.ChatSession && typeof window.ChatSession.check === 'function') {
+              window.ChatSession.check();
+            }
           }
         };
       } catch (_) { /* ignore */ }
@@ -516,14 +578,15 @@ window.SharedStomp = (() => {
 
   function create(options) {
     const username = currentUsername();
+    const tenantSlug = currentTenantSlug();
     if (username && typeof SharedWorker === 'function') {
       try {
-        return createShared(options || {}, username);
+        return createShared(options || {}, username, tenantSlug);
       } catch (_) {
         // Fall through to direct per-tab native WebSocket client.
       }
     }
-    return createDirect(options);
+    return createDirect(options, tenantSlug);
   }
 
   return { create: create };

@@ -20,6 +20,7 @@ import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.metrics.WritePathMetrics;
 import ai.intellistream.chat.security.RateLimitExceededException;
 import ai.intellistream.chat.security.RateLimiter;
+import ai.intellistream.chat.security.ResourceNotFoundException;
 import ai.intellistream.chat.service.ChannelExtrasHook;
 import ai.intellistream.chat.service.ChannelService;
 import ai.intellistream.chat.service.Durability;
@@ -103,8 +104,10 @@ public class ChatWsAppHandler implements WsAppHandler {
     private void handleSend(WsClient client, long channelId, @Nullable JsonNode body) {
         var lap = metrics != null ? metrics.lap() : null;
         User user = client.user();
+        long tenantId = client.tenantId();
+        long authorId = client.userId();
         if (lap != null) lap.mark(metrics.resolveUser);
-        if (!rateLimiter.tryAcquire(user.username(), "ws-send", 30, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(user.rateLimitKey(), "ws-send", 30, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("send rate exceeded");
         }
         String text = extractString(body, "body");
@@ -122,6 +125,9 @@ public class ChatWsAppHandler implements WsAppHandler {
         }
 
         var channel = channelService.requireByIdForMessaging(channelId);
+        if (!Long.valueOf(tenantId).equals(channel.tenantId())) {
+            throw new ResourceNotFoundException("Channel not found: " + channelId);
+        }
         if (lap != null) lap.mark(metrics.loadChannel);
         ChannelExtrasHook.SlashResult slashed;
         try {
@@ -152,7 +158,7 @@ public class ChatWsAppHandler implements WsAppHandler {
             String finalClientId = clientId;
             Durability.alreadyCommitted().whenDurable(() -> {
                 wsHub.broadcast("/topic/channels/" + channelId, MessageEvent.created(dto, finalClientId));
-                channelAlerts.alertMessage(dto);
+                channelAlerts.alertMessage(tenantId, authorId, dto);
                 extras.unfurlChannelMessage(dto);
             });
             if (lap != null) {
@@ -173,7 +179,7 @@ public class ChatWsAppHandler implements WsAppHandler {
                 var dto = MessageDto.from(msg, user, bodyHtml, List.of(), List.of(), 0L, List.of(), null, null);
                 return () -> {
                     wsHub.broadcast("/topic/channels/" + channelId, MessageEvent.created(dto, finalClientId));
-                    channelAlerts.alertMessage(dto);
+                    channelAlerts.alertMessage(tenantId, authorId, dto);
                     extras.unfurlChannelMessage(dto);
                 };
             });
@@ -197,7 +203,7 @@ public class ChatWsAppHandler implements WsAppHandler {
         var dto = MessageDto.from(saved, user, bodyHtml, List.of(), List.of(), 0L, mentions, null, null);
         posted.whenDurable(() -> {
             wsHub.broadcast("/topic/channels/" + channelId, MessageEvent.created(dto, finalClientId));
-            channelAlerts.alertMessage(dto);
+            channelAlerts.alertMessage(tenantId, authorId, dto);
             extras.unfurlChannelMessage(dto);
         });
         if (lap != null) {
@@ -210,10 +216,13 @@ public class ChatWsAppHandler implements WsAppHandler {
 
     private void handleTyping(WsClient client, long channelId) {
         User user = client.user();
-        if (!rateLimiter.tryAcquire(user.username(), "ws-typing", 60, Duration.ofMinutes(1))) {
+        if (!rateLimiter.tryAcquire(user.rateLimitKey(), "ws-typing", 60, Duration.ofMinutes(1))) {
             return;
         }
         var channel = channelService.requireByIdForMessaging(channelId);
+        if (!Long.valueOf(client.tenantId()).equals(channel.tenantId())) {
+            throw new ResourceNotFoundException("Channel not found: " + channelId);
+        }
         channelService.requireWriteAccessCached(channel, user);
         wsHub.broadcast("/topic/channels/" + channelId + "/typing",
                 new TypingEvent(user.username(), user.displayName()));

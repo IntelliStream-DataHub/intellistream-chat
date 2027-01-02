@@ -40,8 +40,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Combines in-memory {@link PresenceTracker} with persisted custom statuses ({@link UserPresence})
- * using a 5-minute version-guarded in-memory cache refreshed strictly after write commit.
+ * Combines tenant-partitioned in-memory {@link PresenceTracker} with persisted custom statuses
+ * ({@link UserPresence}) using a 5-minute version-guarded in-memory cache refreshed strictly after
+ * write commit.
  */
 @Singleton
 public class PresenceService {
@@ -123,7 +124,8 @@ public class PresenceService {
             TxCallbacks.afterCommit(status, () -> invalidateCacheAfterWrite(user.id()));
             return res;
         });
-        return toDto(user.username(), saved, tracker.isOnline(user.username()), Instant.now());
+        Instant now = Instant.now();
+        return toDto(user.username(), saved, isOnline(user), isIdle(user, now), now);
     }
 
     public PresenceDto clearStatus(User user) {
@@ -140,7 +142,8 @@ public class PresenceService {
             TxCallbacks.afterCommit(status, () -> invalidateCacheAfterWrite(user.id()));
             return res;
         });
-        return toDto(user.username(), saved, tracker.isOnline(user.username()), Instant.now());
+        Instant now = Instant.now();
+        return toDto(user.username(), saved, isOnline(user), isIdle(user, now), now);
     }
 
     public PresenceDto setKind(User user, @Nullable PresenceKind kind) {
@@ -156,7 +159,8 @@ public class PresenceService {
             TxCallbacks.afterCommit(status, () -> invalidateCacheAfterWrite(user.id()));
             return res;
         });
-        return toDto(user.username(), saved, tracker.isOnline(user.username()), Instant.now());
+        Instant now = Instant.now();
+        return toDto(user.username(), saved, isOnline(user), isIdle(user, now), now);
     }
 
     public PresenceDto clearKind(User user) {
@@ -165,15 +169,16 @@ public class PresenceService {
 
     public PresenceDto presenceFor(User user) {
         Instant now = Instant.now();
-        boolean online = tracker.isOnline(user.username());
+        boolean online = isOnline(user);
+        boolean idle = online && isIdle(user, now);
         Long userId = user.id();
         if (userId == null) {
-            return toDto(user.username(), null, online, now);
+            return toDto(user.username(), null, online, idle, now);
         }
         long nowNanos = System.nanoTime();
         var hit = cacheByUserId.get(userId);
         if (hit != null && !hit.isExpired(nowNanos)) {
-            return toDtoFromCached(user.username(), hit, online, now);
+            return toDtoFromCached(user.username(), hit, online, idle, now);
         }
         long ver = writeVersion.get();
         var row = txManager.executeRead(status -> repo.findById(userId).orElse(null));
@@ -182,10 +187,15 @@ public class PresenceService {
                 putCache(userId, CachedRow.of(row, System.nanoTime() + CACHE_TTL_NANOS));
             }
         }
-        return toDto(user.username(), row, online, now);
+        return toDto(user.username(), row, online, idle, now);
     }
 
-    public List<PresenceDto> presenceFor(Collection<String> usernames) {
+    public List<PresenceDto> presenceFor(User viewer, Collection<String> usernames) {
+        if (viewer == null || viewer.tenantId() == null) return List.of();
+        return presenceFor(viewer.tenantId(), usernames);
+    }
+
+    public List<PresenceDto> presenceFor(long tenantId, Collection<String> usernames) {
         if (usernames == null || usernames.isEmpty()) return List.of();
         List<String> lc = usernames.stream()
                 .filter(s -> s != null && !s.isBlank())
@@ -200,7 +210,7 @@ public class PresenceService {
         txManager.executeRead(status -> {
             for (int from = 0; from < lc.size(); from += BATCH_CHUNK_SIZE) {
                 var chunk = lc.subList(from, Math.min(from + BATCH_CHUNK_SIZE, lc.size()));
-                var matchedUsers = users.findByLowerUsernameIn(chunk);
+                var matchedUsers = users.findByTenantIdAndLowerUsernameIn(tenantId, chunk);
                 if (matchedUsers.isEmpty()) continue;
                 var usernameById = new HashMap<Long, String>(matchedUsers.size());
                 for (var u : matchedUsers) {
@@ -226,9 +236,25 @@ public class PresenceService {
         for (String username : usernames) {
             if (username == null || username.isBlank()) continue;
             var row = byUsername.get(username.toLowerCase(Locale.ROOT));
-            out.add(toDto(username, row, tracker.isOnline(username), now));
+            boolean online = tracker.isOnline(tenantId, username);
+            boolean idle = online && tracker.isIdle(tenantId, username, awayThreshold, now);
+            out.add(toDto(username, row, online, idle, now));
         }
         return out;
+    }
+
+    private boolean isOnline(User user) {
+        if (user.id() != null) {
+            return tracker.isOnline(user.id());
+        }
+        return user.tenantId() != null && tracker.isOnline(user.tenantId(), user.username());
+    }
+
+    private boolean isIdle(User user, Instant now) {
+        if (user.id() != null) {
+            return tracker.isIdle(user.id(), awayThreshold, now);
+        }
+        return user.tenantId() != null && tracker.isIdle(user.tenantId(), user.username(), awayThreshold, now);
     }
 
     private void invalidateCacheAfterWrite(@Nullable Long userId) {
@@ -255,11 +281,11 @@ public class PresenceService {
         cacheByUserId.put(userId, entry);
     }
 
-    private PresenceDto toDto(String username, @Nullable UserPresence row, boolean online, Instant now) {
-        return toDtoFromCached(username, CachedRow.of(row, Long.MAX_VALUE), online, now);
+    private PresenceDto toDto(String username, @Nullable UserPresence row, boolean online, boolean idle, Instant now) {
+        return toDtoFromCached(username, CachedRow.of(row, Long.MAX_VALUE), online, idle, now);
     }
 
-    private PresenceDto toDtoFromCached(String username, CachedRow row, boolean connected, Instant now) {
+    private PresenceDto toDtoFromCached(String username, CachedRow row, boolean connected, boolean idle, Instant now) {
         PresenceKind manual = row.manualKind();
         boolean isManual = manual != null && manual != PresenceKind.ACTIVE;
         PresenceKind kind;
@@ -269,7 +295,7 @@ public class PresenceService {
             kind = manual;
         } else if (!connected) {
             kind = PresenceKind.OFFLINE;
-        } else if (tracker.isIdle(username, awayThreshold, now)) {
+        } else if (idle) {
             kind = PresenceKind.AWAY;
         } else {
             kind = PresenceKind.ACTIVE;

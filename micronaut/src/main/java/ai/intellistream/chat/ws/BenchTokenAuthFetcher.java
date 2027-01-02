@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.ws;
 
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.security.ApiKeyAuthentication;
 import ai.intellistream.chat.service.UserService;
 import io.micronaut.context.annotation.Requires;
@@ -37,9 +38,9 @@ import java.security.MessageDigest;
  * Load-benchmark only ({@code @Requires(env = "bench")} AND explicit {@code ichat.bench.token}
  * property — never active in production). Authenticates a single pre-shared benchmark Bearer token
  * in memory (mirroring locally cached JWKS JWT verification) against a real persisted benchmark
- * {@link ai.intellistream.chat.domain.User} row so 100k-connection Netty benchmarks can run without
- * a Keycloak instance while still exercising real {@link WsHub}, {@link WsInboundGate}, and
- * PostgreSQL 18 channel authorization.
+ * {@link ai.intellistream.chat.domain.User} row in the default tenant so 100k-connection Netty
+ * benchmarks can run without a Keycloak instance while still exercising real {@link WsHub},
+ * {@link WsInboundGate}, and PostgreSQL 18 channel authorization.
  */
 @Singleton
 @Requires(env = "bench")
@@ -61,9 +62,11 @@ public class BenchTokenAuthFetcher implements AuthenticationFetcher<HttpRequest<
 
     @EventListener
     public void onStartup(StartupEvent event) {
-        var user = userService.upsert(new UserService.ClaimView(
+        var user = userService.upsert(Tenant.DEFAULT_TENANT_ID, new UserService.ClaimView(
                 "bench-sub-alice", "alice", "alice@bench.test", true, "Bench Alice", false));
-        this.cachedAuth = new ApiKeyAuthentication(user.id(), user.username(), user.subject());
+        this.cachedAuth = new ApiKeyAuthentication(
+                Tenant.DEFAULT_TENANT_ID, Tenant.DEFAULT_SLUG,
+                user.id(), user.username(), user.subject());
     }
 
     @Override

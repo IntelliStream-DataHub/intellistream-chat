@@ -32,8 +32,9 @@ import java.sql.Connection;
 
 /**
  * Micronaut Data JDBC implementation of {@link WsRoomAuthorizer}, backed by
- * {@link ChannelAccessCache}. Transactions are opened programmatically ONLY on cache misses so
- * cached public/member subscribes borrow zero Hikari connections during reconnect storms.
+ * {@link ChannelAccessCache} with strict tenant ownership checks BEFORE any {@code PUBLIC} channel
+ * short-circuit. Transactions are opened programmatically ONLY on cache misses so cached
+ * public/member subscribes borrow zero Hikari connections during reconnect storms.
  */
 @Singleton
 public class JdbcWsRoomAuthorizer implements WsRoomAuthorizer {
@@ -61,9 +62,17 @@ public class JdbcWsRoomAuthorizer implements WsRoomAuthorizer {
 
     @Override
     public void requireChannelRead(long channelId, User user) {
+        if (user.tenantId() == null) {
+            throw new AccessDeniedException("Not a member of channel " + channelId);
+        }
         long versionBeforeRead = accessCache.currentVersion();
         var channel = accessCache.channel(channelId, id -> txManager.executeRead(status ->
                 channels.findById(id).orElseThrow(() -> new ResourceNotFoundException("Channel not found: " + id))));
+        // CRITICAL: enforce tenant isolation BEFORE the PUBLIC channel short-circuit so a user in
+        // Tenant B can never subscribe to (or even probe the existence of) Tenant A's channels.
+        if (!user.tenantId().equals(channel.tenantId())) {
+            throw new ResourceNotFoundException("Channel not found: " + channelId);
+        }
         if (channel.type() == ChannelType.PUBLIC) {
             return;
         }
@@ -85,14 +94,13 @@ public class JdbcWsRoomAuthorizer implements WsRoomAuthorizer {
 
     @Override
     public void requireConversationRead(long conversationId, User user) {
-        if (user.id() == null) {
+        if (user.id() == null || user.tenantId() == null) {
             throw new AccessDeniedException("Not a member of conversation " + conversationId);
         }
         txManager.executeRead(status -> {
-            if (!conversations.existsById(conversationId)) {
-                throw new ResourceNotFoundException("Conversation not found: " + conversationId);
-            }
-            if (!conversationMembers.existsByConversationIdAndUserId(conversationId, user.id())) {
+            var conversation = conversations.findByIdAndTenantId(conversationId, user.tenantId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Conversation not found: " + conversationId));
+            if (!conversationMembers.existsByConversationIdAndUserId(conversation.id(), user.id())) {
                 throw new AccessDeniedException("Not a member of conversation " + conversationId);
             }
             return null;

@@ -73,19 +73,19 @@ public class CallWsAppHandler implements WsAppHandler {
         String action = tail.substring(slash + 1);
         switch (action) {
             case "accept" -> {
-                guardControlRate(user.username());
+                guardControlRate(user);
                 calls.accept(callId, user, client.sessionId());
             }
             case "decline" -> {
-                guardControlRate(user.username());
+                guardControlRate(user);
                 calls.hangUp(callId, user, CallEndReason.DECLINED);
             }
             case "hangup" -> {
-                guardControlRate(user.username());
+                guardControlRate(user);
                 calls.hangUp(callId, user, CallEndReason.HANGUP);
             }
             case "signal" -> {
-                if (!rateLimiter.tryAcquire(user.username(), "call-signal", 600, Duration.ofMinutes(1))) {
+                if (!rateLimiter.tryAcquire(user.rateLimitKey(), "call-signal", 600, Duration.ofMinutes(1))) {
                     throw new RateLimitExceededException("call signalling rate exceeded");
                 }
                 if (body == null || !body.isObject()) {
@@ -103,8 +103,8 @@ public class CallWsAppHandler implements WsAppHandler {
         }
     }
 
-    private void handleInvite(WsClient client, ai.intellistream.chat.domain.User user, @Nullable JsonNode body) {
-        if (!rateLimiter.tryAcquire(user.username(), "call-invite", 10, Duration.ofMinutes(1))) {
+    private void handleInvite(WsClient client, User user, @Nullable JsonNode body) {
+        if (!rateLimiter.tryAcquire(user.rateLimitKey(), "call-invite", 10, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("call rate exceeded");
         }
         if (body == null || !body.isObject()) {
@@ -128,8 +128,8 @@ public class CallWsAppHandler implements WsAppHandler {
         }
     }
 
-    private void guardControlRate(String username) {
-        if (!rateLimiter.tryAcquire(username, "call-control", 120, Duration.ofMinutes(1))) {
+    private void guardControlRate(User user) {
+        if (!rateLimiter.tryAcquire(user.rateLimitKey(), "call-control", 120, Duration.ofMinutes(1))) {
             throw new RateLimitExceededException("call control rate exceeded");
         }
     }
