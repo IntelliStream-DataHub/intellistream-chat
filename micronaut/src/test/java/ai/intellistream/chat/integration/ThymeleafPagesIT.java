@@ -294,11 +294,14 @@ class ThymeleafPagesIT implements TestPropertyProvider {
                 .contains("👍")
                 .contains("poll-placeholder");
 
-        var privDeniedPage = client.toBlocking().exchange(
-                HttpRequest.GET("/channels/" + privChan.id())
-                        .header(HttpHeaders.COOKIE, bobSess.cookieHeader()), String.class);
-        assertThat(privDeniedPage.code()).isEqualTo(200);
-        assertThat(privDeniedPage.body()).contains("This is a private channel");
+        // Non-member GET /channels/{privId} and /channels/{privId}/files return 404 without echoing channel name
+        var privDeniedPage = rawNoRedirectHtmlGet("/channels/" + privChan.id(), bobSess.cookieHeader());
+        assertThat(privDeniedPage.statusCode()).isEqualTo(404);
+        assertThat(privDeniedPage.body()).doesNotContain(privChan.name());
+
+        var privFilesDeniedPage = rawNoRedirectHtmlGet("/channels/" + privChan.id() + "/files", bobSess.cookieHeader());
+        assertThat(privFilesDeniedPage.statusCode()).isEqualTo(404);
+        assertThat(privFilesDeniedPage.body()).doesNotContain(privChan.name());
 
         // 6. GET /conversations/{id}
         var dmPage = client.toBlocking().exchange(

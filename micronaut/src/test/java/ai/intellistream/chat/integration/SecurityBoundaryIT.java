@@ -355,6 +355,8 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                         .build(),
                 java.net.http.HttpResponse.BodyHandlers.discarding());
         assertThat(browserLogoutResp.statusCode()).isEqualTo(303);
+        assertThat(browserLogoutResp.headers().allValues("Set-Cookie"))
+                .anyMatch(c -> c.startsWith("SESSION=") && c.contains("Max-Age=0"));
         assertThat(browserLogoutResp.headers().firstValue("Location").orElse(""))
                 .startsWith("http://localhost:8081/realms/ichat-realm/protocol/openid-connect/logout")
                 .contains("client_id=ichat-client")
@@ -604,10 +606,20 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                 "new-unverified-sub", "otheruser", "olav@example.test", false, "Other", false));
         assertThat(unverified.id()).isNotEqualTo(emailUser.id());
 
-        // Single account with verified email DOES relink when a new subject arrives
-        var solo = userService.upsert(t, new UserService.ClaimView(
+        // Default ichat.identity.link-by-verified-email=false must NOT relink even with a verified email
+        var defaultSolo = userService.upsert(t, new UserService.ClaimView(
+                "default-solo-old-sub", "defsolo", "defsolo@example.test", true, "Default Solo", false));
+        var defaultNotRelinked = userService.upsert(t, new UserService.ClaimView(
+                "default-solo-new-sub", "defsolo2", "defsolo@example.test", true, "Default Solo 2", false));
+        assertThat(defaultNotRelinked.id()).isNotEqualTo(defaultSolo.id());
+        assertThat(defaultNotRelinked.subject()).isEqualTo("default-solo-new-sub");
+
+        // When ichat.identity.link-by-verified-email=true (opt-in realm migration), a single account
+        // with verified email DOES relink when a new subject arrives
+        var optInRelinkService = new UserService(users, txManager, null, true);
+        var solo = optInRelinkService.upsert(t, new UserService.ClaimView(
                 "solo-old-sub", "solouser", "solo@example.test", true, "Solo", false));
-        var relinked = userService.upsert(t, new UserService.ClaimView(
+        var relinked = optInRelinkService.upsert(t, new UserService.ClaimView(
                 "solo-new-sub", "solouser", "solo@example.test", true, "Solo", false));
         assertThat(relinked.id()).isEqualTo(solo.id());
         assertThat(relinked.subject()).isEqualTo("solo-new-sub");

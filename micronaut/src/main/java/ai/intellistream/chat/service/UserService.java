@@ -87,7 +87,7 @@ public class UserService {
                        @Nullable ApiKeyRepository apiKeys,
                        @Nullable WsHub wsHub,
                        @Nullable AuditService audit,
-                       @Value("${ichat.identity.link-by-verified-email:true}") boolean linkByVerifiedEmail) {
+                       @Value("${ichat.identity.link-by-verified-email:false}") boolean linkByVerifiedEmail) {
         this.users = users;
         this.txManager = txManager;
         this.messageIndex = messageIndex != null ? messageIndex : MessageIndexHook.NOOP;

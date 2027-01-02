@@ -97,6 +97,8 @@ class CsrfAndApiKeyFetcherTest {
         MutableHttpRequest<?> expiredJwtWithSession = HttpRequest.POST("/api/channels", "{}")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer eyJhbGciOiJSUzI1NiJ9.expired.sig");
         Claims claims = mock(Claims.class);
+        when(claims.get("iss")).thenReturn("http://localhost:8081/realms/ichat-realm");
+        when(claims.get("sub")).thenReturn("sub-alice");
         when(claims.get("azp")).thenReturn("ichat-client");
         assertThat(validator.validate(claims, expiredJwtWithSession)).isTrue();
         // Later validator rejected the JWT, so SessionAuthenticationFetcher supplied session auth:

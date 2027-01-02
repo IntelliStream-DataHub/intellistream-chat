@@ -452,13 +452,14 @@ class MultiTenantMigrationAndRefreshIT {
 
     @Test
     void bearerJwtClientValidatorFallsBackToKeycloakClientIdWhenAcceptedClientsBlank() {
+        String iss = "http://localhost:8081/realms/ichat-realm";
         var fallback = new BearerJwtClientValidator("   ", "custom-kc-client");
-        assertThat(fallback.validate(new MapClaims(Map.of("azp", "custom-kc-client")), null)).isTrue();
-        assertThat(fallback.validate(new MapClaims(Map.of("azp", "ichat-client")), null)).isFalse();
+        assertThat(fallback.validate(new MapClaims(Map.of("iss", iss, "sub", "sub-1", "azp", "custom-kc-client")), null)).isTrue();
+        assertThat(fallback.validate(new MapClaims(Map.of("iss", iss, "sub", "sub-1", "azp", "ichat-client")), null)).isFalse();
 
         var explicit = new BearerJwtClientValidator("cli-client, mobile-client", "custom-kc-client");
-        assertThat(explicit.validate(new MapClaims(Map.of("azp", "cli-client")), null)).isTrue();
-        assertThat(explicit.validate(new MapClaims(Map.of("azp", "custom-kc-client")), null)).isFalse();
+        assertThat(explicit.validate(new MapClaims(Map.of("iss", iss, "sub", "sub-1", "azp", "cli-client")), null)).isTrue();
+        assertThat(explicit.validate(new MapClaims(Map.of("iss", iss, "sub", "sub-1", "azp", "custom-kc-client")), null)).isFalse();
 
         assertThatThrownBy(() -> new BearerJwtClientValidator("   ", "  "))
                 .isInstanceOf(IllegalStateException.class);

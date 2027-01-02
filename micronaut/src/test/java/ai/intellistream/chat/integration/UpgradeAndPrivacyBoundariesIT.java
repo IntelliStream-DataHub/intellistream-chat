@@ -124,8 +124,14 @@ class UpgradeAndPrivacyBoundariesIT {
                     "old-realm-sub-bob", "bob", "bob@example.test", true, "Bob Legacy", false));
             User admin = userService.upsert(t, new UserService.ClaimView(
                     "old-realm-sub-admin", "wsadmin", "admin@example.test", true, "Workspace Admin", true));
+            // Default ichat.identity.link-by-verified-email=false must NOT relink a verified email
+            User noRelink1 = userService.upsert(t, new UserService.ClaimView(
+                    "norelink-sub-1", "norelink1", "norelink@example.test", true, "No Relink One", false));
+            User noRelink2 = userService.upsert(t, new UserService.ClaimView(
+                    "norelink-sub-2", "norelink2", "norelink@example.test", true, "No Relink Two", false));
+            assertThat(noRelink2.id()).isNotEqualTo(noRelink1.id());
+
             // Two accounts sharing the same email to test ambiguous-email non-linking
-            // (seed second with emailVerified=false so upsert creates a distinct row rather than linking)
             userService.upsert(t, new UserService.ClaimView(
                     "dup-sub-1", "dup1", "shared@example.test", true, "Dup One", false));
             userService.upsert(t, new UserService.ClaimView(
@@ -160,8 +166,11 @@ class UpgradeAndPrivacyBoundariesIT {
             adminApiKey = apiKeyService.create(admin, "upgrade-admin", 7).rawToken();
         }
 
-        // --- Phase 2: Cold restart on the SAME Postgres 18 DB + SAME Lucene/attachment dirs ---
-        try (EmbeddedServer secondBoot = ApplicationContext.run(EmbeddedServer.class, baseProps(tempDir));
+        // --- Phase 2: Cold restart on the SAME Postgres 19 DB + SAME Lucene/attachment dirs,
+        //              with opt-in realm-migration verified-email relinking enabled ---
+        var phase2Props = new java.util.HashMap<>(baseProps(tempDir));
+        phase2Props.put("ichat.identity.link-by-verified-email", true);
+        try (EmbeddedServer secondBoot = ApplicationContext.run(EmbeddedServer.class, phase2Props);
              HttpClient http = HttpClient.create(secondBoot.getURL())) {
 
             var ctx = secondBoot.getApplicationContext();
