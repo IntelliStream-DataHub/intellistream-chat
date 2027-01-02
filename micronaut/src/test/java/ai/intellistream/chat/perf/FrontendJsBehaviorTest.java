@@ -32,6 +32,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  *   <li>{@code extractEventFrame} in both {@code ws-shared-worker.js} and {@code shared-stomp.js}</li>
  *   <li>{@code presence.js} batched single-DOM-pass updates and {@code skipUnchanged} suppression</li>
  *   <li>{@code chat-kit.js} newline-delimited pre-indexed emoji search (no cross-keyword matches)</li>
+ *   <li>{@code session-watch.js} multi-tenant {@code X-Tenant} attachment, {@code 409 tenant_switched} banner,
+ *       {@code BroadcastChannel} verification via {@code /api/session}, and single-tenant no-op</li>
+ *   <li>{@code shared-stomp.js} {@code ?tenant=} query parameter, {@code SharedWorker} tenant partitioning,
+ *       and cross-tab tenant-switch teardown</li>
  * </ul>
  */
 class FrontendJsBehaviorTest {
@@ -41,6 +45,7 @@ class FrontendJsBehaviorTest {
         Assumptions.assumeTrue(isNodeAvailable(), "node is not installed on PATH");
 
         String script = """
+                (async () => {
                 const fs = require('node:fs');
                 const vm = require('node:vm');
                 const assert = require('node:assert/strict');
@@ -206,7 +211,279 @@ class FrontendJsBehaviorTest {
                 assert.equal(matches(rocket, 'ship'), true);
                 assert.equal(matches(rocket, 'space ship'), false, 'Adjacent keywords must not match across boundary');
 
+                // 4. Test session-watch.js multi-tenant behavior (X-Tenant attachment, /api/session
+                //    exclusion, 409 tenant_switched banner, BroadcastChannel hint -> check, and
+                //    single-tenant no-op when me-tenant-slug is absent).
+                const sessionWatchSrc = fs.readFileSync('../src/main/resources/static/js/session-watch.js', 'utf8');
+                function makeSessionEnv(metaMap, fetchImpl) {
+                  const bodyClasses = new Set();
+                  const appended = [];
+                  const windowEvents = [];
+                  let navigatedTo = null;
+                  const bcInstances = [];
+                  class FakeBroadcastChannel {
+                    constructor(name) {
+                      this.name = name;
+                      this.posted = [];
+                      this.onmessage = null;
+                      this.closed = false;
+                      bcInstances.push(this);
+                    }
+                    postMessage(msg) { this.posted.push(msg); }
+                    close() { this.closed = true; }
+                  }
+                  const makeNode = (tag) => {
+                    const attrs = new Map();
+                    const children = [];
+                    const listeners = new Map();
+                    return {
+                      tagName: tag.toUpperCase(),
+                      id: '',
+                      className: '',
+                      textContent: '',
+                      type: '',
+                      setAttribute(k, v) { attrs.set(k, v); },
+                      getAttribute(k) { return attrs.get(k) ?? null; },
+                      append(...items) { children.push(...items); },
+                      appendChild(item) { children.push(item); return item; },
+                      addEventListener(ev, fn) { listeners.set(ev, fn); },
+                      click() { const fn = listeners.get('click'); if (fn) fn(); },
+                      focus() {},
+                      _children: children,
+                      _attrs: attrs,
+                    };
+                  };
+                  const doc = {
+                    readyState: 'complete',
+                    visibilityState: 'hidden',
+                    body: {
+                      classList: {
+                        add(c) { bodyClasses.add(c); },
+                        contains(c) { return bodyClasses.has(c); },
+                      },
+                      appendChild(el) { appended.push(el); return el; },
+                    },
+                    querySelector(sel) {
+                      const m = sel.match(/^meta\\[name="([^"]+)"\\]$/);
+                      if (m && metaMap[m[1]] !== undefined) return { content: metaMap[m[1]] };
+                      return null;
+                    },
+                    getElementById() { return null; },
+                    addEventListener() {},
+                    createElement: makeNode,
+                    createTextNode(t) { return { textContent: t }; },
+                  };
+                  const win = {
+                    location: {
+                      origin: 'https://chat.example.test',
+                      assign(u) { navigatedTo = u; },
+                      reload() { navigatedTo = '<reload>'; },
+                    },
+                    fetch: fetchImpl,
+                    addEventListener() {},
+                    dispatchEvent(ev) { windowEvents.push(ev); },
+                    document: doc,
+                  };
+                  const ctx = {
+                    window: win,
+                    document: doc,
+                    URL,
+                    Headers,
+                    CustomEvent: class CustomEvent { constructor(type) { this.type = type; } },
+                    BroadcastChannel: FakeBroadcastChannel,
+                    Element: class {},
+                    setInterval() { return 1; },
+                    clearInterval() {},
+                    Object, Array, JSON,
+                  };
+                  vm.runInNewContext(sessionWatchSrc, ctx);
+                  return {
+                    win,
+                    bodyClasses,
+                    appended,
+                    windowEvents,
+                    bcInstances,
+                    getNavigatedTo: () => navigatedTo,
+                  };
+                }
+
+                // 4a. Single-tenant mode (no me-tenant-slug): window.fetch is untouched and no BroadcastChannel opened
+                const origSingleFetch = async (input, init) => ({ ok: true, status: 200, json: async () => ({ authenticated: true }) });
+                const singleEnv = makeSessionEnv({ 'me-username': 'alice' }, origSingleFetch);
+                assert.equal(singleEnv.win.fetch, origSingleFetch, 'Single-tenant mode must leave window.fetch untouched');
+                assert.equal(singleEnv.bcInstances.length, 0, 'Single-tenant mode must not open BroadcastChannel');
+
+                // 4b. Multi-tenant mode: X-Tenant attached on /api/** (except /api/session and cross-origin),
+                //     409 tenant_switched renders banner & navigates Reload to /channels
+                const seenFetches = [];
+                const mtEnv = makeSessionEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme', 'me-tenant-name': 'Acme Corp' },
+                  async (input, init) => {
+                    seenFetches.push({ input, headers: init && init.headers ? new Headers(init.headers) : null });
+                    if (input === '/api/channels/1/messages') {
+                      const payload = { code: 'tenant_switched', activeTenant: 'globex' };
+                      return {
+                        ok: false,
+                        status: 409,
+                        clone() { return { json: async () => payload }; },
+                        json: async () => payload,
+                      };
+                    }
+                    return { ok: true, status: 200, json: async () => ({ authenticated: true, username: 'alice', hasTenant: true, tenantSlug: 'acme' }) };
+                  }
+                );
+                assert.equal(mtEnv.bcInstances.length, 1);
+                assert.equal(mtEnv.bcInstances[0].posted.length, 1);
+                assert.equal(mtEnv.bcInstances[0].posted[0].type, 'tenant-switch');
+                assert.equal(mtEnv.bcInstances[0].posted[0].tenantSlug, 'acme');
+
+                await mtEnv.win.fetch('/api/me');
+                await mtEnv.win.fetch('/api/session');
+                await mtEnv.win.fetch('https://other.example.test/api/me');
+                assert.equal(seenFetches[0].headers.get('X-Tenant'), 'acme');
+                assert.equal(seenFetches[1].headers, null, '/api/session must not receive X-Tenant');
+                assert.equal(seenFetches[2].headers, null, 'Cross-origin fetch must not receive X-Tenant');
+
+                // Trigger 409 tenant_switched
+                await mtEnv.win.fetch('/api/channels/1/messages');
+                await new Promise((r) => setImmediate(r));
+                assert.equal(mtEnv.bodyClasses.has('has-session-lost'), true);
+                assert.equal(mtEnv.appended.length, 1);
+                assert.equal(mtEnv.appended[0].id, 'session-lost');
+                assert.equal(mtEnv.windowEvents.some((e) => e.type === 'chat:signed-out'), true);
+                const reloadBtn = mtEnv.appended[0]._children[1];
+                reloadBtn.click();
+                assert.equal(mtEnv.getNavigatedTo(), '/channels');
+
+                // 4c. BroadcastChannel tenant-switch hint verifies against /api/session before locking the tab
+                let serverActiveTenant = 'acme';
+                const bcEnv = makeSessionEnv(
+                  { 'me-username': 'alice', 'me-tenant-slug': 'acme', 'me-tenant-name': 'Acme Corp' },
+                  async () => ({
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                      authenticated: true,
+                      username: 'alice',
+                      hasTenant: true,
+                      tenantSlug: serverActiveTenant,
+                    }),
+                  })
+                );
+                // Late-loading stale tab from globex broadcasts while server is still on acme -> NO banner
+                bcEnv.bcInstances[0].onmessage({ data: { type: 'tenant-switch', tenantSlug: 'globex' } });
+                await new Promise((r) => setImmediate(r));
+                assert.equal(bcEnv.appended.length, 0, 'Must not lock active tab when /api/session still reports acme');
+                // Server switches to globex -> BroadcastChannel hint triggers check() and locks stale acme tab
+                serverActiveTenant = 'globex';
+                bcEnv.bcInstances[0].onmessage({ data: { type: 'tenant-switch', tenantSlug: 'globex' } });
+                await new Promise((r) => setImmediate(r));
+                assert.equal(bcEnv.appended.length, 1, 'Stale tab must show banner once /api/session reports globex');
+                assert.equal(bcEnv.appended[0].id, 'session-lost');
+
+                // 5. Test shared-stomp.js multi-tenant partitioning (?tenant= query, SharedWorker name
+                //    ichat-ws-v3:<slug>:<username>, ownerKey, and BroadcastChannel tenant-switch teardown)
+                const sharedStompSrc = fs.readFileSync('src/main/resources/static/js/shared-stomp.js', 'utf8');
+                function makeStompEnv(metaMap, enableSharedWorker) {
+                  const workers = [];
+                  const wsUrls = [];
+                  const bcInstances = [];
+                  let sessionCheckCalls = 0;
+                  class FakeSharedWorker {
+                    constructor(url, opts) {
+                      this.url = url;
+                      this.opts = opts;
+                      this.posted = [];
+                      this.port = {
+                        onmessage: null,
+                        started: false,
+                        closed: false,
+                        start() { this.started = true; },
+                        postMessage: (m) => { this.posted.push(m); },
+                        close() { this.closed = true; },
+                      };
+                      workers.push(this);
+                    }
+                  }
+                  class FakeWebSocket {
+                    static OPEN = 1;
+                    constructor(url) {
+                      this.url = url;
+                      this.readyState = 1;
+                      wsUrls.push(url);
+                    }
+                    send() {}
+                    close() {}
+                  }
+                  class FakeBC {
+                    constructor(name) {
+                      this.name = name;
+                      this.onmessage = null;
+                      this.closed = false;
+                      bcInstances.push(this);
+                    }
+                    close() { this.closed = true; }
+                  }
+                  const doc = {
+                    querySelector(sel) {
+                      const m = sel.match(/^meta\\[name="([^"]+)"\\]$/);
+                      if (m && metaMap[m[1]] !== undefined) {
+                        return { getAttribute: (k) => (k === 'content' ? metaMap[m[1]] : null) };
+                      }
+                      return null;
+                    },
+                  };
+                  const win = {
+                    addEventListener() {},
+                    ChatSession: { check() { sessionCheckCalls++; } },
+                    document: doc,
+                  };
+                  const ctx = {
+                    window: win,
+                    document: doc,
+                    SharedWorker: enableSharedWorker ? FakeSharedWorker : undefined,
+                    WebSocket: FakeWebSocket,
+                    BroadcastChannel: FakeBC,
+                    encodeURIComponent,
+                    setTimeout() { return 1; },
+                    clearTimeout() {},
+                    setInterval() { return 1; },
+                    clearInterval() {},
+                    Map, Array, Object, JSON, Number, Math, String, TypeError,
+                  };
+                  vm.runInNewContext(sharedStompSrc, ctx);
+                  return { win, workers, wsUrls, bcInstances, getSessionCheckCalls: () => sessionCheckCalls };
+                }
+
+                // 5a. SharedWorker path partitions name & ownerKey by tenantSlug + username and appends ?tenant=
+                const swEnv = makeStompEnv({ 'me-username': 'alice', 'me-tenant-slug': 'acme' }, true);
+                const swClient = swEnv.win.SharedStomp.create({ brokerURL: 'wss://chat.example.test/ws' });
+                swClient.activate();
+                assert.equal(swEnv.workers.length, 1);
+                assert.equal(swEnv.workers[0].opts.name, 'ichat-ws-v3:acme:alice');
+                const actMsg = swEnv.workers[0].posted.find((m) => m.type === 'activate');
+                assert.equal(actMsg.ownerKey, 'acme:alice');
+                assert.equal(actMsg.tenantSlug, 'acme');
+                assert.equal(actMsg.brokerURL, 'wss://chat.example.test/ws?tenant=acme');
+
+                // Same-tenant broadcast does NOT deactivate; different-tenant broadcast deactivates + checks session
+                swEnv.bcInstances[0].onmessage({ data: { type: 'tenant-switch', tenantSlug: 'acme' } });
+                assert.equal(swEnv.workers[0].port.closed, false);
+                swEnv.bcInstances[0].onmessage({ data: { type: 'tenant-switch', tenantSlug: 'globex' } });
+                assert.equal(swEnv.workers[0].port.closed, true);
+                assert.equal(swEnv.getSessionCheckCalls(), 1);
+
+                // 5b. Direct WebSocket fallback appends ?tenant=<slug>&idleMs=0 (and omits ?tenant= in single-tenant)
+                const directMt = makeStompEnv({ 'me-username': 'alice', 'me-tenant-slug': 'globex' }, false);
+                directMt.win.SharedStomp.create({ brokerURL: 'wss://chat.example.test/ws' }).activate();
+                assert.equal(directMt.wsUrls[0], 'wss://chat.example.test/ws?tenant=globex&idleMs=0');
+
+                const directSingle = makeStompEnv({ 'me-username': 'alice' }, false);
+                directSingle.win.SharedStomp.create({ brokerURL: 'wss://chat.example.test/ws' }).activate();
+                assert.equal(directSingle.wsUrls[0], 'wss://chat.example.test/ws?idleMs=0');
+
                 console.log('JS_BEHAVIOR_OK');
+                })().catch((err) => { console.error(err); process.exit(1); });
                 """;
 
         Process proc = new ProcessBuilder("node", "-e", script)

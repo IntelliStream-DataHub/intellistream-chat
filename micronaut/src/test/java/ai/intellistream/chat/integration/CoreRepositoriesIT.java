@@ -92,29 +92,30 @@ class CoreRepositoriesIT implements TestPropertyProvider {
 
     @Test
     void exercisesCoreChannelMessageAttachmentStorageAndLockingQueries() {
-        var alice = users.save(User.createNew("sub-alice", "alice", "alice@example.test", true, "Alice", true));
-        var bob = users.save(User.createNew("sub-bob", "bob", "bob@example.test", true, "Bob", false));
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var alice = users.save(User.createNew(t, "sub-alice", "alice", "alice@example.test", true, "Alice", true));
+        var bob = users.save(User.createNew(t, "sub-bob", "bob", "bob@example.test", true, "Bob", false));
         assertThat(alice.id()).isNotNull();
-        assertThat(users.findBySubject("sub-alice")).isPresent();
-        assertThat(users.findByEmailIgnoreCase("ALICE@EXAMPLE.TEST")).hasSize(1);
+        assertThat(users.findByTenantIdAndSubject(t, "sub-alice")).isPresent();
+        assertThat(users.findByTenantIdAndEmailIgnoreCase(t, "ALICE@EXAMPLE.TEST")).hasSize(1);
 
         // UserStorage atomic upsert (no prior row) + signed delta floored at 0
         var now = Instant.now();
-        storages.addBytes(alice.id(), 1500L, now);
+        storages.addBytes(t, alice.id(), 1500L, now);
         assertThat(storages.findByUserId(alice.id())).get().extracting(UserStorage::bytesUsed).isEqualTo(1500L);
-        storages.addBytes(alice.id(), -500L, now);
+        storages.addBytes(t, alice.id(), -500L, now);
         assertThat(storages.findByUserId(alice.id())).get().extracting(UserStorage::bytesUsed).isEqualTo(1000L);
         // Floor at zero via both addBytes and releaseBytes
-        storages.addBytes(alice.id(), -9999L, now);
+        storages.addBytes(t, alice.id(), -9999L, now);
         assertThat(storages.findByUserId(alice.id())).get().extracting(UserStorage::bytesUsed).isEqualTo(0L);
-        storages.addBytes(alice.id(), 200L, now);
+        storages.addBytes(t, alice.id(), 200L, now);
         assertThat(storages.releaseBytes(alice.id(), 9999L, now)).isEqualTo(1L);
         assertThat(storages.findByUserId(alice.id())).get().extracting(UserStorage::bytesUsed).isEqualTo(0L);
 
         // Channel + members + reads
-        var general = channels.save(Channel.createNew("general", "General", "Main room", ChannelType.PUBLIC, alice.id()));
-        channelMembers.save(ChannelMember.createNew(general.id(), alice.id(), ChannelRole.ADMIN));
-        channelMembers.save(ChannelMember.createNew(general.id(), bob.id(), ChannelRole.MEMBER));
+        var general = channels.save(Channel.createNew(t, "general", "General", "Main room", ChannelType.PUBLIC, alice.id()));
+        channelMembers.save(ChannelMember.createNew(t, general.id(), alice.id(), ChannelRole.ADMIN));
+        channelMembers.save(ChannelMember.createNew(t, general.id(), bob.id(), ChannelRole.MEMBER));
         assertThat(channelMembers.findMemberUsernamesByChannelId(general.id()))
                 .containsExactlyInAnyOrder("alice", "bob");
         channelReads.upsertLastRead(general.id(), alice.id(), now);
@@ -122,9 +123,9 @@ class CoreRepositoriesIT implements TestPropertyProvider {
         assertThat(channelReads.findByChannelIdAndUserId(general.id(), alice.id())).isPresent();
 
         // Messages, thread reply, soft delete filtering, reactions, mentions, saves
-        var parent = messages.save(Message.createNew(general.id(), alice.id(), "Hello @bob", null));
-        var reply = messages.save(Message.createNew(general.id(), bob.id(), "Reply!", parent.id()));
-        var softDeleted = messages.save(Message.createNew(general.id(), bob.id(), "Moderated", null));
+        var parent = messages.save(Message.createNew(t, general.id(), alice.id(), "Hello @bob", null));
+        var reply = messages.save(Message.createNew(t, general.id(), bob.id(), "Reply!", parent.id()));
+        var softDeleted = messages.save(Message.createNew(t, general.id(), bob.id(), "Moderated", null));
         messages.softDelete(softDeleted.id(), Instant.now(), alice.id());
 
         assertThat(messages.findLiveById(softDeleted.id())).isEmpty();
@@ -146,9 +147,9 @@ class CoreRepositoriesIT implements TestPropertyProvider {
         assertThat(saves.existsByUserIdAndMessageId(alice.id(), parent.id())).isTrue();
 
         // Attachments + tombstone filtering + reply inclusion + channel destroy lock chain inside transaction
-        var liveAtt = attachments.save(Attachment.createNew(parent.id(), "a.bin", "application/octet-stream", 500L, "k-a"));
-        var replyLiveAtt = attachments.save(Attachment.createNew(reply.id(), "r.bin", "application/octet-stream", 150L, "k-r"));
-        var tombAtt = attachments.save(Attachment.createNew(reply.id(), "b.bin", "application/octet-stream", 250L, "k-b"));
+        var liveAtt = attachments.save(Attachment.createNew(t, parent.id(), "a.bin", "application/octet-stream", 500L, "k-a"));
+        var replyLiveAtt = attachments.save(Attachment.createNew(t, reply.id(), "r.bin", "application/octet-stream", 150L, "k-r"));
+        var tombAtt = attachments.save(Attachment.createNew(t, reply.id(), "b.bin", "application/octet-stream", 250L, "k-b"));
         attachments.tombstone(tombAtt.id(), Instant.now(), bob.id(), "bob");
 
         tx.executeWrite(status -> {
@@ -179,20 +180,21 @@ class CoreRepositoriesIT implements TestPropertyProvider {
 
     @Test
     void exercisesConversationAndSecondaryFeatureRepositories() {
-        var carol = users.save(User.createNew("sub-carol", "carol", "carol@example.test", true, "Carol", true));
-        var dave = users.save(User.createNew("sub-dave", "dave", "dave@example.test", true, "Dave", false));
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var carol = users.save(User.createNew(t, "sub-carol", "carol", "carol@example.test", true, "Carol", true));
+        var dave = users.save(User.createNew(t, "sub-dave", "dave", "dave@example.test", true, "Dave", false));
 
         // Direct message conversation + thread + attachment + reaction + lock chain
-        var dm = conversations.save(Conversation.createNew(ConversationType.DIRECT, null,
+        var dm = conversations.save(Conversation.createNew(t, ConversationType.DIRECT, null,
                 carol.id() + ":" + dave.id(), carol.id()));
-        conversationMembers.save(ConversationMember.createNew(dm.id(), carol.id()));
-        conversationMembers.save(ConversationMember.createNew(dm.id(), dave.id()));
+        conversationMembers.save(ConversationMember.createNew(t, dm.id(), carol.id()));
+        conversationMembers.save(ConversationMember.createNew(t, dm.id(), dave.id()));
         assertThat(conversationMembers.findMemberUsernamesByConversationId(dm.id()))
                 .containsExactlyInAnyOrder("carol", "dave");
 
-        var dmParent = conversationMessages.save(ConversationMessage.createNew(dm.id(), carol.id(), "Hi Dave", null));
-        var dmReply = conversationMessages.save(ConversationMessage.createNew(dm.id(), dave.id(), "Hey!", dmParent.id()));
-        var dmAtt = conversationAttachments.save(ConversationAttachment.createNew(
+        var dmParent = conversationMessages.save(ConversationMessage.createNew(t, dm.id(), carol.id(), "Hi Dave", null));
+        var dmReply = conversationMessages.save(ConversationMessage.createNew(t, dm.id(), dave.id(), "Hey!", dmParent.id()));
+        var dmAtt = conversationAttachments.save(ConversationAttachment.createNew(t,
                 dmReply.id(), "doc.pdf", "application/pdf", 700L, "dm-k-1"));
         conversationReactions.save(ConversationReaction.createNew(dmParent.id(), dave.id(), "🎉"));
 
@@ -213,46 +215,46 @@ class CoreRepositoriesIT implements TestPropertyProvider {
         presences.save(new UserPresence(carol.id(), "🚀", "Building Micronaut 5", null, PresenceKind.DND, Instant.now()));
         assertThat(presences.findById(carol.id())).isPresent();
 
-        assertThat(appSettings.findById(AppSettings.SINGLETON_ID)).isPresent();
+        assertThat(appSettings.findById(t)).isPresent();
 
-        var key = apiKeys.save(ApiKey.createNew(carol.id(), "cli", "ichat_1234", "a".repeat(64),
+        var key = apiKeys.save(ApiKey.createNew(t, carol.id(), "cli", "ichat_1234", "a".repeat(64),
                 Instant.now().plus(7, ChronoUnit.DAYS)));
-        assertThat(apiKeys.countActiveByUserId(carol.id(), Instant.now())).isEqualTo(1L);
-        assertThat(apiKeys.revoke(key.id(), carol.id(), Instant.now())).isEqualTo(1L);
-        assertThat(apiKeys.countActiveByUserId(carol.id(), Instant.now())).isEqualTo(0L);
+        assertThat(apiKeys.countActiveByTenantIdAndUserId(t, carol.id(), Instant.now())).isEqualTo(1L);
+        assertThat(apiKeys.revokeForTenant(key.id(), t, carol.id(), Instant.now())).isEqualTo(1L);
+        assertThat(apiKeys.countActiveByTenantIdAndUserId(t, carol.id(), Instant.now())).isEqualTo(0L);
 
-        adminAudits.save(AdminAudit.createNew(carol.id(), "TEST_ACTION", dave.id(), "ref-1", "ok"));
+        adminAudits.save(AdminAudit.createNew(t, carol.id(), "TEST_ACTION", dave.id(), "ref-1", "ok"));
         // System audit rows have NULL actor_id (e.g., retention purge).
-        adminAudits.save(AdminAudit.createNew(null, "RETENTION_PURGE", null, null, "purged 0"));
-        assertThat(adminAudits.findRecent(10))
+        adminAudits.save(AdminAudit.createNew(t, null, "RETENTION_PURGE", null, null, "purged 0"));
+        assertThat(adminAudits.findRecent(t, 10))
                 .extracting(AdminAudit::action)
                 .contains("TEST_ACTION", "RETENTION_PURGE");
 
         // Users with NULL email and NULL display_name round-trip cleanly (including updateIdentity).
-        var noEmailUser = users.save(User.createNew("sub-null", "nouser", null, false, null, false));
+        var noEmailUser = users.save(User.createNew(t, "sub-null", "nouser", null, false, null, false));
         assertThat(users.findById(noEmailUser.id())).get().satisfies(u -> {
             assertThat(u.email()).isNull();
             assertThat(u.displayName()).isNull();
         });
         users.updateIdentity(noEmailUser.id(), "sub-null", "nouser", null, false, null, false);
 
-        linkPreviews.save(new LinkPreview(null, "b".repeat(64), "https://example.com",
+        linkPreviews.save(new LinkPreview(null, t, "b".repeat(64), "https://example.com",
                 LinkPreview.Status.FETCHED, "Example", "Desc", "Example", null, null,
                 Instant.now(), Instant.now()));
-        assertThat(linkPreviews.findByUrlHash("b".repeat(64))).isPresent();
+        assertThat(linkPreviews.findByTenantIdAndUrlHash(t, "b".repeat(64))).isPresent();
 
-        var ch = channels.save(Channel.createNew("polls-room", "Polls", null, ChannelType.PUBLIC, carol.id()));
-        var pollMsg = messages.save(Message.createNew(ch.id(), carol.id(), "Lunch?", null));
-        var poll = polls.save(Poll.createNew(pollMsg.id(), "Lunch?"));
+        var ch = channels.save(Channel.createNew(t, "polls-room", "Polls", null, ChannelType.PUBLIC, carol.id()));
+        var pollMsg = messages.save(Message.createNew(t, ch.id(), carol.id(), "Lunch?", null));
+        var poll = polls.save(Poll.createNew(t, pollMsg.id(), "Lunch?"));
         var opt1 = pollOptions.save(PollOption.createNew(poll.id(), 0, "Tacos"));
         pollVotes.save(PollVote.createNew(poll.id(), opt1.id(), dave.id()));
         assertThat(pollOptions.findByPollIdOrderByPositionAsc(poll.id())).hasSize(1);
         assertThat(pollVotes.tallyByPollId(poll.id())).hasSize(1);
 
-        var rem = reminders.save(Reminder.createNew(ch.id(), carol.id(), carol.id(),
+        var rem = reminders.save(Reminder.createNew(t, ch.id(), carol.id(), carol.id(),
                 Instant.now().minusSeconds(10), "Standup"));
         // Channel-wide reminders have NULL target_id.
-        var chanRem = reminders.save(Reminder.createNew(ch.id(), carol.id(), null,
+        var chanRem = reminders.save(Reminder.createNew(t, ch.id(), carol.id(), null,
                 Instant.now().minusSeconds(5), "Channel standup"));
         tx.executeWrite(status -> {
             var due = reminders.findDueIds(Instant.now(), 10);
@@ -262,9 +264,9 @@ class CoreRepositoriesIT implements TestPropertyProvider {
             return null;
         });
 
-        secrets.save(SecretShare.createNew("sec1234567890123456789", carol.id(), "wifi",
+        secrets.save(SecretShare.createNew(t, "sec1234567890123456789", carol.id(), "wifi",
                 new byte[]{1, 2, 3}, new byte[32], SecretAudience.ANYONE, Instant.now().plus(1, ChronoUnit.DAYS)));
         assertThat(secrets.findByPublicId("sec1234567890123456789")).isPresent();
-        assertThat(secrets.countWaitingByCreator(carol.id(), Instant.now())).isEqualTo(1L);
+        assertThat(secrets.countWaitingByTenantIdAndCreator(t, carol.id(), Instant.now())).isEqualTo(1L);
     }
 }

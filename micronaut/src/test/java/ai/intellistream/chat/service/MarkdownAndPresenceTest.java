@@ -17,6 +17,7 @@
 package ai.intellistream.chat.service;
 
 import ai.intellistream.chat.domain.PresenceKind;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.UserRepository;
 import ai.intellistream.chat.security.ApiKeyAuthentication;
@@ -53,6 +54,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -90,34 +92,46 @@ class MarkdownAndPresenceTest {
 
     @Test
     void presenceTrackerHandlesMultiTabEdgesAndIdleThresholds() {
+        long t = Tenant.DEFAULT_TENANT_ID;
         var tracker = new PresenceTracker();
         Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
 
-        assertThat(tracker.connect("alice", "s1", t0)).isTrue();
-        assertThat(tracker.connect("alice", "s2", t0)).isFalse();
-        assertThat(tracker.isOnline("alice")).isTrue();
-        assertThat(tracker.isIdle("alice", Duration.ofMinutes(1), t0.plusSeconds(30))).isFalse();
-        assertThat(tracker.isIdle("alice", Duration.ofMinutes(1), t0.plusSeconds(61))).isTrue();
+        assertThat(tracker.connect(t, 1L, "alice", "s1", t0)).isTrue();
+        assertThat(tracker.connect(t, 1L, "alice", "s2", t0)).isFalse();
+        assertThat(tracker.isOnline(t, "alice")).isTrue();
+        assertThat(tracker.isIdle(t, "alice", Duration.ofMinutes(1), t0.plusSeconds(30))).isFalse();
+        assertThat(tracker.isIdle(t, "alice", Duration.ofMinutes(1), t0.plusSeconds(61))).isTrue();
 
-        tracker.noteActivity("alice", t0.plusSeconds(60));
-        assertThat(tracker.isIdle("alice", Duration.ofMinutes(1), t0.plusSeconds(90))).isFalse();
+        tracker.noteActivity(1L, t0.plusSeconds(60));
+        assertThat(tracker.isIdle(t, "alice", Duration.ofMinutes(1), t0.plusSeconds(90))).isFalse();
 
-        assertThat(tracker.disconnect("alice", "s1")).isFalse();
-        assertThat(tracker.isOnline("alice")).isTrue();
-        assertThat(tracker.disconnect("alice", "s2")).isTrue();
-        assertThat(tracker.isOnline("alice")).isFalse();
+        assertThat(tracker.disconnect(t, 1L, "alice", "s1")).isFalse();
+        assertThat(tracker.isOnline(t, "alice")).isTrue();
+        // Same username in a second tenant is tracked independently
+        long t2 = 2L;
+        assertThat(tracker.isOnline(t2, "alice")).isFalse();
+        assertThat(tracker.connect(t2, 2L, "alice", "s-t2", t0)).isTrue();
+        assertThat(tracker.isOnline(t2, "alice")).isTrue();
+
+        assertThat(tracker.disconnect(t, 1L, "alice", "s2")).isTrue();
+        assertThat(tracker.isOnline(t, "alice")).isFalse();
+        assertThat(tracker.isOnline(t2, "alice")).isTrue();
+        assertThat(tracker.disconnect(t2, 2L, "alice", "s-t2")).isTrue();
+        assertThat(tracker.isOnline(t2, "alice")).isFalse();
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void awaySweepReturnToActiveBatchingRequeueAndLogoutTeardownWorkEndToEnd() throws Exception {
+        long t = Tenant.DEFAULT_TENANT_ID;
         var tracker = new PresenceTracker();
         var hub = new WsHub(JsonMapper.createDefault(), tracker);
         var presenceService = mock(PresenceService.class);
         when(presenceService.awayThreshold()).thenReturn(Duration.ofMinutes(1));
         var broadcaster = new PresenceBroadcaster(hub, presenceService);
 
-        var base = User.createNew("sub-p", "alice", "alice@example.test", true, "Alice", false);
-        var alice = new User(1L, base.subject(), base.username(), base.email(), base.emailVerified(),
+        var base = User.createNew(t, "sub-p", "alice", "alice@example.test", true, "Alice", false);
+        var alice = new User(1L, t, base.subject(), base.username(), base.email(), base.emailVerified(),
                 base.displayName(), base.createdAt(), base.theme(), base.tutorialDismissed(),
                 base.zoneId(), base.oidcZoneId(), base.detectedZoneId(), base.hourCycle(), base.dateStyle(),
                 base.zonePromptDismissed(), base.notifyDefault(), base.notifyDmDefault(),
@@ -139,16 +153,16 @@ class MarkdownAndPresenceTest {
 
         // 1. Away sweep detects idle user and publishes AWAY via batched broadcaster
         AtomicBoolean failNextFlush = new AtomicBoolean(false);
-        when(presenceService.presenceFor(any(Collection.class))).thenAnswer(inv -> {
+        when(presenceService.presenceFor(eq(t), any(Collection.class))).thenAnswer(inv -> {
             if (failNextFlush.compareAndSet(true, false)) {
                 throw new RuntimeException("transient DB hiccup");
             }
-            Collection<String> names = inv.getArgument(0);
+            Collection<String> names = inv.getArgument(1);
             List<PresenceDto> out = new ArrayList<>(names.size());
             Instant now = Instant.now();
             for (String n : names) {
-                boolean idle = tracker.isIdle(n, Duration.ofMinutes(1), now);
-                PresenceKind kind = !tracker.isOnline(n) ? PresenceKind.OFFLINE
+                boolean idle = tracker.isIdle(t, n, Duration.ofMinutes(1), now);
+                PresenceKind kind = !tracker.isOnline(t, n) ? PresenceKind.OFFLINE
                         : idle ? PresenceKind.AWAY : PresenceKind.ACTIVE;
                 out.add(new PresenceDto(n, kind == PresenceKind.ACTIVE, kind, null, null, null));
             }
@@ -164,16 +178,16 @@ class MarkdownAndPresenceTest {
         sent.clear();
 
         // 2. Second device connects while first was AWAY -> sweep announces return to ACTIVE!
-        tracker.connect("alice", "s-second-device", Instant.now());
+        tracker.connect(t, 1L, "alice", "s-second-device", Instant.now());
         sweeper.sweep();
         broadcaster.flush();
         assertThat(sent).hasSize(1);
         assertThat(sent.getFirst()).contains("\"kind\":\"ACTIVE\"").contains("\"online\":true");
         sent.clear();
-        tracker.disconnect("alice", "s-second-device");
+        tracker.disconnect(t, 1L, "alice", "s-second-device");
 
         // 3. Activity ping on an idle user enqueues username on broadcaster (pure in-memory, zero JDBC)
-        tracker.noteActivity("alice", Instant.now().minusSeconds(120));
+        tracker.noteActivity(1L, Instant.now().minusSeconds(120));
         var handler = new PresenceWsAppHandler(tracker, presenceService, broadcaster, sweeper, new RateLimiter(true));
         handler.handle(watcher, PresenceWsAppHandler.DEST_ACTIVITY, null);
         // Transient DB failure during flush re-queues the batch and delivers it on the next flush
@@ -187,7 +201,7 @@ class MarkdownAndPresenceTest {
 
         // 4. Batching: 250 distinct users in one 500ms window emit ceil(250/200) == 2 array frames
         for (int i = 0; i < 250; i++) {
-            broadcaster.publish("user-" + i);
+            broadcaster.publish(t, "user-" + i);
         }
         broadcaster.flush();
         assertThat(sent).hasSize(2);
@@ -198,7 +212,7 @@ class MarkdownAndPresenceTest {
         try {
             UserRepository throwingRepo = mock(UserRepository.class);
             CountDownLatch throwingCalled = new CountDownLatch(1);
-            when(throwingRepo.findBySubject("sub-p")).thenAnswer(inv -> {
+            when(throwingRepo.findAllBySubject("sub-p")).thenAnswer(inv -> {
                 throwingCalled.countDown();
                 throw new RuntimeException("Hikari timeout");
             });
@@ -209,7 +223,7 @@ class MarkdownAndPresenceTest {
             assertThat(throwingCalled.await(5, TimeUnit.SECONDS)).isTrue();
 
             UserRepository workingRepo = mock(UserRepository.class);
-            when(workingRepo.findBySubject("sub-p")).thenReturn(Optional.of(alice));
+            when(workingRepo.findAllBySubject("sub-p")).thenReturn(List.of(alice));
             CountDownLatch offlineFired = new CountDownLatch(1);
             AtomicReference<String> offlineUser = new AtomicReference<>();
             hub.setOfflineListener(c -> {
@@ -220,7 +234,7 @@ class MarkdownAndPresenceTest {
             logoutListener.onLogout(new LogoutEvent(browserAuth, null, null));
             assertThat(offlineFired.await(5, TimeUnit.SECONDS)).isTrue();
             verify(watcherSession, org.mockito.Mockito.timeout(2000)).close(CloseReason.NORMAL);
-            assertThat(tracker.isOnline("alice")).isFalse();
+            assertThat(tracker.isOnline(t, "alice")).isFalse();
             assertThat(offlineUser.get()).isEqualTo("alice");
         } finally {
             exec.shutdownNow();

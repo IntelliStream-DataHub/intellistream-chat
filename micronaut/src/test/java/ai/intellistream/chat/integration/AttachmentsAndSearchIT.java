@@ -17,6 +17,7 @@
 package ai.intellistream.chat.integration;
 
 import ai.intellistream.chat.domain.ChannelType;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.StorageQuotaService;
 import ai.intellistream.chat.repository.UserRepository;
@@ -130,12 +131,13 @@ class AttachmentsAndSearchIT implements TestPropertyProvider {
 
     @Test
     void attachmentsQuotasFilesAvatarsAndLuceneSearchEndToEnd() throws Exception {
-        var alice = users.save(User.createNew("sub-5c-alice", "alice5c", "alice5c@example.test", true, "Alice 5C", false));
-        var bob = users.save(User.createNew("sub-5c-bob", "bob5c", "bob5c@example.test", true, "Bob 5C", false));
-        var admin = users.save(User.createNew("sub-5c-admin", "admin5c", "admin5c@example.test", true, "Admin 5C", true));
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var alice = users.save(User.createNew(t, "sub-5c-alice", "alice5c", "alice5c@example.test", true, "Alice 5C", false));
+        var bob = users.save(User.createNew(t, "sub-5c-bob", "bob5c", "bob5c@example.test", true, "Bob 5C", false));
+        var admin = users.save(User.createNew(t, "sub-5c-admin", "admin5c", "admin5c@example.test", true, "Admin 5C", true));
 
-        String aliceTok = apiKeys.create(alice.id(), "alice-5c", 7).rawToken();
-        String bobTok = apiKeys.create(bob.id(), "bob-5c", 7).rawToken();
+        String aliceTok = apiKeys.create(alice, "alice-5c", 7).rawToken();
+        String bobTok = apiKeys.create(bob, "bob-5c", 7).rawToken();
 
         var pubChan = channelService.create("pub-5c", "Public 5C", ChannelType.PUBLIC, alice, false);
         var privChan = channelService.create("priv-5c", "Private 5C", ChannelType.PRIVATE, alice, false);
@@ -254,7 +256,7 @@ class AttachmentsAndSearchIT implements TestPropertyProvider {
         assertThat(dmDl.body()).isEqualTo(dmBytes);
 
         // Admin (not a member of Alice+Bob DM) gets 404
-        String adminTok = apiKeys.create(admin.id(), "admin-5c", 7).rawToken();
+        String adminTok = apiKeys.create(admin, "admin-5c", 7).rawToken();
         assertThatThrownBy(() -> client.toBlocking().exchange(
                 HttpRequest.GET(dmAtt.downloadUrl()).bearerAuth(adminTok), byte[].class))
                 .isInstanceOf(HttpClientResponseException.class)
@@ -358,7 +360,7 @@ class AttachmentsAndSearchIT implements TestPropertyProvider {
         assertThat(quotas.usageFor(alice).bytesUsed()).isEqualTo(usedBeforeDel - mdBytes.length);
 
         // 10. Username rename reindexes author messages so from:<newname> matches
-        userService.upsert(new UserService.ClaimView(
+        userService.upsert(t, new UserService.ClaimView(
                 alice.subject(), "alice5c-renamed", alice.email(), true, "Alice Renamed", false));
         var byNewAuthor = client.toBlocking().retrieve(
                 HttpRequest.GET("/api/search?q=from:alice5c-renamed").bearerAuth(bobTok),

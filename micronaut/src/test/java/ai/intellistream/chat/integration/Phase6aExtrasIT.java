@@ -18,6 +18,7 @@ package ai.intellistream.chat.integration;
 
 import ai.intellistream.chat.domain.ChannelType;
 import ai.intellistream.chat.domain.LinkPreview;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.linkpreview.LinkUrls;
 import ai.intellistream.chat.repository.LinkPreviewRepository;
@@ -120,10 +121,11 @@ class Phase6aExtrasIT implements TestPropertyProvider {
 
     @Test
     void pollsSlashCommandsRemindersLinkPreviewsAndPasteEndToEnd() throws Exception {
-        var alice = users.save(User.createNew("sub-6a-alice", "alice6a", "alice6a@example.test", true, "Alice 6A", false));
-        var bob = users.save(User.createNew("sub-6a-bob", "bob6a", "bob6a@example.test", true, "Bob 6A", false));
-        String aliceTok = apiKeys.create(alice.id(), "alice-6a", 7).rawToken();
-        String bobTok = apiKeys.create(bob.id(), "bob-6a", 7).rawToken();
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var alice = users.save(User.createNew(t, "sub-6a-alice", "alice6a", "alice6a@example.test", true, "Alice 6A", false));
+        var bob = users.save(User.createNew(t, "sub-6a-bob", "bob6a", "bob6a@example.test", true, "Bob 6A", false));
+        String aliceTok = apiKeys.create(alice, "alice-6a", 7).rawToken();
+        String bobTok = apiKeys.create(bob, "bob-6a", 7).rawToken();
 
         var chan = channelService.create("extras-6a", "Extras", ChannelType.PUBLIC, alice, false);
         channelService.join(chan, bob);
@@ -200,7 +202,7 @@ class Phase6aExtrasIT implements TestPropertyProvider {
         Files.createDirectories(TEMP_ROOT.resolve("link-previews"));
         byte[] fakePng = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
         Files.write(TEMP_ROOT.resolve("link-previews").resolve(imgKey), fakePng);
-        linkPreviewRepo.upsert(LinkUrls.hash(demoUrl), demoUrl, LinkPreview.Status.FETCHED,
+        linkPreviewRepo.upsert(t, LinkUrls.hash(demoUrl), demoUrl, LinkPreview.Status.FETCHED,
                 "Micronaut 5 Release", "Fast AOT framework", "Example Org",
                 imgKey, "image/png", Instant.now(), Instant.now());
 

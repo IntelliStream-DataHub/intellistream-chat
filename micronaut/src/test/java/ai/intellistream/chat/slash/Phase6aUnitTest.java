@@ -19,6 +19,7 @@ package ai.intellistream.chat.slash;
 import ai.intellistream.chat.domain.DateStyle;
 import ai.intellistream.chat.domain.HourCycle;
 import ai.intellistream.chat.domain.NotificationLevel;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.i18n.LocaleZones;
 import ai.intellistream.chat.i18n.TimeFormats;
@@ -52,6 +53,7 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -60,7 +62,7 @@ import static org.mockito.Mockito.when;
 class Phase6aUnitTest {
 
     private static User userWithZones(String zoneId, String detectedZoneId, String oidcZoneId) {
-        return new User(1L, "sub-1", "alice", "alice@example.com", true, "Alice",
+        return new User(1L, Tenant.DEFAULT_TENANT_ID, "sub-1", "alice", "alice@example.com", true, "Alice",
                 Instant.now(), "default", false,
                 zoneId, oidcZoneId, detectedZoneId,
                 HourCycle.AUTO, DateStyle.AUTO, false,
@@ -183,7 +185,7 @@ class Phase6aUnitTest {
         props.setQueueCapacity(1);
 
         var repo = mock(LinkPreviewRepository.class);
-        when(repo.findByUrlHash(anyString())).thenReturn(Optional.empty());
+        when(repo.findByTenantIdAndUrlHash(anyLong(), anyString())).thenReturn(Optional.empty());
 
         SynchronousTransactionManager<Connection> tx = mock(SynchronousTransactionManager.class);
         var started = new CountDownLatch(1);
@@ -197,19 +199,20 @@ class Phase6aUnitTest {
             return Optional.empty();
         });
 
+        long t = Tenant.DEFAULT_TENANT_ID;
         var svc = new LinkPreviewService(props, repo, tx, fetcher);
         try {
-            var f1 = svc.resolve("https://example.org/1");
+            var f1 = svc.resolve(t, "https://example.org/1");
             assertThat(started.await(2, TimeUnit.SECONDS)).isTrue();
-            var f2 = svc.resolve("https://example.org/2"); // fills the 1-slot queue
+            var f2 = svc.resolve(t, "https://example.org/2"); // fills the 1-slot queue
             // 3rd URL overflows queue: must NOT throw IllegalStateException("Recursive update")
-            var f3 = svc.resolve("https://example.org/3");
+            var f3 = svc.resolve(t, "https://example.org/3");
             assertThat(f3.get(2, TimeUnit.SECONDS)).isEmpty();
             release.countDown();
             f1.get(5, TimeUnit.SECONDS);
             f2.get(5, TimeUnit.SECONDS);
             // Retrying URL 3 after queue drains must not be poisoned in inFlight
-            var f3Retry = svc.resolve("https://example.org/3");
+            var f3Retry = svc.resolve(t, "https://example.org/3");
             assertThat(f3Retry.get(5, TimeUnit.SECONDS)).isEmpty();
             verify(fetcher).fetchPage("https://example.org/3");
         } finally {

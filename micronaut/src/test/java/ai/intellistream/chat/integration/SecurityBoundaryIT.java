@@ -23,6 +23,7 @@ import ai.intellistream.chat.domain.ChannelType;
 import ai.intellistream.chat.domain.Message;
 import ai.intellistream.chat.domain.NotificationLevel;
 import ai.intellistream.chat.domain.PresenceKind;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.SuspensionRegistry;
 import ai.intellistream.chat.repository.ChannelMemberRepository;
@@ -35,7 +36,9 @@ import ai.intellistream.chat.security.BearerJwtAuthenticationFactory;
 import ai.intellistream.chat.security.CsrfProtectionFilter;
 import ai.intellistream.chat.security.CurrentUser;
 import ai.intellistream.chat.security.KeycloakOpenIdAuthenticationMapper;
+import ai.intellistream.chat.security.KeycloakOrgClaimsParser;
 import ai.intellistream.chat.security.KeycloakRolesFinder;
+import ai.intellistream.chat.security.TenantContext;
 import ai.intellistream.chat.security.UnauthenticatedException;
 import ai.intellistream.chat.service.ApiKeyService;
 import ai.intellistream.chat.service.AppSettingsService;
@@ -129,7 +132,14 @@ class SecurityBoundaryIT implements TestPropertyProvider {
         assertThat(jwtAuthenticationFactory).isInstanceOf(BearerJwtAuthenticationFactory.class);
         assertThat(openIdAuthenticationMapper).isInstanceOf(KeycloakOpenIdAuthenticationMapper.class);
 
-        // Verify KeycloakOpenIdAuthenticationMapper maps realm_access.roles -> ROLE_ADMIN and preserves `sub`
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var adminTenant = new TenantContext(
+                t, Tenant.DEFAULT_SLUG, Tenant.DEFAULT_KEYCLOAK_ORG_ID, "Default Workspace", true, List.of());
+        var memberTenant = new TenantContext(
+                t, Tenant.DEFAULT_SLUG, Tenant.DEFAULT_KEYCLOAK_ORG_ID, "Default Workspace", false, List.of());
+
+        // Verify KeycloakOpenIdAuthenticationMapper parses organization claims without granting global ROLE_ADMIN,
+        // preserves `sub`, and derives workspace-admin strictly from TenantContext.tenantAdmin()
         OpenIdClaims mockClaims = org.mockito.Mockito.mock(OpenIdClaims.class);
         org.mockito.Mockito.when(mockClaims.getSubject()).thenReturn("oidc-sub-admin-1");
         org.mockito.Mockito.when(mockClaims.getClaims()).thenReturn(Map.of(
@@ -137,7 +147,11 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                 "preferred_username", "oidcadm",
                 "email", "oidcadm@example.test",
                 "email_verified", true,
-                "realm_access", Map.of("roles", List.of("ichat-admin"))));
+                "realm_access", Map.of("roles", List.of("ichat-admin")),
+                KeycloakOrgClaimsParser.ORGANIZATION_CLAIM, Map.of(
+                        Tenant.DEFAULT_SLUG, Map.of(
+                                "id", Tenant.DEFAULT_KEYCLOAK_ORG_ID,
+                                "groups", List.of(KeycloakOrgClaimsParser.DEFAULT_ADMIN_GROUP)))));
         var tokenResponse = new OpenIdTokenResponse();
         tokenResponse.setIdToken("mock-id-token-xyz");
         var oidcFuture = new java.util.concurrent.CompletableFuture<io.micronaut.security.authentication.AuthenticationResponse>();
@@ -153,13 +167,21 @@ class SecurityBoundaryIT implements TestPropertyProvider {
         assertThat(oidcResp).isNotNull();
         assertThat(oidcResp.isAuthenticated()).isTrue();
         var mappedAuth = oidcResp.getAuthentication().orElseThrow();
-        assertThat(mappedAuth.getRoles()).contains(KeycloakRolesFinder.ROLE_ADMIN);
+        assertThat(mappedAuth.getRoles())
+                .contains(KeycloakRolesFinder.ROLE_USER)
+                .doesNotContain(KeycloakRolesFinder.ROLE_ADMIN);
         assertThat(mappedAuth.getAttributes().get("sub")).isEqualTo("oidc-sub-admin-1");
         assertThat(mappedAuth.getAttributes().get("openIdToken")).isEqualTo("mock-id-token-xyz");
-        assertThat(CurrentUser.isWorkspaceAdmin(mappedAuth)).isTrue();
+        var parsedOrgs = KeycloakOpenIdAuthenticationMapper.organizationsOf(mappedAuth, new KeycloakOrgClaimsParser());
+        assertThat(parsedOrgs).singleElement().satisfies(org -> {
+            assertThat(org.keycloakOrgId()).isEqualTo(Tenant.DEFAULT_KEYCLOAK_ORG_ID);
+            assertThat(org.isAdmin(KeycloakOrgClaimsParser.DEFAULT_ADMIN_GROUP)).isTrue();
+        });
+        assertThat(CurrentUser.isWorkspaceAdmin(mappedAuth, adminTenant)).isTrue();
+        assertThat(CurrentUser.isWorkspaceAdmin(mappedAuth, memberTenant)).isFalse();
 
         // CurrentUser.claimsOf fails closed when immutable `sub` claim is missing
-        assertThatThrownBy(() -> CurrentUser.claimsOf(Authentication.build("alice", List.of("ROLE_USER"))))
+        assertThatThrownBy(() -> CurrentUser.claimsOf(Authentication.build("alice", List.of("ROLE_USER")), memberTenant))
                 .isInstanceOf(UnauthenticatedException.class);
 
         // Login redirect points to Micronaut OAuth2 Keycloak login endpoint without hitting Keycloak
@@ -194,8 +216,8 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                 .satisfies(ex -> assertThat(((HttpClientResponseException) ex).getStatus().getCode()).isEqualTo(401));
 
         // Create an admin user and mint a personal API key — API key MUST NOT grant ROLE_ADMIN.
-        var admin = users.save(User.createNew("sub-sec-admin", "secadmin", "secadmin@example.test", true, "Sec Admin", true));
-        var created = apiKeys.create(admin.id(), "automation", 7);
+        var admin = users.save(User.createNew(t, "sub-sec-admin", "secadmin", "secadmin@example.test", true, "Sec Admin", true));
+        var created = apiKeys.create(admin, "automation", 7);
 
         var meResp = client.toBlocking().exchange(
                 HttpRequest.GET("/api/me").bearerAuth(created.rawToken()), String.class);
@@ -451,8 +473,8 @@ class SecurityBoundaryIT implements TestPropertyProvider {
         suspensions.unsuspend(admin);
 
         // AppSettingsService + PresenceService wire contract + manual override while offline
-        var updatedTitle = appSettings.updateTitle("IntelliStream MN5");
-        assertThat(appSettings.current().title()).isEqualTo("IntelliStream MN5");
+        var updatedTitle = appSettings.updateTitle(t, "IntelliStream MN5");
+        assertThat(appSettings.current(t).title()).isEqualTo("IntelliStream MN5");
         assertThat(updatedTitle.title()).isEqualTo("IntelliStream MN5");
 
         var statusDto = presenceService.setStatus(admin, "🚀", "Shipping MN5", null);
@@ -470,10 +492,10 @@ class SecurityBoundaryIT implements TestPropertyProvider {
 
         // MentionService: private channel never leaks mentions to outsiders AND @channel excludes
         // both explicit channel NONE mutes AND untouched DEFAULT memberships whose account default is NONE
-        var memberUser = users.save(User.createNew("sub-m-member", "mmember", "mmember@example.test", true, "Member", false));
-        var mutedUser = users.save(User.createNew("sub-m-muted", "mmuted", "mmuted@example.test", true, "Muted", false));
-        var defaultMutedBase = User.createNew("sub-m-defmuted", "mdefmuted", "mdefmuted@example.test", true, "DefMuted", false);
-        var defaultMutedUser = users.save(new User(null, defaultMutedBase.subject(), defaultMutedBase.username(),
+        var memberUser = users.save(User.createNew(t, "sub-m-member", "mmember", "mmember@example.test", true, "Member", false));
+        var mutedUser = users.save(User.createNew(t, "sub-m-muted", "mmuted", "mmuted@example.test", true, "Muted", false));
+        var defaultMutedBase = User.createNew(t, "sub-m-defmuted", "mdefmuted", "mdefmuted@example.test", true, "DefMuted", false);
+        var defaultMutedUser = users.save(new User(null, t, defaultMutedBase.subject(), defaultMutedBase.username(),
                 defaultMutedBase.email(), defaultMutedBase.emailVerified(), defaultMutedBase.displayName(),
                 defaultMutedBase.createdAt(), defaultMutedBase.theme(), defaultMutedBase.tutorialDismissed(),
                 defaultMutedBase.zoneId(), defaultMutedBase.oidcZoneId(), defaultMutedBase.detectedZoneId(),
@@ -481,14 +503,14 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                 NotificationLevel.NONE, defaultMutedBase.notifyDmDefault(), defaultMutedBase.emailNotifyEnabled(),
                 defaultMutedBase.emailNotifyDelayMinutes(), defaultMutedBase.emailNotifyRepeatMinutes(),
                 null, null, null, null, false, null, null, null));
-        var outsiderUser = users.save(User.createNew("sub-m-out", "moutsider", "moutsider@example.test", true, "Outsider", false));
-        var privChannel = channels.save(Channel.createNew("priv-mentions", "priv-mentions", null, ChannelType.PRIVATE, admin.id()));
-        channelMembers.save(ChannelMember.createNew(privChannel.id(), admin.id(), ChannelRole.ADMIN));
-        channelMembers.save(ChannelMember.createNew(privChannel.id(), memberUser.id(), ChannelRole.MEMBER));
-        channelMembers.save(ChannelMember.createNew(privChannel.id(), defaultMutedUser.id(), ChannelRole.MEMBER));
-        channelMembers.save(new ChannelMember(null, privChannel.id(), mutedUser.id(), ChannelRole.MEMBER,
+        var outsiderUser = users.save(User.createNew(t, "sub-m-out", "moutsider", "moutsider@example.test", true, "Outsider", false));
+        var privChannel = channels.save(Channel.createNew(t, "priv-mentions", "priv-mentions", null, ChannelType.PRIVATE, admin.id()));
+        channelMembers.save(ChannelMember.createNew(t, privChannel.id(), admin.id(), ChannelRole.ADMIN));
+        channelMembers.save(ChannelMember.createNew(t, privChannel.id(), memberUser.id(), ChannelRole.MEMBER));
+        channelMembers.save(ChannelMember.createNew(t, privChannel.id(), defaultMutedUser.id(), ChannelRole.MEMBER));
+        channelMembers.save(new ChannelMember(null, t, privChannel.id(), mutedUser.id(), ChannelRole.MEMBER,
                 java.time.Instant.now(), NotificationLevel.NONE, false, null, null, null, null, null));
-        var msg = messages.save(Message.createNew(privChannel.id(), admin.id(),
+        var msg = messages.save(Message.createNew(t, privChannel.id(), admin.id(),
                 "Hey @mmember @moutsider @channel", null));
         java.util.Set<Long> mentionedIds = txManager.executeWrite(st ->
                 mentionService.recordChannelMentions(msg.id(), privChannel, admin.id(), msg.bodyMarkdown()));
@@ -497,7 +519,7 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                 .containsExactly(memberUser.id());
 
         // Revoking the key immediately yields 401
-        apiKeys.revoke(admin.id(), created.key().id());
+        apiKeys.revoke(t, admin.id(), created.key().id());
         assertThatThrownBy(() -> client.toBlocking().exchange(
                 HttpRequest.GET("/api/me").bearerAuth(created.rawToken()), String.class))
                 .isInstanceOf(HttpClientResponseException.class)
@@ -507,21 +529,22 @@ class SecurityBoundaryIT implements TestPropertyProvider {
     @Test
     void userServiceSanitizesHandlesSuffixesCollisionsHandlesConcurrentFirstLoginsAndRelinksVerifiedEmail()
             throws Exception {
+        long t = Tenant.DEFAULT_TENANT_ID;
         // Email-shaped preferred_username strips @domain; hostile characters fall back to user-<subPrefix>
-        var emailUser = userService.upsert(new UserService.ClaimView(
+        var emailUser = userService.upsert(t, new UserService.ClaimView(
                 "sub-email-1", "olav@example.test", "olav@example.test", true, "Olav", false));
         assertThat(emailUser.username()).isEqualTo("olav");
 
-        var hostile = userService.upsert(new UserService.ClaimView(
+        var hostile = userService.upsert(t, new UserService.ClaimView(
                 "sub-hostile-99", "bad user <script>", "hostile@example.test", false, "Hostile", false));
         assertThat(hostile.username()).isEqualTo("user-subhostile99");
 
         // Case-insensitive collision suffixing: second distinct subject wanting "OLAV" gets suffixed
-        var collision = userService.upsert(new UserService.ClaimView(
+        var collision = userService.upsert(t, new UserService.ClaimView(
                 "sub-col2", "OLAV", "olav2@example.test", false, "Olav 2", false));
         assertThat(collision.username()).isEqualTo("OLAV-subcol");
         // Re-upserting the suffixed user keeps their suffixed handle instead of violating uk_users_username_lower
-        var collisionAgain = userService.upsert(new UserService.ClaimView(
+        var collisionAgain = userService.upsert(t, new UserService.ClaimView(
                 "sub-col2", "OLAV", "olav2@example.test", false, "Olav Two", false));
         assertThat(collisionAgain.id()).isEqualTo(collision.id());
         assertThat(collisionAgain.username()).isEqualTo("OLAV-subcol");
@@ -535,7 +558,7 @@ class SecurityBoundaryIT implements TestPropertyProvider {
             for (int i = 0; i < threads; i++) {
                 futures.add(pool.submit(() -> {
                     barrier.await();
-                    return userService.upsert(new UserService.ClaimView(
+                    return userService.upsert(t, new UserService.ClaimView(
                             "sub-race-first", "raceuser", "race@example.test", true, "Race User", false)).id();
                 }));
             }
@@ -553,7 +576,7 @@ class SecurityBoundaryIT implements TestPropertyProvider {
                 final int idx = i;
                 distinctFutures.add(pool.submit(() -> {
                     distinctBarrier.await();
-                    return userService.upsert(new UserService.ClaimView(
+                    return userService.upsert(t, new UserService.ClaimView(
                             "sub-distinct-race-" + idx, "racedhandle",
                             "raced" + idx + "@example.test", false, "Raced " + idx, false));
                 }));
@@ -571,20 +594,20 @@ class SecurityBoundaryIT implements TestPropertyProvider {
         }
 
         // Fast path + admin revocation miss
-        assertThat(userService.findUnchanged(new UserService.ClaimView(
+        assertThat(userService.findUnchanged(t, new UserService.ClaimView(
                 "sub-email-1", "olav", "olav@example.test", true, "Olav", false))).isPresent();
-        assertThat(userService.findUnchanged(new UserService.ClaimView(
+        assertThat(userService.findUnchanged(t, new UserService.ClaimView(
                 "sub-email-1", "olav", "olav@example.test", true, "Olav", true))).isEmpty();
 
         // Unverified email with new subject must NOT hijack the existing account
-        var unverified = userService.upsert(new UserService.ClaimView(
+        var unverified = userService.upsert(t, new UserService.ClaimView(
                 "new-unverified-sub", "otheruser", "olav@example.test", false, "Other", false));
         assertThat(unverified.id()).isNotEqualTo(emailUser.id());
 
         // Single account with verified email DOES relink when a new subject arrives
-        var solo = userService.upsert(new UserService.ClaimView(
+        var solo = userService.upsert(t, new UserService.ClaimView(
                 "solo-old-sub", "solouser", "solo@example.test", true, "Solo", false));
-        var relinked = userService.upsert(new UserService.ClaimView(
+        var relinked = userService.upsert(t, new UserService.ClaimView(
                 "solo-new-sub", "solouser", "solo@example.test", true, "Solo", false));
         assertThat(relinked.id()).isEqualTo(solo.id());
         assertThat(relinked.subject()).isEqualTo("solo-new-sub");

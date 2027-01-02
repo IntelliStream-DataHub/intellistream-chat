@@ -23,6 +23,7 @@ import ai.intellistream.chat.domain.ChannelType;
 import ai.intellistream.chat.domain.Conversation;
 import ai.intellistream.chat.domain.ConversationMember;
 import ai.intellistream.chat.domain.ConversationType;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.ChannelMemberRepository;
 import ai.intellistream.chat.repository.ChannelRepository;
@@ -94,18 +95,19 @@ class WebSocketAccessIT implements TestPropertyProvider {
 
     @Test
     void enforcesAuthRoomMembershipZeroCopyFanOutRevocationAndSuspensionOverRealNettyWs() throws Exception {
-        var alice = users.save(User.createNew("sub-ws-alice", "wsalice", "wsalice@example.test", true, "WS Alice", false));
-        var bob = users.save(User.createNew("sub-ws-bob", "wsbob", "wsbob@example.test", true, "WS Bob", false));
-        var aliceKey = apiKeys.create(alice.id(), "ws-alice", 7).rawToken();
-        var bobKey = apiKeys.create(bob.id(), "ws-bob", 7).rawToken();
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var alice = users.save(User.createNew(t, "sub-ws-alice", "wsalice", "wsalice@example.test", true, "WS Alice", false));
+        var bob = users.save(User.createNew(t, "sub-ws-bob", "wsbob", "wsbob@example.test", true, "WS Bob", false));
+        var aliceKey = apiKeys.create(alice, "ws-alice", 7).rawToken();
+        var bobKey = apiKeys.create(bob, "ws-bob", 7).rawToken();
 
-        var publicCh = channels.save(Channel.createNew("ws-public", "ws-public", null, ChannelType.PUBLIC, alice.id()));
-        var privateCh = channels.save(Channel.createNew("ws-private", "ws-private", null, ChannelType.PRIVATE, alice.id()));
-        channelMembers.save(ChannelMember.createNew(privateCh.id(), alice.id(), ChannelRole.ADMIN));
+        var publicCh = channels.save(Channel.createNew(t, "ws-public", "ws-public", null, ChannelType.PUBLIC, alice.id()));
+        var privateCh = channels.save(Channel.createNew(t, "ws-private", "ws-private", null, ChannelType.PRIVATE, alice.id()));
+        channelMembers.save(ChannelMember.createNew(t, privateCh.id(), alice.id(), ChannelRole.ADMIN));
 
-        var dm = conversations.save(new Conversation(null, ConversationType.DIRECT, "dm:" + alice.id() + ":" + bob.id(),
+        var dm = conversations.save(new Conversation(null, t, ConversationType.DIRECT, "dm:" + alice.id() + ":" + bob.id(),
                 null, alice.id(), Instant.now()));
-        conversationMembers.save(ConversationMember.createNew(dm.id(), alice.id()));
+        conversationMembers.save(ConversationMember.createNew(t, dm.id(), alice.id()));
 
         URI wsUri = URI.create("ws://127.0.0.1:" + server.getPort() + "/ws");
         var httpClient = HttpClient.newHttpClient();

@@ -19,6 +19,7 @@ package ai.intellistream.chat.integration;
 import ai.intellistream.chat.domain.ChannelRole;
 import ai.intellistream.chat.domain.ChannelType;
 import ai.intellistream.chat.domain.NotificationLevel;
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.repository.MessageRepository;
 import ai.intellistream.chat.repository.UserRepository;
@@ -106,13 +107,14 @@ class MessagingAndChannelFlowIT implements TestPropertyProvider {
 
     @Test
     void fullChannelMessagingWebSocketConversationsAndPreferencesFlow() throws Exception {
-        var alice = users.save(User.createNew("sub-5b-alice", "alice5b", "alice5b@example.test", true, "Alice 5B", false));
-        var bob = users.save(User.createNew("sub-5b-bob", "bob5b", "bob5b@example.test", true, "Bob 5B", false));
-        var carol = users.save(User.createNew("sub-5b-carol", "carol5b", "carol5b@example.test", true, "Carol 5B", false));
+        long t = Tenant.DEFAULT_TENANT_ID;
+        var alice = users.save(User.createNew(t, "sub-5b-alice", "alice5b", "alice5b@example.test", true, "Alice 5B", false));
+        var bob = users.save(User.createNew(t, "sub-5b-bob", "bob5b", "bob5b@example.test", true, "Bob 5B", false));
+        var carol = users.save(User.createNew(t, "sub-5b-carol", "carol5b", "carol5b@example.test", true, "Carol 5B", false));
 
-        String aliceTok = apiKeys.create(alice.id(), "alice-key", 7).rawToken();
-        String bobTok = apiKeys.create(bob.id(), "bob-key", 7).rawToken();
-        String carolTok = apiKeys.create(carol.id(), "carol-key", 7).rawToken();
+        String aliceTok = apiKeys.create(alice, "alice-key", 7).rawToken();
+        String bobTok = apiKeys.create(bob, "bob-key", 7).rawToken();
+        String carolTok = apiKeys.create(carol, "carol-key", 7).rawToken();
 
         // Browser session for a workspace admin (so we can test workspace-admin-only channel destroy + API key CRUD)
         var jdkHttp = java.net.http.HttpClient.newHttpClient();
@@ -412,7 +414,7 @@ class MessagingAndChannelFlowIT implements TestPropertyProvider {
             // 13. Last-admin departure hands over ADMIN to oldest remaining member (Bob)
             client.toBlocking().exchange(
                     HttpRequest.POST("/api/channels/" + pub.id() + "/leave", "").bearerAuth(aliceTok), Void.class);
-            var reloadedPub = channelService.requireById(pub.id());
+            var reloadedPub = channelService.requireById(t, pub.id());
             assertThat(channelService.isAdmin(reloadedPub, bob)).isTrue();
             assertThat(channelService.members(reloadedPub)).singleElement()
                     .satisfies(m -> assertThat(m.role()).isEqualTo(ChannelRole.ADMIN));

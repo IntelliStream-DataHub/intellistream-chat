@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.ws;
 
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.moderation.AccountSuspendedException;
 import ai.intellistream.chat.moderation.SuspensionRegistry;
@@ -63,8 +64,8 @@ import static org.mockito.Mockito.when;
 class WsInboundGateAndHubTest {
 
     private static User userWithId(long id, String username) {
-        var base = User.createNew("sub-" + id, username, username + "@example.test", true, username, false);
-        return new User(id, base.subject(), base.username(), base.email(), base.emailVerified(),
+        var base = User.createNew(Tenant.DEFAULT_TENANT_ID, "sub-" + id, username, username + "@example.test", true, username, false);
+        return new User(id, Tenant.DEFAULT_TENANT_ID, base.subject(), base.username(), base.email(), base.emailVerified(),
                 base.displayName(), base.createdAt(), base.theme(), base.tutorialDismissed(),
                 base.zoneId(), base.oidcZoneId(), base.detectedZoneId(), base.hourCycle(), base.dateStyle(),
                 base.zonePromptDismissed(), base.notifyDefault(), base.notifyDmDefault(),

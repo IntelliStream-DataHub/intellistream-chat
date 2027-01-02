@@ -16,6 +16,7 @@
 
 package ai.intellistream.chat.perf;
 
+import ai.intellistream.chat.domain.Tenant;
 import ai.intellistream.chat.domain.User;
 import ai.intellistream.chat.security.RateLimiter;
 import ai.intellistream.chat.service.ChannelAccessCache;
@@ -59,7 +60,7 @@ import static org.mockito.Mockito.when;
 class PerformanceAndMemoryOptimizationTest {
 
     @Test
-    void wsHubSendRawJsonToUsernamesSharesSingleDirectByteBufAndReleasesCleanly() {
+    void wsHubSendRawJsonToUserIdsSharesSingleDirectByteBufAndReleasesCleanly() {
         var hub = new WsHub(JsonMapper.createDefault());
         Channel ch1 = mockWritableNettyChannel();
         Channel ch2 = mockWritableNettyChannel();
@@ -71,8 +72,8 @@ class PerformanceAndMemoryOptimizationTest {
         hub.subscribe(c1, "sub-1", WsHub.userQueueInternalKey(1L, "/user/queue/channel-alerts"));
         hub.subscribe(c2, "sub-2", WsHub.userQueueInternalKey(2L, "/user/queue/channel-alerts"));
 
-        int delivered = hub.sendRawJsonToUsernames(
-                List.of("alice", "bob", "offline-user"),
+        int delivered = hub.sendRawJsonToUserIds(
+                List.of(1L, 2L, 999L),
                 "/user/queue/channel-alerts",
                 "{\"type\":\"created\",\"id\":\"42\"}");
         assertThat(delivered).isEqualTo(2);
@@ -268,7 +269,7 @@ class PerformanceAndMemoryOptimizationTest {
     }
 
     private static User user(long id, String username) {
-        return new User(id, "sub-" + id, username, username + "@example.test", true,
+        return new User(id, Tenant.DEFAULT_TENANT_ID, "sub-" + id, username, username + "@example.test", true,
                 username, Instant.now(), "default", false, null, null, null,
                 null, null, false, null, null, false, null, null,
                 null, null, null, null, false, null, null, null);

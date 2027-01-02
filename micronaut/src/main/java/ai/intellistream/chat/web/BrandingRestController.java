@@ -95,10 +95,13 @@ public class BrandingRestController {
     public HttpResponse<?> logo(@Nullable @QueryValue("v") Long versionParam,
                                 @Nullable TenantContext tenant,
                                 HttpRequest<?> request) throws IOException {
-        Long targetTenantId = tenant != null
-                ? tenant.tenantId()
-                : CommonViewModelDecorator.resolveTenantByHost(request, serverConfiguration, tenantService)
-                        .map(Tenant::id).orElse(null);
+        Long targetTenantId;
+        if (tenant != null) {
+            targetTenantId = tenant.tenantId();
+        } else {
+            targetTenantId = CommonViewModelDecorator.resolveTenantByHost(request, serverConfiguration, tenantService)
+                    .map(Tenant::id).orElse(null);
+        }
         if (targetTenantId == null) {
             return HttpResponse.temporaryRedirect(URI.create("/img/logo.svg"))
                     .status(HttpStatus.FOUND)
